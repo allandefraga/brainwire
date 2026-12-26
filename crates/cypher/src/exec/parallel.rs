@@ -9,7 +9,29 @@ use brainwire_store::graph as store;
 
 /// Labels smaller than this scan on the calling thread.
 const MIN_NODES: u64 = 50_000;
-const MAX_WORKERS: usize = 8;
+pub(super) const MAX_WORKERS: usize = 8;
+
+/// How many threads scan depends on every node of the label, and each has only a share of the
+/// memory limit. Where that is too little for a reader who is not shown them all, `work` leaves
+/// the scan to one thread, whose need depends only on what the reader sees.
+fn or_one_thread<T>(
+    ctx: &Context<'_, '_>,
+    work: impl FnOnce() -> Result<Option<T>, ExecError>,
+) -> Result<Option<T>, ExecError> {
+    let (used, retained) = (ctx.budget.scope(), ctx.budget.retained());
+    match work() {
+        Err(ExecError::MemoryLimit { .. }) if graph::id_key(ctx).is_some() => {
+            ctx.budget
+                .release(ctx.budget.retained().saturating_sub(retained));
+            Ok(None)
+        }
+        result => {
+            // What it charged stays charged.
+            std::mem::forget(used);
+            result
+        }
+    }
+}
 
 pub(super) fn project(
     ctx: &Context<'_, '_>,
@@ -35,21 +57,23 @@ pub(super) fn project(
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
     }
-    let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
-        let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
-        match stream(worker, segment, row, &mut |row| acc.push(worker, row)) {
-            Ok(()) | Err(Flow::Stop) => acc.flush_if_spilled(worker).map(|()| acc),
-            Err(Flow::Error(error)) => Err(error),
+    or_one_thread(ctx, || {
+        let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
+            let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
+            match stream(worker, segment, row, &mut |row| acc.push(worker, row)) {
+                Ok(()) | Err(Flow::Stop) => acc.flush_if_spilled(worker).map(|()| acc),
+                Err(Flow::Error(error)) => Err(error),
+            }
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut merged = Accumulator::new(projection, ctx)?;
+        for partial in partials {
+            merged.merge(ctx, partial?)?;
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    let mut merged = Accumulator::new(projection, ctx)?;
-    for partial in partials {
-        merged.merge(ctx, partial?)?;
-    }
-    merged.finish(ctx).map(Some)
+        merged.finish(ctx).map(Some)
+    })
 }
 
 /// A final streaming segment (no blocking projection): each worker collects
@@ -60,28 +84,30 @@ pub(super) fn collect(
     segment: &[Op],
     input: &[Row],
 ) -> Result<Option<Vec<Row>>, ExecError> {
-    let Some(partials) = split(ctx, segment, input, |_, worker, segment, row| {
+    or_one_thread(ctx, || {
+        let Some(partials) = split(ctx, segment, input, |_, worker, segment, row| {
+            let mut rows = vec![];
+            match stream(worker, segment, row, &mut |row| {
+                worker.budget.retain_row(&row)?;
+                rows.push(row);
+                Ok(())
+            }) {
+                Ok(()) | Err(Flow::Stop) => Ok(rows),
+                Err(Flow::Error(error)) => Err(error),
+            }
+        })?
+        else {
+            return Ok(None);
+        };
         let mut rows = vec![];
-        match stream(worker, segment, row, &mut |row| {
-            worker.budget.retain_row(&row)?;
-            rows.push(row);
-            Ok(())
-        }) {
-            Ok(()) | Err(Flow::Stop) => Ok(rows),
-            Err(Flow::Error(error)) => Err(error),
+        for partial in partials {
+            for row in partial? {
+                ctx.budget.retain_row(&row)?;
+                rows.push(row);
+            }
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    let mut rows = vec![];
-    for partial in partials {
-        for row in partial? {
-            ctx.budget.retain_row(&row)?;
-            rows.push(row);
-        }
-    }
-    Ok(Some(rows))
+        Ok(Some(rows))
+    })
 }
 
 /// Run `work` on every chunk of the segment's anchor label scan, or return
@@ -98,10 +124,43 @@ fn split<'p, T: Send>(
     let Some(scan) = streaming_scan(ctx, segment)? else {
         return Ok(None);
     };
-    let workers = scan.ranges.len();
-    let ranges = scan.ranges;
-    let slot = scan.slot;
-    let mut reservations: Vec<_> = ranges
+    let row = &input[0];
+    let partitions = scan
+        .ranges
+        .iter()
+        .map(|&(start, end)| Some((scan.slot, start, end)))
+        .collect();
+    run_workers(ctx, partitions, |index, worker| {
+        worker
+            .budget
+            .clone_row(row)
+            .and_then(|row| work(index, worker, segment, row))
+    })
+    .map(Some)
+}
+
+/// `work` on `workers` threads, each with its share of the budget; on this one for a single
+/// worker. The first error wins.
+pub(super) fn on_workers<T: Send>(
+    ctx: &Context<'_, '_>,
+    workers: usize,
+    work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
+) -> Result<Vec<T>, ExecError> {
+    if workers < 2 {
+        return Ok(vec![work(0, ctx)?]);
+    }
+    run_workers(ctx, vec![None; workers], work)?
+        .into_iter()
+        .collect()
+}
+
+fn run_workers<T: Send>(
+    ctx: &Context<'_, '_>,
+    partitions: Vec<Option<(usize, NodeId, NodeId)>>,
+    work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
+) -> Result<Vec<Result<T, ExecError>>, ExecError> {
+    let workers = partitions.len();
+    let mut reservations: Vec<_> = partitions
         .iter()
         .map(|_| ctx.budget.worker_reservation())
         .collect();
@@ -120,16 +179,15 @@ fn split<'p, T: Send>(
         ctx.visibility,
     );
     let verdicts = ctx.cache.map(|cache| cache.4.clone()).unwrap_or_default();
-    let row = &input[0];
     let work = &work;
     // Memory of this thread, and of each worker that is done, waits for the last worker.
     let parked = ctx.budget.park();
     let partials: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranges
+        let handles: Vec<_> = partitions
             .into_iter()
             .zip(budgets)
             .enumerate()
-            .map(|(index, ((start, end), budget))| {
+            .map(|(index, (partition, budget))| {
                 let verdicts = verdicts.clone();
                 scope.spawn(move || {
                     let cache = NodeCache::worker(verdicts);
@@ -144,12 +202,10 @@ fn split<'p, T: Send>(
                         cache: Some(&cache),
                         param_vals,
                         in_sets,
-                        partition: Some((slot, start, end)),
+                        partition,
                         hybrid: None,
                     };
-                    let result = budget
-                        .clone_row(row)
-                        .and_then(|row| work(index, &worker, segment, row));
+                    let result = work(index, &worker);
                     // What still coexists with the merge: a spilled worker gave its peak back.
                     (result, budget.held(), budget.park())
                 })
@@ -168,9 +224,7 @@ fn split<'p, T: Send>(
         drop(partials);
         return Err(error);
     }
-    Ok(Some(
-        partials.into_iter().map(|(result, ..)| result).collect(),
-    ))
+    Ok(partials.into_iter().map(|(result, ..)| result).collect())
 }
 
 /// Immutable partitioning decided before any streaming output is emitted.
@@ -194,8 +248,8 @@ pub(super) fn streaming_scan(
     };
     if matched.optional
         || anchor.bound
-        || !matches!(anchor.access, Access::Scan)
         || anchor.labels.len() > 1
+        || matches!(anchor.access, Access::Bound | Access::Empty)
     {
         return Ok(None);
     }
@@ -216,6 +270,11 @@ pub(super) fn streaming_scan(
         .map_or(1, |n| n.get())
         .min(MAX_WORKERS);
     if bound < MIN_NODES || workers < 2 {
+        return Ok(None);
+    }
+    // One thread reads what an index names; the workers read the whole label.
+    let share = |nodes| nodes / (2 * workers as u64);
+    if !matches!(anchor.access, Access::Scan) && !super::run::wide_lookup(ctx, anchor, 0, share)? {
         return Ok(None);
     }
     let chunk = bound.div_ceil(workers as u64);

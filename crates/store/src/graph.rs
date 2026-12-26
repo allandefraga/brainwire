@@ -2,9 +2,10 @@
 //! mirrored in `out` and `in`, detach delete, and the invariant check used by
 //! the crash test.
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
-use brainwire_core::acl::{AclError, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
+use brainwire_core::acl::{AclError, ElementTables, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
     decode_row, decode_row_field, encode_row, estimate_row_allocation,
     estimate_row_field_allocation, locate_row_field, Row,
@@ -15,10 +16,11 @@ use brainwire_core::schema::{
     Catalog, Column, EdgeType, GraphMapping, NodeType, RelationshipIndexState,
 };
 use brainwire_core::sparse::{SparseMatrix, SparseMatrixError};
+use brainwire_core::temporal::Temporal;
 use brainwire_core::value::Value;
 
 use crate::db::{Database, StoreError};
-use crate::txn::{Cf, Txn, TxnError};
+use crate::txn::{Cf, SortedReader, Txn, TxnError};
 
 pub use crate::relationship_index::visit as visit_relationship_index;
 
@@ -36,6 +38,8 @@ pub enum GraphError {
     BadSignature(String),
     #[error("property {0} is reserved")]
     ReservedProperty(String),
+    #[error("property {0} {1}")]
+    UnstorableProperty(String, &'static str),
     #[error("property {owner}.{field} requires {expected}")]
     PropertyType {
         owner: String,
@@ -113,6 +117,8 @@ pub enum ProjectionError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Graph(#[from] GraphError),
+    #[error(transparent)]
     Matrix(#[from] SparseMatrixError),
     #[error("edge references a node missing from the node column family")]
     MissingNode,
@@ -174,8 +180,9 @@ pub fn sparse_projection_with_control(
     sparse_projection_with_visibility_and_control(txn, options, None, control)
 }
 
-/// Filter private node ACLs before creating CSR indices or computing degrees.
-/// Physical node/edge scan caps still include hidden records.
+/// Filter private node ACLs before creating CSR indices or computing degrees. A restricted
+/// reader's limits, bytes included, count what it sees: a hidden node or relationship charged to
+/// them would tell how many there are (M4). The deadline bounds the scan.
 pub fn sparse_projection_with_visibility_and_control(
     txn: &Txn<'_>,
     options: &ProjectionOptions,
@@ -217,28 +224,21 @@ pub fn sparse_projection_with_visibility_and_control(
             }
         };
     let mut nodes = Vec::new();
-    let mut hidden_nodes = Vec::new();
+    let mut judge = match (visibility, &catalog) {
+        (Some(policy), Some(catalog)) => Some(NodeJudge::new(txn, catalog, policy)?),
+        _ => None,
+    };
     let mut scanned_nodes = 0;
-    txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, value| {
+    txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, _| {
         control(0)?;
-        reserve(128, &mut control)?;
         let id = node_id_value(key)?;
-        if let Some(policy) = visibility {
-            reserve(estimate_node_allocation(value)?, &mut control)?;
-            let (_, row) =
-                decode_node(value).map_err(|e| ProjectionError::Invalid(e.to_string()))?;
-            let acl_bytes = txn.get(Cf::Acl, key)?;
-            if let Some(bytes) = &acl_bytes {
-                reserve(estimate_acl_allocation(bytes)?, &mut control)?;
-            }
-            let acl = acl_bytes.as_deref().map(decode_node_acl).transpose()?;
-            if !policy.is_visible(acl.as_ref(), has_document_id(catalog.as_ref(), id, &row)) {
-                hidden_nodes.push(id);
+        if visibility.is_some() {
+            let judged = judge.as_mut().map(|judge| judge.visible(id, |_| Ok(())));
+            if !judged.unwrap_or(Ok::<_, ProjectionError>(false))? {
                 return Ok(());
             }
         }
-        // A restricted reader's limits count what it sees: a hidden node or relationship
-        // charged to them would tell how many there are (M4). The deadline bounds the scan.
+        reserve(128, &mut control)?;
         if scanned_nodes == options.max_nodes {
             return Err(ProjectionError::Limit {
                 resource: "maxNodes",
@@ -275,19 +275,14 @@ pub fn sparse_projection_with_visibility_and_control(
         }
         let row = nodes.binary_search(&source).ok();
         let col = nodes.binary_search(&target).ok();
-        if (row.is_none() && hidden_nodes.binary_search(&source).is_err())
-            || (col.is_none() && hidden_nodes.binary_search(&target).is_err())
-        {
-            return Err(ProjectionError::MissingNode);
-        }
         let (Some(row), Some(col)) = (row, col) else {
-            return Ok(());
+            // An end a restricted reader does not have may only be hidden from it.
+            return match visibility {
+                Some(_) => Ok(()),
+                None => Err(ProjectionError::MissingNode),
+            };
         };
         if let Some(policy) = visibility.filter(|p| p.tables_engaged()) {
-            reserve(
-                estimate_row_allocation(value).map_err(StoreError::from)?,
-                &mut control,
-            )?;
             let record = decode_row(value).map_err(StoreError::from)?;
             if !edge_row_readable(catalog.as_ref(), edge_type, &record, policy) {
                 return Ok(());
@@ -304,12 +299,25 @@ pub fn sparse_projection_with_visibility_and_control(
                 .ok_or_else(|| StoreError::Corrupt("edge allocation estimate overflow".into()))?;
             reserve(estimate, &mut control)?;
             let record = decode_row(value).map_err(StoreError::from)?;
-            let property = edge_schema
-                .columns
-                .iter()
-                .find(|c| &c.name == name)
-                .and_then(|c| record.columns.get(&c.id))
-                .or_else(|| record.extra.get(name));
+            let stored = |name: &str| {
+                edge_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == name)
+                    .and_then(|c| record.columns.get(&c.id))
+                    .or_else(|| record.extra.get(name))
+            };
+            // A hidden weight is a missing one.
+            let hidden = match visibility {
+                None => false,
+                Some(policy) => property_hidden::<_, ProjectionError>(
+                    policy,
+                    name,
+                    || Ok(edge_tables(catalog.as_ref(), edge_type, &record)),
+                    |writer| Ok(stored(writer).cloned()),
+                )?,
+            };
+            let property = stored(name).filter(|_| !hidden);
             let number = match property {
                 None => 1.0,
                 Some(Value::Int(v)) => *v as f64,
@@ -426,8 +434,28 @@ impl Database {
     }
 
     pub fn apply_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.apply_ontology_with(mapping, true)
+    }
+
+    /// The catalog [`Self::apply_ontology`] would leave, with the same checks and nothing written.
+    pub fn plan_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.stage_ontology(&mut self.begin(), mapping, true)
+    }
+
+    /// [`Self::apply_ontology`] for a replica: its indexes leave the infinities out, as those of
+    /// every replica did before v0.46. The leader decides which index keys all of them get, so
+    /// they must agree, also while a cluster is upgraded one server at a time.
+    pub fn apply_replica_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.apply_ontology_with(mapping, false)
+    }
+
+    fn apply_ontology_with(
+        &self,
+        mapping: &GraphMapping,
+        extended: bool,
+    ) -> Result<Catalog, GraphError> {
         let mut txn = self.begin();
-        let next = self.stage_ontology(&mut txn, mapping)?;
+        let next = self.stage_ontology(&mut txn, mapping, extended)?;
         txn.commit()?;
         Ok(next)
     }
@@ -436,6 +464,7 @@ impl Database {
         &self,
         txn: &mut Txn<'_>,
         mapping: &GraphMapping,
+        extended: bool,
     ) -> Result<Catalog, GraphError> {
         let previous: Option<Catalog> = match txn.get_for_update(Cf::Meta, CATALOG_KEY)? {
             Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(catalog_error)?),
@@ -449,7 +478,7 @@ impl Database {
         }
         crate::fulltext::reconcile_ontology(txn, mapping, &mut next)?;
         // Scalar names from the ontology must not take a name a relationship
-        // or full-text index already holds.
+        // or a full-text or vector index already holds.
         let other_names: HashSet<_> = next
             .edge_types
             .iter()
@@ -458,6 +487,11 @@ impl Database {
                 next.node_types
                     .iter()
                     .flat_map(|ty| ty.fulltext.iter().map(|index| index.name.as_str())),
+            )
+            .chain(
+                next.node_types
+                    .iter()
+                    .flat_map(|ty| ty.vector.iter().map(|index| index.name.as_str())),
             )
             .collect();
         if !other_names.is_empty() {
@@ -473,6 +507,7 @@ impl Database {
             }
         }
         let mut rebuilt = Vec::new();
+        let mut deferred = Vec::new();
         let was_ready = scalar_indexes_ready(txn)?;
         let mut backfilled = 0;
         // A new declaration is backfilled in the same atomic batch as the
@@ -489,49 +524,38 @@ impl Database {
                     continue;
                 }
                 let prefix = index_field_prefix(ty.id, field);
-                // A declaration may have been removed and later reintroduced.
-                // Clear that field's old keys before rebuilding; otherwise a
-                // deleted/changed node could reappear as a stale candidate.
-                let mut obsolete = Vec::new();
-                txn.visit_prefix_for_update::<GraphError>(Cf::Idx, &prefix, |key, _| {
-                    if backfilled + obsolete.len() == MAX_ATOMIC_BACKFILL_KEYS {
-                        return Err(GraphError::IndexBackfillTooLarge);
-                    }
-                    obsolete.push(key.to_vec());
-                    Ok(())
-                })?;
-                backfilled += obsolete.len();
-                for key in obsolete {
-                    txn.delete(Cf::Idx, key);
-                }
-                let mut keys = Vec::new();
-                txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
-                    let id = node_id_value(key)?;
-                    if id.type_id() == ty.id {
-                        let (_, row) = decode_node(bytes)?;
-                        if let Some(index_key) = property_value(&row, ty, field)
-                            .and_then(|value| index_key(&prefix, value, id))
-                        {
-                            if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
-                                return Err(GraphError::IndexBackfillTooLarge);
-                            }
-                            keys.push(index_key);
-                        }
-                    }
-                    Ok(())
-                })?;
-                backfilled += keys.len();
-                for key in keys {
-                    txn.put(Cf::Idx, key, Vec::new());
-                }
-                crate::catalog::clear_jobs(txn, &prefix);
                 rebuilt.push((ty.id, field.clone()));
+                match stage_index(txn, ty, field, &prefix, extended, &mut backfilled) {
+                    // Too many for one transaction: built online, as `CREATE INDEX` is.
+                    Err(GraphError::IndexBackfillTooLarge) if extended => {
+                        crate::catalog::queue_build(txn, &prefix)?;
+                        deferred.push((ty.id, field.clone()));
+                    }
+                    staged => staged?,
+                }
             }
         }
-        // Built here in full, so any online build or drop job is obsolete.
+        // An index the new ontology no longer declares. A replica only repeats what its source
+        // does to the entries.
+        for old in previous.iter().flat_map(|old| &old.node_types) {
+            let kept = |field| {
+                let ty = next.node_types.iter().find(|ty| ty.id == old.id);
+                ty.is_some_and(|ty| ty.indexed.contains(field))
+            };
+            for field in old.indexed.iter().filter(|field| extended && !kept(field)) {
+                crate::catalog::queue_drop(txn, &index_field_prefix(old.id, field));
+            }
+        }
         for (id, field) in rebuilt {
             if let Some(ty) = next.node_types.iter_mut().find(|ty| ty.id == id) {
                 ty.populating.retain(|f| *f != field);
+                ty.extended_indexes.retain(|f| *f != field);
+                if deferred.contains(&(id, field.clone())) {
+                    ty.populating.push(field.clone());
+                }
+                if extended {
+                    ty.extended_indexes.push(field);
+                }
             }
         }
         txn.put(
@@ -543,6 +567,56 @@ impl Database {
         txn.delete(Cf::Meta, b"scalar-index-v1-ready".to_vec());
         Ok(next)
     }
+}
+
+/// Write the whole index of `ty.field` in `txn`; nothing is staged when it takes more changes
+/// than one transaction may hold.
+fn stage_index(
+    txn: &mut Txn,
+    ty: &NodeType,
+    field: &str,
+    prefix: &[u8],
+    extended: bool,
+    backfilled: &mut usize,
+) -> Result<(), GraphError> {
+    let mut changes = *backfilled;
+    let mut count = || {
+        if changes == MAX_ATOMIC_BACKFILL_KEYS {
+            return Err(GraphError::IndexBackfillTooLarge);
+        }
+        changes += 1;
+        Ok(())
+    };
+    // A declaration may have been removed and later reintroduced.
+    // Clear that field's old keys before rebuilding; otherwise a
+    // deleted/changed node could reappear as a stale candidate.
+    let mut obsolete = Vec::new();
+    txn.visit_prefix_for_update::<GraphError>(Cf::Idx, prefix, |key, _| {
+        count()?;
+        obsolete.push(key.to_vec());
+        Ok(())
+    })?;
+    let mut keys = Vec::new();
+    txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
+        let id = node_id_value(key)?;
+        if id.type_id() == ty.id {
+            let (_, row) = decode_node(bytes)?;
+            for index_key in index_keys(prefix, &row, ty, field, id, extended) {
+                count()?;
+                keys.push(index_key);
+            }
+        }
+        Ok(())
+    })?;
+    *backfilled = changes;
+    crate::catalog::clear_jobs(txn, prefix);
+    for key in obsolete {
+        txn.delete(Cf::Idx, key);
+    }
+    for key in keys {
+        txn.put(Cf::Idx, key, Vec::new());
+    }
+    Ok(())
 }
 
 /// The catalog as `txn` sees it, if any.
@@ -590,15 +664,173 @@ pub(crate) fn index_value(value: &Value) -> Option<Vec<u8>> {
             put_bytes(&mut encoded, value.as_bytes());
             Some(encoded)
         }
+        Value::Temporal(value) => Some(temporal_key(value).0),
         _ => None,
     }
 }
 
-pub(crate) fn index_key(field_prefix: &[u8], value: &Value, id: NodeId) -> Option<Vec<u8>> {
-    let mut key = field_prefix.to_vec();
-    key.extend(index_value(value)?);
-    put_u64(&mut key, id.0);
+/// The index key of a temporal value: a letter for its type, then bytes that sort as its
+/// values do. Two values have one key exactly when `=` holds between them. Also how many of
+/// the bytes are the instant: what follows only tells equal instants apart, in no order a
+/// range may rely on. A named zone has no offset in its key: rules may change between releases.
+fn temporal_key(value: &Temporal) -> (Vec<u8>, usize) {
+    let small = |v: i32| (v as u32 ^ 1 << 31).to_be_bytes();
+    let large = |v: i64| (v as u64 ^ 1 << 63).to_be_bytes();
+    let mut key = vec![];
+    let mut put = |bytes: &[u8]| key.extend_from_slice(bytes);
+    let mut rest = vec![];
+    match *value {
+        Temporal::Date(days) => {
+            put(b"D");
+            put(&large(days));
+        }
+        Temporal::LocalTime(nanos) => {
+            put(b"C");
+            put(&large(nanos));
+        }
+        Temporal::Time { nanos, offset } => {
+            put(b"T");
+            put(&large(nanos - i64::from(offset) * 1_000_000_000));
+            rest.extend(small(offset));
+        }
+        Temporal::LocalDateTime { seconds, nanos } => {
+            put(b"L");
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+        }
+        Temporal::DateTime {
+            seconds,
+            nanos,
+            offset,
+            zone,
+        } => {
+            put(b"Z");
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+            match zone {
+                None => {
+                    rest.push(0);
+                    rest.extend(small(offset));
+                }
+                Some(zone) => {
+                    rest.push(1);
+                    put_bytes(&mut rest, zone.name().as_bytes());
+                }
+            }
+        }
+        // Equality only: a duration has no order.
+        Temporal::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => {
+            put(b"P");
+            put(&large(months));
+            put(&large(days));
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+        }
+    }
+    let instant = key.len();
+    key.extend(rest);
+    (key, instant)
+}
+
+/// The key a range over dates or times starts or ends at; `None` for a duration.
+pub(crate) fn temporal_bound(value: &Temporal) -> Option<Vec<u8>> {
+    value.kind()?;
+    let (mut key, instant) = temporal_key(value);
+    key.truncate(instant);
     Some(key)
+}
+
+/// Bytes of a text that an index keeps as they are.
+const TEXT_HEAD: usize = 256;
+
+/// What the entries of `text`, and of every text with the same first [`TEXT_HEAD`] bytes,
+/// begin with: a bound that a range or prefix read of longer texts may start or end at.
+fn text_head(text: &str) -> Vec<u8> {
+    let mut key = vec![b's'];
+    put_bytes(&mut key, &text.as_bytes()[..text.len().min(TEXT_HEAD)]);
+    key.truncate(key.len() - 2);
+    key
+}
+
+/// [`index_value`], and what only an index of v0.46 or later has
+/// ([`NodeType::index_extended`]). The infinities: their bits sort after those of every
+/// finite float of their sign. A long text as its first bytes and a digest of all of it, so
+/// that the index stays small, equality stays exact, and a range still finds a superset.
+fn scalar_index_value(value: &Value, extended: bool) -> Option<Vec<u8>> {
+    match value {
+        Value::Str(text) if extended && text.len() > TEXT_HEAD => {
+            let mut key = text_head(text);
+            // After the end mark of a text that is exactly the head: that one sorts first.
+            key.extend([0x00, 0x02]);
+            key.extend(&Sha256::digest(text)[..16]);
+            Some(key)
+        }
+        Value::Float(value) if extended && value.is_infinite() => {
+            Some([b"f".as_slice(), &value.to_bits().to_be_bytes()].concat())
+        }
+        value => index_value(value),
+    }
+}
+
+/// Distinct elements of a list with an index entry each. A longer one (an embedding, say) has
+/// a single entry instead, which makes its node a candidate for every element.
+const MAX_LIST_ENTRIES: usize = 256;
+/// What the entry of a list element, and that of a list too long for them, begins with. No
+/// scalar begins with either, so a lookup or range over scalars never meets a list.
+const ELEMENT: u8 = b'e';
+const LONG_LIST: u8 = b'l';
+/// The whole entry of a value that is no list and has no encoding (NaN, a map, bytes): only
+/// [`visit_by_list_element`] asks whether there is one.
+const OTHER: u8 = b'x';
+
+/// The entries the index of `field` holds for node `id` with `row`, in order: none, one for a
+/// value that is no list, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
+pub(crate) fn index_keys(
+    field_prefix: &[u8],
+    row: &Row,
+    ty: &NodeType,
+    field: &str,
+    id: NodeId,
+    extended: bool,
+) -> Vec<Vec<u8>> {
+    let key = |parts: &[&[u8]]| {
+        [&[field_prefix], parts, &[&id.0.to_be_bytes()]]
+            .concat()
+            .concat()
+    };
+    match property_value(row, ty, field) {
+        Some(Value::List(items)) if extended => {
+            // An element without an encoding (null, a list) equals no value a lookup takes.
+            let mut elements: Vec<Vec<u8>> = Vec::new();
+            for item in items {
+                elements.extend(scalar_index_value(item, extended));
+                if elements.len() > 2 * MAX_LIST_ENTRIES {
+                    elements.sort_unstable();
+                    elements.dedup();
+                    if elements.len() > MAX_LIST_ENTRIES {
+                        return vec![key(&[&[LONG_LIST]])];
+                    }
+                }
+            }
+            elements.sort_unstable();
+            elements.dedup();
+            if elements.len() > MAX_LIST_ENTRIES {
+                return vec![key(&[&[LONG_LIST]])];
+            }
+            elements.iter().map(|e| key(&[&[ELEMENT], e])).collect()
+        }
+        None | Some(Value::Null) => vec![],
+        Some(value) => scalar_index_value(value, extended)
+            .or(extended.then(|| vec![OTHER]))
+            .map(|encoded| key(&[&encoded]))
+            .into_iter()
+            .collect(),
+    }
 }
 
 pub(crate) fn property_value<'a>(row: &'a Row, ty: &NodeType, field: &str) -> Option<&'a Value> {
@@ -607,7 +839,7 @@ pub(crate) fn property_value<'a>(row: &'a Row, ty: &NodeType, field: &str) -> Op
         .or_else(|| row.extra.get(field))
 }
 
-/// Keep scalar and full-text index entries exact for a node going from `old`
+/// Keep scalar, full-text and vector index entries exact for a node going from `old`
 /// to `new` (`Row::default()` when absent). Every node-row writer calls this.
 fn update_node_indexes(
     txn: &mut Txn<'_>,
@@ -618,19 +850,26 @@ fn update_node_indexes(
 ) -> Result<(), GraphError> {
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
-        let old_key = property_value(old, ty, field).and_then(|v| index_key(&prefix, v, id));
-        let new_key = property_value(new, ty, field).and_then(|v| index_key(&prefix, v, id));
-        if old_key == new_key {
+        let open = ty.index_extended(field);
+        if property_value(old, ty, field) == property_value(new, ty, field) {
             continue;
         }
-        if let Some(key) = old_key {
-            txn.delete(Cf::Idx, key);
+        let old_keys = index_keys(&prefix, old, ty, field, id, open);
+        let new_keys = index_keys(&prefix, new, ty, field, id, open);
+        for key in &old_keys {
+            if new_keys.binary_search(key).is_err() {
+                txn.delete(Cf::Idx, key.clone());
+            }
         }
-        if let Some(key) = new_key {
-            txn.put(Cf::Idx, key, Vec::new());
+        for key in new_keys {
+            if old_keys.binary_search(&key).is_err() {
+                txn.put(Cf::Idx, key, Vec::new());
+            }
         }
     }
-    crate::fulltext::maintain(txn, ty, id, old, new)
+    crate::fulltext::maintain(txn, ty, id, old, new)?;
+    crate::vector::maintain(txn, ty, id, old, new);
+    Ok(())
 }
 
 fn pk_prefix(entity_id: &str) -> Vec<u8> {
@@ -712,6 +951,22 @@ pub(crate) fn decode_node(bytes: &[u8]) -> Result<(String, Row), StoreError> {
     Ok((entity_id, decode_row(&rest[n..])?))
 }
 
+/// The row format reads back [`MAX_DEPTH`](brainwire_core::codec::MAX_DEPTH) levels and has no
+/// tag for bytes.
+fn check_storable(value: &Value, depth: usize) -> Result<(), &'static str> {
+    match value {
+        _ if depth > brainwire_core::codec::MAX_DEPTH => {
+            Err("is nested too deep to be stored: the limit is 64 levels")
+        }
+        Value::Bytes(_) => {
+            Err("holds bytes, which cannot be stored: store them as text, for example Base64")
+        }
+        Value::List(items) => items.iter().try_for_each(|v| check_storable(v, depth + 1)),
+        Value::Map(map) => map.values().try_for_each(|v| check_storable(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
     match props.keys().find(|k| {
         k.as_bytes()
@@ -719,13 +974,18 @@ pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphEr
             .is_some_and(|p| p.eq_ignore_ascii_case(b"acl_"))
     }) {
         Some(k) => Err(GraphError::ReservedProperty(k.clone())),
-        None => Ok(()),
+        None => props.iter().try_for_each(|(k, value)| {
+            check_storable(value, 0).map_err(|why| GraphError::UnstorableProperty(k.clone(), why))
+        }),
     }
 }
 
 /// `check_props` for a relationship: its one writable reserved name is [`EDGE_SOURCES`], a
 /// bounded list of table names (H2).
 pub(crate) fn check_edge_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
+    if !props.contains_key(EDGE_SOURCES) {
+        return check_props(props);
+    }
     let mut rest = props.clone();
     if let Some(sources) = rest.remove(EDGE_SOURCES) {
         let names = match &sources {
@@ -753,29 +1013,37 @@ pub(crate) fn check_edge_props(props: &BTreeMap<String, Value>) -> Result<(), Gr
     check_props(&rest)
 }
 
-pub(crate) fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value>) {
+/// Returns how many properties it set or removed.
+pub(crate) fn apply_props(
+    row: &mut Row,
+    columns: &[Column],
+    props: &BTreeMap<String, Value>,
+) -> u64 {
+    let mut set = 0;
     for (name, value) in props {
-        match columns.iter().find(|c| &c.name == name).map(|c| c.id) {
+        set += match columns.iter().find(|c| &c.name == name).map(|c| c.id) {
             Some(id) if *value == Value::Null => {
-                row.columns.remove(&id);
+                let old = row.columns.remove(&id);
                 // A row written before this name was a column may still
                 // carry the old value in `extra` (fix round 1, reviewer
                 // Important 1): a property that gets promoted to a column
                 // must not leave a stale value behind under its old home.
-                row.extra.remove(name);
+                let stale = row.extra.remove(name);
+                u64::from(old.or(stale).is_some())
             }
             Some(id) => {
                 row.columns.insert(id, value.clone());
                 row.extra.remove(name);
+                1
             }
-            None if *value == Value::Null => {
-                row.extra.remove(name);
-            }
+            None if *value == Value::Null => u64::from(row.extra.remove(name).is_some()),
             None => {
                 row.extra.insert(name.clone(), value.clone());
+                1
             }
-        }
+        };
     }
+    set
 }
 
 pub(crate) fn check_property_types(
@@ -840,6 +1108,10 @@ pub fn merge_node(
         None => {
             let id = txn.next_node_id(ty.id)?;
             txn.put(Cf::Pk, pk, id.0.to_be_bytes().to_vec());
+            txn.changes.nodes_created += 1;
+            txn.changes.labels_added += 1;
+            // An id the server made up is not a property anyone set.
+            txn.changes.properties_set += u64::from(!entity_id.starts_with('~'));
             id
         }
     };
@@ -870,7 +1142,7 @@ pub fn update_node(
 }
 
 fn patch_node_row(
-    txn: &Txn,
+    txn: &mut Txn,
     catalog: &Catalog,
     ty: &NodeType,
     old: &Row,
@@ -880,7 +1152,7 @@ fn patch_node_row(
     row.schema_version = catalog.version;
     // Values of dropped properties are purged whenever their node is written.
     row.columns.retain(|id, _| !ty.retired_columns.contains(id));
-    apply_props(&mut row, &ty.columns, props);
+    txn.changes.properties_set += apply_props(&mut row, &ty.columns, props);
     if txn.has_typed_property_format() {
         check_property_types(&row, &ty.columns, &ty.label)?;
     }
@@ -1083,6 +1355,22 @@ pub fn clear_node_acl(txn: &mut Txn, id: NodeId) -> Result<(), GraphError> {
     Ok(())
 }
 
+/// [`has_document_id`] from the stored node value, without decoding the row.
+fn bytes_have_document_id(
+    catalog: &Catalog,
+    id: NodeId,
+    node_bytes: &[u8],
+) -> Result<bool, StoreError> {
+    let column = catalog
+        .node_types
+        .iter()
+        .find(|ty| ty.id == id.type_id())
+        .and_then(|ty| ty.columns.iter().find(|c| c.name == "document_id"))
+        .map(|column| column.id);
+    let (_, row) = split_node(node_bytes)?;
+    Ok(locate_row_field(row, column, "document_id")?.has_value())
+}
+
 fn has_document_id(catalog: Option<&Catalog>, id: NodeId, row: &Row) -> bool {
     let declared = catalog
         .and_then(|catalog| catalog.node_types.iter().find(|ty| ty.id == id.type_id()))
@@ -1107,10 +1395,10 @@ pub fn node_visible(
     node_visible_with_control(txn, catalog, id, policy, |_| Ok(()))
 }
 
-/// Check visibility without owning node properties when document grants are
-/// absent. Stored node bytes are still validated; private ACL allocation is
-/// admitted before decoding. Document grants retain the full-row path because
-/// their decision depends on `document_id`. Callback errors preserve their type.
+/// Check visibility without owning node properties. Stored node bytes are still validated;
+/// the ACL is decoded for the moment (8 MiB at most) and not charged to the reader. Under document grants the stored value
+/// also tells whether the node has a `document_id`, when its ACL row leaves that open.
+/// Callback errors preserve their type.
 pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
@@ -1118,12 +1406,6 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    if policy.knowledge_grants.is_some() {
-        return Ok(
-            get_node_with_visibility_and_control(txn, catalog, id, policy, &mut control)?
-                .is_some_and(|(_, visible, _)| visible),
-        );
-    }
     policy.validate().map_err(GraphError::from)?;
     control(0)?;
     let key = id.0.to_be_bytes();
@@ -1133,14 +1415,15 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
         };
         // Preserve corrupt-row failures without allocating an unused NodeRecord.
         estimate_node_allocation(node_bytes)?;
-        acl_visible(txn, id, policy, &mut control)
+        acl_visible(txn, id, policy, &mut control, || {
+            bytes_have_document_id(catalog, id, node_bytes)
+        })
     })
 }
 
 /// `node_visible_with_control` for a node whose stored value the caller
 /// already holds from this transaction's view (a label scan streams it): the
 /// same row validation and ACL read, without a second point read of the row.
-/// Document grants keep the full-row path.
 pub fn node_bytes_visible_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
@@ -1149,19 +1432,18 @@ pub fn node_bytes_visible_with_control<E: From<GraphError> + From<StoreError>>(
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    if policy.knowledge_grants.is_some() {
-        return node_visible_with_control(txn, catalog, id, policy, control);
-    }
     policy.validate().map_err(GraphError::from)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
-    acl_visible(txn, id, policy, &mut control)
+    acl_visible(txn, id, policy, &mut control, || {
+        bytes_have_document_id(catalog, id, node_bytes)
+    })
 }
 
 /// `node_visible_with_control` for a node the caller knows exists in
 /// `txn`'s view, such as one a full-text posting names (postings change in
 /// the transaction that changes the node): only the ACL is read, so the
-/// large node row stays out of the block cache.
+/// large node row stays out of the block cache, unless document grants need it.
 pub fn existing_node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
@@ -1169,12 +1451,23 @@ pub fn existing_node_visible_with_control<E: From<GraphError> + From<StoreError>
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    if policy.knowledge_grants.is_some() {
-        return node_visible_with_control(txn, catalog, id, policy, control);
-    }
     policy.validate().map_err(GraphError::from)?;
     control(0)?;
-    acl_visible(txn, id, policy, &mut control)
+    acl_visible(txn, id, policy, &mut control, || {
+        txn.with_get(Cf::Node, &id.0.to_be_bytes(), |bytes| {
+            stored_document(catalog, id, bytes)
+        })
+    })
+}
+
+/// [`bytes_have_document_id`] for a row the caller has just looked up. A missing row counts
+/// as a document, the narrower of the two.
+fn stored_document(
+    catalog: &Catalog,
+    id: NodeId,
+    node_bytes: Option<&[u8]>,
+) -> Result<bool, StoreError> {
+    node_bytes.map_or(Ok(true), |bytes| bytes_have_document_id(catalog, id, bytes))
 }
 
 fn acl_visible<E: From<GraphError> + From<StoreError>>(
@@ -1182,13 +1475,42 @@ fn acl_visible<E: From<GraphError> + From<StoreError>>(
     id: NodeId,
     policy: &ReadVisibility,
     control: &mut impl FnMut(usize) -> Result<(), E>,
+    document: impl FnOnce() -> Result<bool, StoreError>,
 ) -> Result<bool, E> {
-    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
-        if let Some(acl_bytes) = acl_bytes {
-            control(estimate_acl_allocation(acl_bytes)?)?;
-        }
-        Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
-    })
+    let verdict = txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        acl_verdict(acl_bytes, policy, control)
+    })?;
+    Ok(verdict.settle(document)?)
+}
+
+/// What an ACL row alone says about a node: the answer when the node is a plain row, and when
+/// it has a `document_id`, which document grants judge apart. Without them both are the same.
+#[derive(Clone, Copy)]
+struct Verdict {
+    row: bool,
+    document: bool,
+}
+
+impl Verdict {
+    /// The answer for one node; `document` is asked only when it matters.
+    fn settle<E>(self, document: impl FnOnce() -> Result<bool, E>) -> Result<bool, E> {
+        Ok(if self.row != self.document && document()? {
+            self.document
+        } else {
+            self.row
+        })
+    }
+}
+
+/// Judging costs the reader's limit nothing: the size of a hidden node's ACL would tell of it.
+/// What it allocates ends with the call, but for the decisions kept, and `MAX_ACL_BYTES` bounds it.
+fn acl_verdict<E: From<StoreError>>(
+    acl_bytes: Option<&[u8]>,
+    policy: &ReadVisibility,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Verdict, E> {
+    control(0)?;
+    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
 }
 
 /// Visibility decided per distinct ACL row: nodes of one table set share their ACL bytes, so
@@ -1198,7 +1520,7 @@ fn acl_visible<E: From<GraphError> + From<StoreError>>(
 #[derive(Default)]
 struct AclDecisions {
     policy: Option<ReadVisibility>,
-    decided: std::collections::HashMap<Box<[u8]>, bool>,
+    decided: std::collections::HashMap<Box<[u8]>, Verdict>,
 }
 
 /// Distinct ACL rows remembered per policy and thread.
@@ -1214,26 +1536,89 @@ impl AclDecisions {
         &mut self,
         policy: &ReadVisibility,
         acl_bytes: Option<&[u8]>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<Verdict, StoreError> {
         if self.policy.as_ref() != Some(policy) {
             self.policy = Some(policy.clone());
             self.decided.clear();
         }
         let key = acl_bytes.unwrap_or_default();
-        if let Some(&visible) = self.decided.get(key) {
-            return Ok(visible);
+        if let Some(&verdict) = self.decided.get(key) {
+            return Ok(verdict);
         }
         let acl = acl_bytes.map(decode_node_acl).transpose()?;
-        let visible = policy.is_visible(acl.as_ref(), false);
+        let row = policy.is_visible(acl.as_ref(), false);
+        let verdict = Verdict {
+            row,
+            document: match policy.knowledge_grants {
+                None => row,
+                Some(_) => policy.is_visible(acl.as_ref(), true),
+            },
+        };
         if self.decided.len() < ACL_DECISIONS_MAX {
-            self.decided.insert(key.into(), visible);
+            self.decided.insert(key.into(), verdict);
         }
-        Ok(visible)
+        Ok(verdict)
     }
 }
 
+/// Does `policy` hide property `name` of an element? `tables` are the ones that wrote it, and
+/// `writer` reads its property that names the table a value came from.
+pub fn property_hidden<T: std::borrow::Borrow<ElementTables>, E>(
+    policy: &ReadVisibility,
+    name: &str,
+    tables: impl FnOnce() -> Result<T, E>,
+    writer: impl FnOnce(&str) -> Result<Option<Value>, E>,
+) -> Result<bool, E> {
+    let Some(rule) = policy.property_rules().and_then(|rules| rules.rule(name)) else {
+        return Ok(false);
+    };
+    if rule.hidden_by(tables()?.borrow()) {
+        return Ok(true);
+    }
+    let Some(by) = &rule.writer else {
+        return Ok(false);
+    };
+    Ok(!policy.reads_writer(match &writer(by)? {
+        Some(Value::Str(table)) => Some(table),
+        _ => None,
+    }))
+}
+
+/// The tables that wrote node `id`, from its ACL row, for its property rules. Kept per distinct
+/// row and thread, as the verdicts are.
+pub fn node_tables<E: From<StoreError>>(
+    txn: &Txn,
+    id: NodeId,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<std::rc::Rc<ElementTables>, E> {
+    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        let key = acl_bytes.unwrap_or_default();
+        if let Some(tables) = NODE_TABLES.with(|kept| kept.borrow().get(key).cloned()) {
+            return Ok(tables);
+        }
+        control(0)?;
+        let acl = acl_bytes.map(decode_node_acl).transpose()?;
+        let sources = acl.map(|acl| acl.sources).unwrap_or_default();
+        let tables = std::rc::Rc::new(ElementTables::new(&sources));
+        NODE_TABLES.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.len() >= ACL_DECISIONS_MAX {
+                kept.clear();
+            }
+            kept.insert(key.into(), tables.clone());
+        });
+        Ok(tables)
+    })
+}
+
+type KeptTables = std::collections::HashMap<Box<[u8]>, std::rc::Rc<ElementTables>>;
+
+thread_local! {
+    static NODE_TABLES: std::cell::RefCell<KeptTables> = Default::default();
+}
+
 /// Node ids one [`visible_page`] judges.
-pub const VISIBLE_PAGE: u64 = 1024;
+pub const VISIBLE_PAGE: u64 = crate::records::ACL_PAGE;
 /// Bytes of node rows a page may read to learn which ids exist: past about 1 KiB a row (long
 /// texts, embeddings) a point read of the few nodes a query asks about costs less.
 const VISIBLE_PAGE_ROWS: usize = 1 << 20;
@@ -1241,25 +1626,81 @@ const VISIBLE_PAGE_ROWS: usize = 1 << 20;
 /// Judges the [`VISIBLE_PAGE`] ids from `lo` with one pass over their node and ACL rows,
 /// instead of point reads for each: bit `i` is the verdict [`node_visible_with_control`] gives
 /// `lo + i`, `false` for an id without a node row. `None` when the rows are too wide for a
-/// pass to be worth it. Not for document grants, which need the node's properties. `control`
-/// sees each row's decoding cost.
+/// pass to be worth it. `control` sees each row's decoding cost.
 pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
+    catalog: &Catalog,
     lo: NodeId,
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
-    debug_assert!(policy.knowledge_grants.is_none());
     policy.validate().map_err(GraphError::from)?;
-    let decide =
-        |acl: Option<&[u8]>| ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl));
+    let documents = policy.knowledge_grants.is_some();
+    let kept = txn.acl_page(lo.0, documents);
+    let page = match &kept {
+        Some(page) => {
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                Some(&page[..]),
+                read_acl_page::<E>(txn, documents.then_some(catalog), lo, &mut |_| Ok(()))?
+                    .as_deref(),
+                "a stale ACL page in memory"
+            );
+            std::borrow::Cow::Borrowed(&page[..])
+        }
+        None => {
+            let catalog = documents.then_some(catalog);
+            let Some(page) = read_acl_page(txn, catalog, lo, &mut control)? else {
+                return Ok(None);
+            };
+            txn.keep_acl_page(lo.0, documents, &page);
+            std::borrow::Cow::Owned(page)
+        }
+    };
+    let (kinds, mut rows) = page.split_at(2 * VISIBLE_PAGE as usize);
+    // What this reader may see of each distinct row; the first is an id without a node.
+    let mut verdicts = vec![Verdict {
+        row: false,
+        document: false,
+    }];
+    while let Some((len, rest)) = rows.split_first_chunk() {
+        let (acl, rest) = rest.split_at(u32::from_be_bytes(*len) as usize);
+        control(0)?;
+        let acl = (!acl.is_empty()).then_some(acl);
+        verdicts.push(acl_verdict(acl, policy, &mut control)?);
+        rows = rest;
+    }
+    let mut page = [0u64; VISIBLE_PAGE as usize / 64];
+    for (at, kind) in kinds.as_chunks::<2>().0.iter().enumerate() {
+        let kind = u16::from_be_bytes(*kind);
+        let verdict = verdicts[usize::from(kind & !DOCUMENT)];
+        let visible = verdict.settle(|| Ok::<_, E>(kind & DOCUMENT != 0))?;
+        page[at / 64] |= u64::from(visible) << (at % 64);
+    }
+    Ok(Some(page))
+}
+
+/// In the number an ACL page gives a node: the node has a `document_id`.
+const DOCUMENT: u16 = 1 << 15;
+
+/// The ACL rows of the [`VISIBLE_PAGE`] ids from `lo`: a number per id (0 without a node row),
+/// two bytes each, then the rows those numbers name, from 1, each after its length. Row 1 is
+/// empty: a node without an ACL. A page holds few distinct rows, so it stays small. With a
+/// catalog the numbers also say which nodes are documents ([`DOCUMENT`]). `None` when the node
+/// or the ACL rows are too wide.
+pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    documents: Option<&Catalog>,
+    lo: NodeId,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Vec<u8>>, E> {
     let (from, to) = (lo.0.to_be_bytes(), (lo.0 + VISIBLE_PAGE).to_be_bytes());
     let place = |key: &[u8]| -> Result<usize, E> {
         Ok((node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize)
     };
     // A relationship can outlive its node (damage the orphan scan repairs), and so can an ACL
     // row: neither makes the node visible.
-    let mut exists = [0u64; VISIBLE_PAGE as usize / 64];
+    let mut kinds = [0u16; VISIBLE_PAGE as usize];
     let mut bytes = 0;
     let rows = txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
         control(0)?;
@@ -1269,28 +1710,51 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
         }
         estimate_node_allocation(node)?;
         let at = place(key)?;
-        exists[at / 64] |= 1 << (at % 64);
+        kinds[at] = 1;
+        if let Some(catalog) = documents {
+            if bytes_have_document_id(catalog, NodeId(lo.0 + at as u64), node)? {
+                kinds[at] |= DOCUMENT;
+            }
+        }
         Ok(())
     });
     if bytes > VISIBLE_PAGE_ROWS {
         return Ok(None);
     }
     rows?;
-    let mut page = [if decide(None)? { u64::MAX } else { 0 }; VISIBLE_PAGE as usize / 64];
-    txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
-        control(estimate_acl_allocation(acl)?)?;
-        let at = place(key)?;
-        let bit = 1 << (at % 64);
-        if decide(Some(acl))? {
-            page[at / 64] |= bit;
-        } else {
-            page[at / 64] &= !bit;
+    let mut distinct = std::collections::HashMap::<Box<[u8]>, u16>::new();
+    let mut listed = 0u32.to_be_bytes().to_vec();
+    let mut wide = false;
+    let rows = txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
+        control(0)?;
+        estimate_acl_allocation(acl)?;
+        let kind = &mut kinds[place(key)?];
+        if *kind == 0 {
+            return Ok(());
         }
+        let number = match distinct.get(acl) {
+            Some(number) => *number,
+            None => {
+                wide = listed.len() + acl.len() > VISIBLE_PAGE_ROWS;
+                if wide {
+                    return Err(StoreError::Corrupt("stops this pass only".into()).into());
+                }
+                listed.extend((acl.len() as u32).to_be_bytes());
+                listed.extend(acl);
+                let number = distinct.len() as u16 + 2;
+                distinct.insert(acl.into(), number);
+                number
+            }
+        };
+        *kind = number | (*kind & DOCUMENT);
         Ok(())
-    })?;
-    for (page, exists) in page.iter_mut().zip(exists) {
-        *page &= exists;
+    });
+    if wide {
+        return Ok(None);
     }
+    rows?;
+    let mut page: Vec<u8> = kinds.iter().flat_map(|kind| kind.to_be_bytes()).collect();
+    page.append(&mut listed);
     Ok(Some(page))
 }
 
@@ -1477,7 +1941,7 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
     if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
         return Ok(false);
     }
-    let Some(encoded) = index_value(value) else {
+    let Some(encoded) = scalar_index_value(value, ty.index_extended(field)) else {
         return Ok(false);
     };
     let mut prefix = index_field_prefix(ty.id, field);
@@ -1491,8 +1955,55 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
     Ok(true)
 }
 
+/// Streams the nodes whose list `field` may hold `value`; the query's predicate decides. Returns
+/// `false`, visiting nothing, when no ready index holds the elements of lists.
+pub fn visit_by_list_element<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn<'_>,
+    ty: &NodeType,
+    field: &str,
+    value: &Value,
+    mut visit: impl FnMut(NodeId) -> Result<(), E>,
+) -> Result<bool, E> {
+    if !ty.index_extended(field) || !ty.index_online(field) || !scalar_indexes_ready(txn)? {
+        return Ok(false);
+    }
+    let Some(encoded) = scalar_index_value(value, true) else {
+        return Ok(false);
+    };
+    let field_prefix = index_field_prefix(ty.id, field);
+    // `x IN 5` is an error. Whether a query raises it must not depend on the index, so the
+    // label is scanned while any node has a scalar here.
+    let key = |tag: u8| [&field_prefix[..], &[tag]].concat();
+    for (from, to) in [
+        (0, ELEMENT),
+        (ELEMENT + 1, LONG_LIST),
+        (LONG_LIST + 1, 0xFF),
+    ] {
+        let any = txn.visit_range::<Halt<E>>(Cf::Idx, &key(from), &key(to), |_, _| Err(Halt::Done));
+        match any {
+            Ok(()) => {}
+            Err(Halt::Done) => return Ok(false),
+            Err(Halt::Error(error)) => return Err(error),
+        }
+    }
+    for entry in [[&[ELEMENT][..], &encoded].concat(), vec![LONG_LIST]] {
+        let prefix = [&field_prefix[..], &entry].concat();
+        txn.visit_prefix::<E>(Cf::Idx, &prefix, |key, _| {
+            visit(node_id_value(&key[prefix.len()..]).map_err(GraphError::from)?)
+        })?;
+    }
+    Ok(true)
+}
+
 /// Split a stored node value into its entity id and encoded row.
-fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+pub(crate) fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+    let (raw, row) = split_node_bytes(bytes)?;
+    let entity_id = std::str::from_utf8(raw);
+    let entity_id = entity_id.map_err(|_| StoreError::Corrupt("node value".into()))?;
+    Ok((entity_id, row))
+}
+
+fn split_node_bytes(bytes: &[u8]) -> Result<(&[u8], &[u8]), StoreError> {
     let corrupt = || StoreError::Corrupt("node value".into());
     let header: [u8; 4] = bytes
         .get(..4)
@@ -1501,8 +2012,7 @@ fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
         .map_err(|_| corrupt())?;
     let len = u32::from_be_bytes(header) as usize;
     let raw = bytes[4..].get(..len).ok_or_else(corrupt)?;
-    let entity_id = std::str::from_utf8(raw).map_err(|_| corrupt())?;
-    Ok((entity_id, &bytes[4 + len..]))
+    Ok((raw, &bytes[4 + len..]))
 }
 
 /// Read one node property without decoding the rest of the row: `None` when
@@ -1540,11 +2050,12 @@ pub fn decode_node_field_with_control<E: From<StoreError>>(
     name: &str,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Value, E> {
-    let (entity_id, row) = split_node(bytes)?;
     if name == "entity_id" {
+        let (entity_id, _) = split_node(bytes)?;
         control(entity_id.len())?;
         return Ok(Value::Str(entity_id.to_string()));
     }
+    let (_, row) = split_node_bytes(bytes)?;
     let located = locate_row_field(row, column, name).map_err(StoreError::from)?;
     if let Some(estimate) = located.estimate {
         control(estimate)?;
@@ -1606,21 +2117,61 @@ pub fn visit_nodes_in_range_with_acl<E: From<GraphError> + From<StoreError>>(
 }
 
 /// [`node_bytes_visible_with_control`] given the node's ACL row as well (from
-/// [`visit_nodes_in_range_with_acl`]). Not for document grants, which read the whole row.
+/// [`visit_nodes_in_range_with_acl`]).
 pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
+    catalog: &Catalog,
+    id: NodeId,
     node_bytes: &[u8],
     acl_bytes: Option<&[u8]>,
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    debug_assert!(policy.knowledge_grants.is_none());
     policy.validate().map_err(GraphError::from)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
-    if let Some(acl_bytes) = acl_bytes {
-        control(estimate_acl_allocation(acl_bytes)?)?;
+    Ok(acl_verdict(acl_bytes, policy, &mut control)?
+        .settle(|| bytes_have_document_id(catalog, id, node_bytes))?)
+}
+
+/// [`existing_node_visible_with_control`] for many nodes asked in id order: their rows are
+/// read by forward iterators instead of a point read each. The policy must be valid.
+pub struct NodeJudge<'a, 'db> {
+    catalog: &'a Catalog,
+    policy: &'a ReadVisibility,
+    acls: SortedReader<'a, 'db>,
+    nodes: SortedReader<'a, 'db>,
+}
+
+impl<'a, 'db> NodeJudge<'a, 'db> {
+    pub fn new(
+        txn: &'a Txn<'db>,
+        catalog: &'a Catalog,
+        policy: &'a ReadVisibility,
+    ) -> Result<Self, GraphError> {
+        policy.validate()?;
+        Ok(Self {
+            catalog,
+            policy,
+            acls: txn.sparse_reader(Cf::Acl)?,
+            nodes: txn.sparse_reader(Cf::Node)?,
+        })
     }
-    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
+
+    pub fn visible<E: From<GraphError> + From<StoreError>>(
+        &mut self,
+        id: NodeId,
+        mut control: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        control(0)?;
+        let key = id.0.to_be_bytes();
+        let verdict = self
+            .acls
+            .with_get(&key, |acl| acl_verdict(acl, self.policy, &mut control))?;
+        verdict.settle(|| {
+            self.nodes
+                .with_get(&key, |node| Ok(stored_document(self.catalog, id, node)?))
+        })
+    }
 }
 
 /// [`visit_edges_of_label`] restricted to owner ids in `[lo, hi)`. `visit` also gets the
@@ -1664,7 +2215,7 @@ pub fn node_exists(txn: &Txn, id: NodeId) -> Result<bool, StoreError> {
     txn.with_get(Cf::Node, &id.0.to_be_bytes(), |bytes| Ok(bytes.is_some()))
 }
 
-enum Halt<E> {
+pub(crate) enum Halt<E> {
     Done,
     Error(E),
 }
@@ -1701,10 +2252,82 @@ pub fn visit_entities_from<E: From<StoreError>>(
     }
 }
 
+/// A bound of a number range: the exact integer when it is one, and its nearest float.
+type NumberBound = (Option<i64>, f64);
+
+/// A number as a bound; an infinity only when the index holds them.
+fn number_bound(value: &Value, extended: bool) -> Option<NumberBound> {
+    match value {
+        Value::Int(value) => Some((Some(*value), *value as f64)),
+        Value::Float(value) if value.is_finite() || extended && value.is_infinite() => {
+            Some((None, *value))
+        }
+        _ => None,
+    }
+}
+
+/// Both ends of a number range, a missing one as the infinity on its side; `None` when the
+/// index does not hold every number of the range, or it is not one of numbers.
+fn number_bounds(
+    extended: bool,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+) -> Option<(NumberBound, NumberBound)> {
+    let bound = |value: Option<&Value>, open: f64| match value {
+        Some(value) => number_bound(value, extended),
+        None => extended.then_some((None, open)),
+    };
+    if lower.is_none() && upper.is_none() {
+        return None;
+    }
+    Some((
+        bound(lower, f64::NEG_INFINITY)?,
+        bound(upper, f64::INFINITY)?,
+    ))
+}
+
+/// The index ranges (tag, first and last value, both inclusive) that hold every number
+/// between two bounds. Integers are keyed by their two's complement and other floats by
+/// their bits, so each sign is a range of its own. A rounded bound is safe: from 2^53 up
+/// every float is an integer, and rounding keeps the order.
+fn number_ranges(
+    (lower_int, lower): NumberBound,
+    (upper_int, upper): NumberBound,
+) -> Vec<(u8, [u8; 8], [u8; 8])> {
+    let mut ranges = Vec::new();
+    // `as` saturates at the ends of i64.
+    let from = lower_int.unwrap_or(lower.ceil() as i64);
+    let to = upper_int.unwrap_or(upper.floor() as i64);
+    for (from, to) in [(from, to.min(-1)), (from.max(0), to)] {
+        if from <= to {
+            ranges.push((b'i', from.to_be_bytes(), to.to_be_bytes()));
+        }
+    }
+    // The bits of a negative float grow as it falls.
+    if lower < 0.0 && lower <= upper {
+        let to = upper.min(-0.0);
+        ranges.push((
+            b'f',
+            to.to_bits().to_be_bytes(),
+            lower.to_bits().to_be_bytes(),
+        ));
+    }
+    if upper > 0.0 && lower <= upper {
+        let from = if lower > 0.0 { lower } else { 0.0 };
+        ranges.push((
+            b'f',
+            from.to_bits().to_be_bytes(),
+            upper.to_bits().to_be_bytes(),
+        ));
+    }
+    ranges
+}
+
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
-/// when no ready index can answer. Only string bounds/prefixes are accelerated;
-/// other bounds require a scan because the v2 index cannot prove completeness.
+/// when no ready index can answer: strings, dates and times, and numbers. An index that
+/// leaves out the infinities ([`NodeType::index_extended`]) needs two finite bounds
+/// for numbers, because an infinity matches a range open at one end.
 pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     txn: &Txn<'_>,
     ty: &NodeType,
@@ -1730,35 +2353,37 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         key
     };
     if let Some(prefix) = prefix {
-        let mut escaped = Vec::new();
-        put_bytes(&mut escaped, prefix.as_bytes());
-        escaped.truncate(escaped.len() - 2);
-        let lo = key(b's', &escaped);
+        let lo = key(b's', &text_head(prefix)[1..]);
         let mut hi = lo.clone();
         hi.push(0xFF);
         hi.extend_from_slice(&[0xFF; 9]);
         ranges.push((lo, hi));
-    } else if [lower, upper].into_iter().flatten().count() > 0
-        && [lower, upper]
-            .into_iter()
-            .flatten()
-            .all(|v| matches!(v, Value::Str(_)))
-    {
-        let lo = match lower {
-            Some(value) => key(b's', &index_value(value).expect("string")[1..]),
-            None => key(b's', &[]),
-        };
-        let hi = match upper {
-            Some(value) => upper_end(key(b's', &index_value(value).expect("string")[1..])),
-            None => key(b't', &[]),
-        };
-        ranges.push((lo, hi));
+    } else if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
+        // Every number between the two is indexed. The query's predicate performs the exact
+        // comparisons.
+        for (tag, from, to) in number_ranges(lower, upper) {
+            ranges.push((key(tag, &from), upper_end(key(tag, &to))));
+        }
     } else {
-        // Only string ranges are complete in the v2 index. Numeric ranges may
-        // match unindexed infinities, and other comparable values (e.g. lists)
-        // have no range encoding. Scan until versioned indexes can prove
-        // completeness; the query's predicate performs exact comparisons.
-        return Ok(false);
+        // String, date and time ranges are complete in the v2 index. Other comparable values
+        // (e.g. lists) have no range encoding.
+        let bound = |value: &Value| match value {
+            Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
+            Value::Str(_) => index_value(value),
+            Value::Temporal(value) => temporal_bound(value),
+            _ => None,
+        };
+        let (lo, hi) = (lower.map(bound), upper.map(bound));
+        let tag = match (&lo, &hi) {
+            (Some(None), _) | (_, Some(None)) | (None, None) => return Ok(false),
+            (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return Ok(false),
+            (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
+        };
+        let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
+        let hi = hi
+            .flatten()
+            .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
+        ranges.push((lo, hi));
     }
     for (lo, hi) in ranges {
         txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {
@@ -2063,7 +2688,6 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
     if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
         return Err(GraphError::BadSignature(et.name.clone()).into());
     }
-    txn.database().bulk_watch.note(et.id);
     let out = edge_key(src, et.id, dst, id);
     txn.depend(Cf::Out, &out);
     let previous = txn.with_get(Cf::Out, &out, |bytes| {
@@ -2117,7 +2741,15 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
         }
     }
     row.schema_version = schema_version;
-    apply_props(&mut row, &et.columns, props);
+    let set = apply_props(&mut row, &et.columns, props);
+    // The merge key of a relationship that existed is what found it: it was not set again.
+    let keys = et
+        .merge_key_fields
+        .iter()
+        .filter(|key| props.contains_key(*key));
+    let keys = if existed { keys.count() as u64 } else { 0 };
+    txn.changes.properties_set += set - keys;
+    txn.changes.relationships_created += u64::from(!existed);
     if txn.has_typed_property_format() {
         check_property_types(&row, &et.columns, &et.name)?;
     }
@@ -2184,8 +2816,8 @@ pub fn decode_edge_field_with_control<E: From<StoreError>>(
 pub const EDGE_SOURCES: &str = "acl_sources";
 
 /// H2: may a reader see relationship `row` of `edge_type` on the table axis? A relationship
-/// that declares `acl_sources` is judged like a node on its `sources` (any table readable);
-/// one that declares none follows its endpoints alone.
+/// that declares `acl_sources` is judged like a node on its `sources` (any table readable, none
+/// denied); one that declares none follows its endpoints alone, unless a table is denied.
 pub fn edge_row_readable(
     catalog: Option<&Catalog>,
     edge_type: EdgeTypeId,
@@ -2195,26 +2827,43 @@ pub fn edge_row_readable(
     if !policy.tables_engaged() {
         return true;
     }
+    match edge_sources(catalog, edge_type, row) {
+        // Nothing says that no denied table wrote it.
+        None => policy.denied_tables.is_empty(),
+        Some(tables) => policy.reads_tables(&tables),
+    }
+}
+
+/// The tables relationship `row` declares in [`EDGE_SOURCES`], or `None` when it declares
+/// none. Anything but a string or a list of them names no table, which no reader may read.
+fn edge_sources(
+    catalog: Option<&Catalog>,
+    edge_type: EdgeTypeId,
+    row: &Row,
+) -> Option<Vec<String>> {
     let declared = catalog
         .and_then(|c| c.edge_types.iter().find(|t| t.id == edge_type))
         .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
         .and_then(|c| row.columns.get(&c.id))
         .or_else(|| row.extra.get(EDGE_SOURCES));
+    declared_sources(declared)
+}
+
+fn declared_sources(declared: Option<&Value>) -> Option<Vec<String>> {
+    let name = |v: &Value| match v {
+        Value::Str(s) => Some(s.clone()),
+        _ => None,
+    };
     match declared {
-        None | Some(Value::Null) => true,
-        Some(Value::List(items)) => {
-            let tables: Vec<String> = items
+        None | Some(Value::Null) => None,
+        Some(Value::List(items)) => Some(
+            items
                 .iter()
-                .filter_map(|v| match v {
-                    Value::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            // A non-string entry is no table name: fail closed.
-            tables.len() == items.len() && policy.reads_tables(&tables)
-        }
-        Some(Value::Str(s)) => policy.reads_tables(std::slice::from_ref(s)),
-        Some(_) => false,
+                .map(name)
+                .collect::<Option<_>>()
+                .unwrap_or_default(),
+        ),
+        Some(v) => Some(name(v).into_iter().collect()),
     }
 }
 
@@ -2235,10 +2884,34 @@ pub fn edge_bytes_readable<E: From<StoreError>>(
         .map(|c| c.id);
     let located = locate_row_field(bytes, column, EDGE_SOURCES).map_err(StoreError::from)?;
     if located.estimate.is_none() {
-        return Ok(true);
+        return Ok(policy.denied_tables.is_empty());
     }
     let row = decode_edge_row_with_control(bytes, control)?;
     Ok(edge_row_readable(Some(catalog), edge_type, &row, policy))
+}
+
+/// The tables that wrote relationship `row`, for its property rules.
+pub fn edge_tables(catalog: Option<&Catalog>, edge_type: EdgeTypeId, row: &Row) -> ElementTables {
+    ElementTables::new(&edge_sources(catalog, edge_type, row).unwrap_or_default())
+}
+
+/// [`edge_tables`] of an encoded row.
+pub fn edge_bytes_tables<E: From<StoreError>>(
+    catalog: &Catalog,
+    edge_type: EdgeTypeId,
+    bytes: &[u8],
+    control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<ElementTables, E> {
+    let column = catalog
+        .edge_types
+        .iter()
+        .find(|t| t.id == edge_type)
+        .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
+        .map(|c| c.id);
+    let declared = decode_edge_field_with_control(bytes, column, EDGE_SOURCES, control)?;
+    Ok(ElementTables::new(
+        &declared_sources(Some(&declared)).unwrap_or_default(),
+    ))
 }
 
 /// Stream directional adjacency without copying stored edge property values.
@@ -2277,7 +2950,7 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
             StoreError::Corrupt("adjacency requires out or in column family".into()).into(),
         );
     }
-    txn.visit_prefix::<E>(cf, prefix, |key, _| {
+    txn.visit_adjacency::<E>(cf, prefix, |key| {
         let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
         visit(EdgeRef {
             edge_type,
@@ -2286,6 +2959,76 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
         })
     })
 }
+
+/// The longest list read whole, and kept in memory, to find the relationships that end on a
+/// given node: in a longer one they are looked for.
+const SHORT_LIST: usize = 64;
+
+/// Stream the relationships of `node` whose other end is `other`, in the order of
+/// [`visit_edges`], without reading the rest of a long list: a relationship's key goes on
+/// with its other end. `types` limits the relationship types; empty, every type of `catalog`.
+pub fn visit_edges_to<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    catalog: &Catalog,
+    cf: Cf,
+    (node, other): (NodeId, NodeId),
+    types: &[EdgeTypeId],
+    mut visit: impl FnMut(EdgeRef) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut each = |key: &[u8]| {
+        let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
+        visit(EdgeRef {
+            edge_type,
+            other,
+            id,
+        })
+    };
+    let end = other.0.to_be_bytes();
+    let mut key = [0; 26];
+    key[..8].copy_from_slice(&node.0.to_be_bytes());
+    let every: Vec<EdgeTypeId>;
+    let mut types = types;
+    if types.is_empty() {
+        if let Some(list) = txn.short_adjacency(cf, &key[..8], SHORT_LIST)? {
+            for rest in list.as_chunks::<18>().0.iter().filter(|r| r[2..10] == end) {
+                key[8..].copy_from_slice(rest);
+                each(&key)?;
+            }
+            return Ok(());
+        }
+        let ids: std::collections::BTreeSet<_> =
+            catalog.edge_types.iter().map(|ty| ty.id.0).collect();
+        every = ids.into_iter().map(EdgeTypeId).collect();
+        types = &every;
+    }
+    for ty in types {
+        key[8..10].copy_from_slice(&ty.0.to_be_bytes());
+        if let Some(list) = txn.short_adjacency(cf, &key[..10], SHORT_LIST)? {
+            // Sorted by the other end.
+            let (mut lo, mut hi) = (0, list.len() / 16);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if list[mid * 16..mid * 16 + 8] < end[..] {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for rest in list[lo * 16..].as_chunks::<16>().0 {
+                if rest[..8] != end {
+                    break;
+                }
+                key[10..].copy_from_slice(rest);
+                each(&key)?;
+            }
+            continue;
+        }
+        key[10..18].copy_from_slice(&end);
+        txn.visit_prefix::<E>(cf, &key[..18], |key, _| each(key))?;
+    }
+    Ok(())
+}
+
 fn edges(txn: &Txn, cf: Cf, node: NodeId) -> Result<Vec<EdgeRef>, GraphError> {
     let mut found = Vec::new();
     visit_edges::<GraphError>(txn, cf, node, |edge| {
@@ -2339,6 +3082,7 @@ pub fn delete_edge(
     })?;
     txn.visit_prefix_for_update::<StoreError>(Cf::In, &incoming, |_, _| Ok(()))?;
     if exists {
+        txn.changes.relationships_deleted += 1;
         let mut removals = Vec::new();
         if txn.has_relationship_index_format() {
             let catalog = crate::catalog::load(txn)?;
@@ -2500,6 +3244,8 @@ pub fn detach_delete_with_control<E: From<GraphError> + From<StoreError>>(
         control(row_bytes.saturating_mul(ty.fulltext.len()))?;
         update_node_indexes(txn, ty, id, &record.row, &Row::default())?;
     }
+    txn.changes.nodes_deleted += 1;
+    txn.changes.relationships_deleted += (outgoing.len() + incoming.len()) as u64;
     for edge in outgoing {
         txn.delete(Cf::Out, edge_key(id, edge.edge_type, edge.other, edge.id));
         txn.delete(Cf::In, edge_key(edge.other, edge.edge_type, id, edge.id));
@@ -2576,121 +3322,152 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
         crate::relationship_index::check(&txn, catalog).map_err(|e| err(&e))?;
     }
     let ready = scalar_indexes_ready(&txn).map_err(|e| err(&e))?;
-    let mut seen = HashSet::new();
-    check_each(&txn, Cf::Pk, |key, value| {
-        let mut input = key;
-        let entity_id =
-            String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
-        let ty = TypeId(get_u16(&mut input).map_err(|e| err(&e))?);
-        let id = node_id_value(value).map_err(|e| err(&e))?;
-        if !seen.insert(id) {
-            return Err(format!("node id {id:?} is used by two pk entries"));
-        }
-        let (stored, _) = read_node(&txn, id)
-            .map_err(|e| err(&e))?
-            .ok_or(format!("pk {entity_id} points to missing node"))?;
-        if stored != entity_id || id.type_id() != ty {
-            return Err(format!("pk {entity_id} and node {id:?} disagree"));
-        }
-        Ok(())
-    })?;
-    check_each(&txn, Cf::Node, |key, value| {
-        let id = node_id_value(key).map_err(|e| err(&e))?;
-        let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
-        let ty = catalog
-            .as_ref()
-            .and_then(|c| c.node_types.iter().find(|ty| ty.id == id.type_id()));
-        if typed && ty.is_none() {
-            return Err(format!(
-                "node {id:?} has no catalog type {:?}",
-                id.type_id()
-            ));
-        }
-        if let Some(ty) = ty {
-            if typed {
-                check_property_types(&row, &ty.columns, &ty.label).map_err(|e| err(&e))?;
+    // One thread per family, each reading it in storage order. A record and its mirror in another
+    // family are compared by sum, because a lookup for each takes hours on a large graph. Sums
+    // that differ send the check through again, with the lookups, to name the record.
+    let catalog = catalog.as_ref();
+    let keys = |txn: &Txn, find: bool| {
+        let mut sum = Sum::default();
+        check_each(txn, Cf::Pk, |key, value| {
+            if !find {
+                sum.add(&[key, value]);
+                return Ok(());
             }
-            if ready {
-                for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    if let Some(key) = property_value(&row, ty, field)
-                        .and_then(|v| index_key(&index_field_prefix(ty.id, field), v, id))
-                    {
-                        if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
-                            return Err(format!(
-                                "missing index entry for {}.{field} node {id:?}",
-                                ty.label
-                            ));
+            let mut input = key;
+            let entity_id = String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?)
+                .map_err(|e| err(&e))?;
+            let ty = TypeId(get_u16(&mut input).map_err(|e| err(&e))?);
+            let id = node_id_value(value).map_err(|e| err(&e))?;
+            // Two keys of one node fail here too: a node holds one entity id.
+            let (stored, _) = read_node(txn, id)
+                .map_err(|e| err(&e))?
+                .ok_or(format!("pk {entity_id} points to missing node"))?;
+            if stored != entity_id || id.type_id() != ty {
+                return Err(format!("pk {entity_id} and node {id:?} disagree"));
+            }
+            Ok(())
+        })
+        .map(|()| sum)
+    };
+    let nodes = |txn: &Txn, find: bool| {
+        let (mut sum, mut indexed) = (Sum::default(), Sum::default());
+        let mut counter = None;
+        check_each(txn, Cf::Node, |key, value| {
+            let id = node_id_value(key).map_err(|e| err(&e))?;
+            let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
+            let ty = catalog.and_then(|c| c.node_types.iter().find(|ty| ty.id == id.type_id()));
+            if typed && ty.is_none() {
+                return Err(format!(
+                    "node {id:?} has no catalog type {:?}",
+                    id.type_id()
+                ));
+            }
+            if let Some(ty) = ty {
+                if typed {
+                    check_property_types(&row, &ty.columns, &ty.label).map_err(|e| err(&e))?;
+                }
+                if ready {
+                    for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
+                        let prefix = index_field_prefix(ty.id, field);
+                        let extended = ty.index_extended(field);
+                        for key in index_keys(&prefix, &row, ty, field, id, extended) {
+                            if !find {
+                                indexed.add(&[&key]);
+                            } else if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
+                                return Err(format!(
+                                    "missing index entry for {}.{field} node {id:?}",
+                                    ty.label
+                                ));
+                            }
                         }
                     }
                 }
             }
-        }
-        let pk = txn
-            .get(Cf::Pk, &pk_key(&entity_id, id.type_id()))
-            .map_err(|e| err(&e))?;
-        if pk.as_deref() != Some(&id.0.to_be_bytes()[..]) {
-            return Err(format!("node {id:?} has no matching pk"));
-        }
-        let counter = txn
-            .get(Cf::Meta, &crate::alloc::node_counter_key(id.type_id()))
-            .map_err(|e| err(&e))?
-            .ok_or(format!("no id counter for type {:?}", id.type_id()))?;
-        let end = u64::from_be_bytes(
-            counter
-                .as_slice()
-                .try_into()
-                .map_err(|_| "bad counter".to_string())?,
-        );
-        if id.seq() >= end {
-            return Err(format!("node {id:?} is above its counter {end}"));
-        }
-        Ok(())
-    })?;
-    if ready {
-        if let Some(catalog) = &catalog {
-            for ty in &catalog.node_types {
-                for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    let prefix = index_field_prefix(ty.id, field);
-                    txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
-                        let bad = || {
-                            StoreError::Corrupt(format!(
-                                "stale index entry for {}.{field}",
-                                ty.label
-                            ))
-                        };
-                        let tail = key.get(key.len().saturating_sub(8)..).ok_or_else(bad)?;
-                        let id = node_id_value(tail)?;
-                        let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
-                        let (_, row) = decode_node(&bytes)?;
-                        let expected =
-                            property_value(&row, ty, field).and_then(|v| index_key(&prefix, v, id));
-                        if id.type_id() != ty.id || expected.as_deref() != Some(key) {
-                            return Err(bad());
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| err(&e))?;
+            let pk = pk_key(&entity_id, id.type_id());
+            if !find {
+                sum.add(&[&pk, &id.0.to_be_bytes()]);
+            } else if txn.get(Cf::Pk, &pk).map_err(|e| err(&e))?.as_deref()
+                != Some(&id.0.to_be_bytes()[..])
+            {
+                return Err(format!("node {id:?} has no matching pk"));
+            }
+            if let Some((ty, end)) = counter {
+                if ty == id.type_id() && id.seq() < end {
+                    return Ok(());
+                }
+            }
+            let bytes = txn
+                .get(Cf::Meta, &crate::alloc::node_counter_key(id.type_id()))
+                .map_err(|e| err(&e))?
+                .ok_or(format!("no id counter for type {:?}", id.type_id()))?;
+            let end = u64::from_be_bytes(
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "bad counter".to_string())?,
+            );
+            if id.seq() >= end {
+                return Err(format!("node {id:?} is above its counter {end}"));
+            }
+            counter = Some((id.type_id(), end));
+            Ok(())
+        })
+        .map(|()| (sum, indexed))
+    };
+    let entries = |txn: &Txn, find: bool| {
+        let mut sum = Sum::default();
+        if ready {
+            if let Some(catalog) = catalog {
+                for ty in &catalog.node_types {
+                    for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
+                        let prefix = index_field_prefix(ty.id, field);
+                        txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
+                            if !find {
+                                sum.add(&[key]);
+                                return Ok(());
+                            }
+                            let bad = || {
+                                StoreError::Corrupt(format!(
+                                    "stale index entry for {}.{field}",
+                                    ty.label
+                                ))
+                            };
+                            let tail = key.get(key.len().saturating_sub(8)..).ok_or_else(bad)?;
+                            let id = node_id_value(tail)?;
+                            let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
+                            let (_, row) = decode_node(&bytes)?;
+                            let extended = ty.index_extended(field);
+                            let expected = index_keys(&prefix, &row, ty, field, id, extended);
+                            if id.type_id() != ty.id || !expected.iter().any(|entry| entry == key) {
+                                return Err(bad());
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| err(&e))?;
+                    }
                 }
             }
         }
-    }
-    txn.visit_prefix::<StoreError>(Cf::Acl, &[], |key, value| {
-        let id = node_id_value(key)?;
-        if txn.get(Cf::Node, &node_key(id))?.is_none() {
-            return Err(StoreError::Corrupt(
-                "private ACL references a missing node".into(),
-            ));
-        }
-        decode_node_acl(value)?;
-        Ok(())
-    })
-    .map_err(|e| err(&e))?;
-    for (cf, mirror) in [(Cf::Out, Cf::In), (Cf::In, Cf::Out)] {
-        check_each(&txn, cf, |key, value| {
+        txn.visit_prefix::<StoreError>(Cf::Acl, &[], |key, value| {
+            let id = node_id_value(key)?;
+            if txn.get(Cf::Node, &node_key(id))?.is_none() {
+                return Err(StoreError::Corrupt(
+                    "private ACL references a missing node".into(),
+                ));
+            }
+            decode_node_acl(value)?;
+            Ok(())
+        })
+        .map_err(|e| err(&e))
+        .map(|()| sum)
+    };
+    let edges = |txn: &Txn, cf: Cf, mirror: Cf, find: bool| {
+        let mut sum = Sum::default();
+        let mut checked = None;
+        check_each(txn, cf, |key, value| {
             let (a, ty, b, id) = decode_edge_key(key).map_err(|e| err(&e))?;
             if cf == Cf::Out && typed {
                 let definition = catalog
-                    .as_ref()
                     .and_then(|c| c.edge_types.iter().find(|edge| edge.id == ty))
                     .ok_or_else(|| format!("edge {id:?} has no catalog type {ty:?}"))?;
                 let row = decode_row(value).map_err(|e| err(&e))?;
@@ -2702,16 +3479,24 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             // endpoints each get checked here once (fix round 1, reviewer
             // Important 2b — previously a dangling edge, endpoint deleted
             // out from under it, passed this check silently).
-            if txn
-                .get(Cf::Node, &node_key(a))
-                .map_err(|e| err(&e))?
-                .is_none()
+            // Rows of one node follow each other.
+            if checked != Some(a)
+                && txn
+                    .get(Cf::Node, &node_key(a))
+                    .map_err(|e| err(&e))?
+                    .is_none()
             {
                 return Err(format!(
                     "edge {a:?} {ty:?} {b:?} has a missing endpoint {a:?}"
                 ));
             }
-            if txn
+            checked = Some(a);
+            if !find {
+                match cf {
+                    Cf::Out => sum.add(&[key]),
+                    _ => sum.add(&[&edge_key(b, ty, a, id)]),
+                }
+            } else if txn
                 .get(mirror, &edge_key(b, ty, a, id))
                 .map_err(|e| err(&e))?
                 .is_none()
@@ -2722,9 +3507,45 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                 ));
             }
             Ok(())
-        })?;
+        })
+        .map(|()| sum)
+    };
+    let agree = |find: bool| -> Result<bool, String> {
+        std::thread::scope(|scope| {
+            let keys = scope.spawn(move || keys(&db.begin(), find));
+            let nodes = scope.spawn(move || nodes(&db.begin(), find));
+            let entries = scope.spawn(move || entries(&db.begin(), find));
+            let out = scope.spawn(move || edges(&db.begin(), Cf::Out, Cf::In, find));
+            let into = scope.spawn(move || edges(&db.begin(), Cf::In, Cf::Out, find));
+            let crashed = |_| "a check pass crashed".to_owned();
+            let keys = keys.join().map_err(crashed)??;
+            let (nodes, indexed) = nodes.join().map_err(crashed)??;
+            let entries = entries.join().map_err(crashed)??;
+            let (out, into) = (out.join(), into.join());
+            let (out, into) = (out.map_err(crashed)??, into.map_err(crashed)??);
+            Ok(keys == nodes && indexed == entries && out == into)
+        })
+    };
+    if !agree(false)? {
+        agree(true)?;
     }
     Ok(())
+}
+
+/// The same for the same records in any order.
+#[derive(Default, PartialEq)]
+struct Sum(u128);
+impl Sum {
+    fn add(&mut self, record: &[&[u8]]) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let half = |seed: u8| {
+            let mut hasher = DefaultHasher::new();
+            seed.hash(&mut hasher);
+            record.hash(&mut hasher);
+            u128::from(hasher.finish())
+        };
+        self.0 = self.0.wrapping_add(half(0) << 64 | half(1));
+    }
 }
 
 /// Streams a family, so a check needs no memory for the graph it reads.
@@ -2788,47 +3609,32 @@ mod tests {
     }
 
     #[test]
-    fn visibility_without_document_grants_does_not_allocate_the_node_payload() {
+    fn judging_a_node_costs_the_reader_nothing() {
         let (_dir, _resources, db, catalog, id) = visibility_fixture();
         let txn = db.begin();
         for (principal, expected) in [("alice", true), ("bob", false)] {
-            let mut charged = 0usize;
             let policy = ReadVisibility {
                 principals: vec![principal.into()],
                 ..Default::default()
             };
             let visible =
                 node_visible_with_control::<GraphError>(&txn, &catalog, id, &policy, |bytes| {
-                    charged = charged.checked_add(bytes).unwrap();
-                    if charged > 16_384 {
-                        Err(GraphError::Catalog("synthetic allocation limit".into()))
-                    } else {
-                        Ok(())
-                    }
+                    assert_eq!(bytes, 0);
+                    Ok(())
                 })
                 .unwrap();
             assert_eq!(visible, expected);
-            assert!(charged > 0 && charged < 16_384);
         }
+        // The deadline is still asked.
         let error = node_visible_with_control::<GraphError>(
             &txn,
             &catalog,
             id,
             &ReadVisibility::default(),
-            |bytes| {
-                if bytes == 0 {
-                    Ok(())
-                } else {
-                    Err(GraphError::Catalog(
-                        "synthetic ACL admission refusal".into(),
-                    ))
-                }
-            },
+            |_| Err(GraphError::Catalog("synthetic deadline".into())),
         )
         .unwrap_err();
-        assert!(
-            matches!(error, GraphError::Catalog(ref text) if text == "synthetic ACL admission refusal")
-        );
+        assert!(matches!(error, GraphError::Catalog(ref text) if text == "synthetic deadline"));
     }
 
     #[test]
@@ -2843,18 +3649,13 @@ mod tests {
         with_grants.allow_all = true;
         with_grants.knowledge_grants = Some(vec![]);
         assert!(!node_visible(&txn, &catalog, id, &with_grants).unwrap());
-        let error =
+        // Document grants learn that the node is a document without paying for its payload.
+        let hidden =
             node_visible_with_control::<GraphError>(&txn, &catalog, id, &with_grants, |bytes| {
-                if bytes > 16_384 {
-                    Err(GraphError::Catalog("full document admission".into()))
-                } else {
-                    Ok(())
-                }
-            })
-            .unwrap_err();
-        assert!(
-            matches!(error, GraphError::Catalog(ref text) if text == "full document admission")
-        );
+                assert!(bytes < 16_384);
+                Ok(())
+            });
+        assert!(!hidden.unwrap());
         for deny_all in [false, true] {
             let mut check = policy.clone();
             check.deny_all = deny_all;
@@ -2876,6 +3677,102 @@ mod tests {
             ..Default::default()
         };
         assert!(node_visible(&txn, &catalog, id, &invalid).is_err());
+    }
+
+    #[test]
+    fn a_schema_change_reaches_the_pages_kept_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = Resources::new(StoreConfig::for_tests());
+        let mapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Doc","properties":["document_id"]}]}"#,
+        );
+        let db = Database::open(dir.path(), &resources).unwrap();
+        let catalog = db.apply_ontology(&mapping.unwrap()).unwrap();
+        let mut txn = db.begin();
+        let row = BTreeMap::from([("document_id".into(), Value::Str("d".into()))]);
+        let id = merge_node(&mut txn, &catalog, "Doc", "a", &row).unwrap();
+        txn.commit().unwrap();
+        let policy = ReadVisibility {
+            allow_all: true,
+            knowledge_grants: Some(vec![]),
+            ..Default::default()
+        };
+        every_visibility_check_agrees(&db.begin(), &catalog, id, &policy);
+        assert!(!node_visible(&db.begin(), &catalog, id, &policy).unwrap());
+        let mut txn = db.begin();
+        crate::catalog::drop_property(&mut txn, "Doc", "document_id").unwrap();
+        txn.commit().unwrap();
+        let catalog = db.catalog().unwrap().unwrap();
+        every_visibility_check_agrees(&db.begin(), &catalog, id, &policy);
+        assert!(node_visible(&db.begin(), &catalog, id, &policy).unwrap());
+    }
+
+    #[test]
+    fn a_page_of_long_access_lists_is_left_to_single_reads() {
+        let (_dir, _resources, db, catalog, _) = visibility_fixture();
+        let list = |i: usize| {
+            let mut allow = vec!["alice".to_string()];
+            allow.extend((0..3_000).map(|n| format!("group:{i}:{n:040}")));
+            allow
+        };
+        let mut txn = db.begin();
+        let label = &catalog.node_types.last().unwrap().label;
+        let ids: Vec<_> = (0..12)
+            .map(|i| {
+                let id = merge_node(&mut txn, &catalog, label, &format!("{i}"), &BTreeMap::new());
+                let allow = list(i);
+                let acl = NodeAcl {
+                    allow,
+                    ..Default::default()
+                };
+                set_node_acl(&mut txn, *id.as_ref().unwrap(), &acl).unwrap();
+                id.unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
+        let policy = ReadVisibility {
+            principals: vec!["alice".into()],
+            ..Default::default()
+        };
+        let txn = db.begin();
+        let first = NodeId(ids[0].0 - ids[0].0 % VISIBLE_PAGE);
+        let page = visible_page::<GraphError>(&txn, &catalog, first, &policy, |_| Ok(()));
+        assert!(page.unwrap().is_none());
+        assert!(node_visible(&txn, &catalog, ids[11], &policy).unwrap());
+    }
+
+    /// Each way to judge a node, against the policy on its fully decoded record.
+    fn every_visibility_check_agrees(
+        txn: &Txn,
+        catalog: &Catalog,
+        id: NodeId,
+        policy: &ReadVisibility,
+    ) {
+        let free = |_| Ok::<_, GraphError>(());
+        let (_, expected, _) = get_node_with_visibility_and_control(txn, catalog, id, policy, free)
+            .unwrap()
+            .unwrap();
+        let node = txn.get(Cf::Node, &node_key(id)).unwrap().unwrap();
+        let acl = txn.get(Cf::Acl, &node_key(id)).unwrap();
+        let acl = acl.as_deref();
+        // The second time from memory, when the transaction changed nothing.
+        let first = NodeId(id.0 - id.0 % VISIBLE_PAGE);
+        let at = (id.0 - first.0) as usize;
+        let page = || visible_page(txn, catalog, first, policy, free).unwrap();
+        let page = || page().expect("short rows")[at / 64] >> (at % 64) & 1 == 1;
+        let checks = [
+            node_visible(txn, catalog, id, policy).unwrap(),
+            node_bytes_visible_with_control(txn, catalog, id, &node, policy, free).unwrap(),
+            existing_node_visible_with_control(txn, catalog, id, policy, free).unwrap(),
+            node_acl_bytes_visible(catalog, id, &node, acl, policy, free).unwrap(),
+            NodeJudge::new(txn, catalog, policy)
+                .unwrap()
+                .visible(id, free)
+                .unwrap(),
+            page(),
+            page(),
+        ];
+        assert_eq!(checks, [expected; 7], "{policy:?} {acl:?}");
     }
 
     #[test]
@@ -2942,23 +3839,37 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut txn = db.begin();
-        for acl in acls {
-            set_node_acl(&mut txn, id, &acl).unwrap();
-            for policy in &policies {
-                let expected = get_node_with_visibility_and_control::<GraphError>(
-                    &txn,
-                    &catalog,
-                    id,
-                    policy,
-                    |_| Ok(()),
-                )
-                .unwrap()
-                .unwrap()
-                .1;
-                assert_eq!(node_visible(&txn, &catalog, id, policy).unwrap(), expected);
+        for document in [Value::Str("doc-1".into()), Value::Null] {
+            let mut txn = db.begin();
+            update_node(
+                &mut txn,
+                &catalog,
+                id,
+                &BTreeMap::from([
+                    ("document_id".into(), document),
+                    // Short enough for a page of rows to be judged at once.
+                    ("payload".into(), Value::Str("x".into())),
+                ]),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            for acl in acls.iter().map(Some).chain([None]) {
+                let mut txn = db.begin();
+                match acl {
+                    Some(acl) => set_node_acl(&mut txn, id, acl).unwrap(),
+                    None => txn.delete(Cf::Acl, node_key(id)),
+                }
+                for policy in &policies {
+                    every_visibility_check_agrees(&txn, &catalog, id, policy);
+                }
+                txn.commit().unwrap();
+                let txn = db.begin();
+                for policy in &policies {
+                    every_visibility_check_agrees(&txn, &catalog, id, policy);
+                }
             }
         }
+        let mut txn = db.begin();
         txn.delete(Cf::Acl, node_key(id));
         for policy in &policies {
             let expected = get_node_with_visibility_and_control::<GraphError>(
@@ -3172,6 +4083,56 @@ mod tests {
     }
 
     #[test]
+    fn a_named_end_is_found_in_short_long_and_just_emptied_lists() {
+        let (_dir, _res, db, cat) = setup();
+        let (node, ty) = (NodeId(5), cat.edge_types[0].id);
+        let to = |txn: &Txn<'_>, other, types: &[EdgeTypeId]| {
+            let mut found = Vec::new();
+            visit_edges_to::<GraphError>(txn, &cat, Cf::Out, (node, other), types, |edge| {
+                assert_eq!((edge.edge_type, edge.other), (ty, other));
+                found.push(edge.id.0);
+                Ok(())
+            })
+            .unwrap();
+            found
+        };
+        // Every size around the limit, then deleted from the front down to nothing: each
+        // commit has to be seen by the next read, whatever the one before kept.
+        for size in [1, SHORT_LIST as u64, SHORT_LIST as u64 + 1, 2000] {
+            let mut seed = db.begin();
+            for other in 0..size {
+                for id in [3, 4] {
+                    let key = edge_key(node, ty, NodeId(other * 2), EdgeId(id));
+                    seed.put(Cf::Out, key, Vec::new());
+                }
+            }
+            seed.commit().unwrap();
+            let mut left = 0;
+            while left < size {
+                let txn = db.begin();
+                for types in [&[ty][..], &[]] {
+                    assert_eq!(to(&txn, NodeId(left * 2), types), [3, 4]);
+                    assert_eq!(to(&txn, NodeId(size * 2 - 2), types), [3, 4]);
+                    assert!(to(&txn, NodeId(left * 2 + 1), types).is_empty());
+                    assert!(to(&txn, NodeId(size * 2), types).is_empty());
+                }
+                let next = (left + size.div_ceil(3)).min(size);
+                let mut gone = db.begin();
+                for other in left..next {
+                    for id in [3, 4] {
+                        gone.delete(Cf::Out, edge_key(node, ty, NodeId(other * 2), EdgeId(id)));
+                    }
+                }
+                assert!(to(&gone, NodeId(left * 2), &[ty]).is_empty());
+                gone.commit().unwrap();
+                assert!(to(&db.begin(), NodeId(left * 2), &[ty]).is_empty());
+                assert_eq!(to(&txn, NodeId(left * 2), &[ty]), [3, 4]);
+                left = next;
+            }
+        }
+    }
+
+    #[test]
     fn typed_adjacency_validates_family_and_stops_on_callback_error() {
         let (_dir, _res, db, _cat) = setup();
         let node = NodeId(1);
@@ -3216,7 +4177,7 @@ mod tests {
                 .unwrap();
         mapping.nodes[0].indexed_fields.push("name".into());
         let mut migration = db.begin();
-        db.stage_ontology(&mut migration, &mapping).unwrap();
+        db.stage_ontology(&mut migration, &mapping, true).unwrap();
         let mut writer = db.begin();
         merge_node(
             &mut writer,
@@ -3522,6 +4483,81 @@ mod tests {
         db.build_pending_indexes().unwrap();
         let cat = db.catalog().unwrap().unwrap();
         (dir, resources, db, cat, source, target)
+    }
+
+    #[test]
+    fn a_relationship_index_recreated_while_its_drop_is_running_ends_exact() {
+        let (_dir, resources, mut db, cat) = setup();
+        let role = |value: String| props(&[("role", Value::Str(value))]);
+        let mut seed = db.begin();
+        let company = merge_node(&mut seed, &cat, "Company", "k", &BTreeMap::new()).unwrap();
+        let people: Vec<_> = (0..40)
+            .map(|i| {
+                merge_node(
+                    &mut seed,
+                    &cat,
+                    "Customer",
+                    &format!("c{i}"),
+                    &BTreeMap::new(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let set = |txn: &mut Txn, cat: &Catalog, i: usize, value: String| {
+            merge_edge(txn, cat, people[i], "WORKS_AT", company, &role(value)).unwrap();
+        };
+        for i in 0..40 {
+            set(&mut seed, &cat, i, format!("old{i}"));
+        }
+        seed.commit().unwrap();
+        db.enable_relationship_index_format(&resources).unwrap();
+        let change = |create: bool| {
+            let mut ddl = db.begin();
+            if create {
+                crate::catalog::create_relationship_index(&mut ddl, "WORKS_AT", "role", None, false)
+            } else {
+                let name = "index_rel_WORKS_AT_role";
+                crate::catalog::drop_index(&mut ddl, crate::catalog::IndexTarget::Name(name), false)
+            }
+            .unwrap();
+            ddl.commit().unwrap();
+        };
+        let write = |i: usize, value: String| {
+            let mut txn = db.begin();
+            set(&mut txn, &db.catalog().unwrap().unwrap(), i, value);
+            txn.commit().unwrap();
+        };
+        let entries = || {
+            let mut keys = Vec::new();
+            let txn = db.begin();
+            txn.visit_prefix::<StoreError>(Cf::RelationshipIdx, b"", |key, value| {
+                keys.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            keys
+        };
+        change(true);
+        db.build_pending_indexes().unwrap();
+        change(false);
+        // With no index declared, nobody maintains the entries still on disk.
+        (0..5).for_each(|i| write(i, "undeclared".into()));
+        db.index_step(7).unwrap();
+        change(true);
+        for i in 5..40 {
+            write(i, format!("during{i}"));
+            assert!(db.index_step(1).unwrap(), "the rebuild was still running");
+        }
+        db.build_pending_indexes().unwrap();
+        let rebuilt = entries();
+        assert_eq!(rebuilt.len(), 80);
+        // The same index built with nothing left of an older one and no writer beside it.
+        change(false);
+        db.build_pending_indexes().unwrap();
+        assert!(entries().is_empty());
+        change(true);
+        db.build_pending_indexes().unwrap();
+        assert_eq!(rebuilt, entries());
     }
 
     #[test]
@@ -4630,6 +5666,8 @@ mod tests {
         GraphMapping {
             version: "1".into(),
             nodes: vec![NodeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 label: "Customer".into(),
                 properties: properties.iter().map(|s| s.to_string()).collect(),
@@ -4810,6 +5848,65 @@ mod tests {
         t.commit().unwrap();
         let err = check_invariants(&db).unwrap_err();
         assert!(err.contains("missing node"), "unexpected message: {err}");
+    }
+
+    /// One record gone from any family is found, and named.
+    #[test]
+    fn check_invariants_finds_the_record_missing_from_each_family() {
+        for (cf, message) in [
+            (Cf::Pk, "has no matching pk"),
+            (Cf::Node, "missing"),
+            (Cf::Idx, "missing index entry"),
+            (Cf::Out, "has no mirror in out"),
+            (Cf::In, "has no mirror in in"),
+        ] {
+            let (_d, _r, db, cat) = setup();
+            let props = BTreeMap::from([("segment".into(), Value::Str("doc-1".into()))]);
+            let mut t = db.begin();
+            let c = merge_node(&mut t, &cat, "Customer", "c:1", &props).unwrap();
+            let k = merge_node(&mut t, &cat, "Company", "k:1", &BTreeMap::new()).unwrap();
+            merge_edge(&mut t, &cat, c, "WORKS_AT", k, &BTreeMap::new()).unwrap();
+            t.commit().unwrap();
+            check_invariants(&db).unwrap();
+            let mut t = db.begin();
+            let mut key = None;
+            t.visit_prefix::<StoreError>(cf, &[], |found, _| {
+                key.get_or_insert(found.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            t.delete(cf, key.unwrap());
+            t.commit().unwrap();
+            let err = check_invariants(&db).unwrap_err();
+            assert!(err.contains(message), "{}: {err}", cf.name());
+        }
+    }
+
+    #[test]
+    fn check_invariants_catches_a_stale_index_entry() {
+        let (_d, _r, db, cat) = setup();
+        let props = BTreeMap::from([("segment".into(), Value::Str("doc-1".into()))]);
+        let mut t = db.begin();
+        let c = merge_node(&mut t, &cat, "Customer", "c:1", &props).unwrap();
+        t.commit().unwrap();
+        let ty = cat.node_type("Customer").unwrap();
+        let prefix = index_field_prefix(ty.id, "segment");
+        let mut entry = None;
+        let mut t = db.begin();
+        t.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
+            entry = Some(key.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        // The same value for a node that does not exist.
+        let mut stale = entry.unwrap();
+        let ghost = NodeId::new(0, ty.id, c.seq() + 7).unwrap();
+        let at = stale.len() - 8;
+        stale[at..].copy_from_slice(&ghost.0.to_be_bytes());
+        t.put(Cf::Idx, stale, Vec::new());
+        t.commit().unwrap();
+        let err = check_invariants(&db).unwrap_err();
+        assert!(err.contains("stale index entry"), "{err}");
     }
 
     #[test]

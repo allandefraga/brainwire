@@ -831,6 +831,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let pred = Pred::AclExact {
             column: "acl".into(),
@@ -890,6 +891,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let term = |c: &str, n: &[&str], array| crate::pushdown::AclTerm {
             column: c.into(),
@@ -926,6 +928,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("o'k".into())),

@@ -185,6 +185,21 @@ fn acl_exact(v: &ReadVisibility, args: &[SqlExpr], arrays: &BTreeSet<String>) ->
     })
 }
 
+/// A `bw_visible` argument with its binds (a mapping's constants) written out.
+fn literal(e: &SqlExpr, binds: &[Value]) -> SqlExpr {
+    match e {
+        SqlExpr::Bind(n) => match n.checked_sub(1).and_then(|i| binds.get(i)) {
+            Some(Value::Str(s)) => SqlExpr::Text(s.clone()),
+            _ => SqlExpr::Null,
+        },
+        SqlExpr::Cast(inner, ty) => SqlExpr::Cast(Box::new(literal(inner, binds)), ty.clone()),
+        SqlExpr::Func { name, args, .. } => {
+            crate::translate::call(name, args.iter().map(|a| literal(a, binds)).collect())
+        }
+        e => e.clone(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scan {
     /// The table's logical name (a key of the source's `tables`).
@@ -208,6 +223,10 @@ pub struct Scan {
     /// full batch that joins to fewer rows than the `LIMIT` is fetched again, larger, then
     /// whole (`VirtualTxn::load_scans`), so a sample never stages every row of the join.
     pub probe: Option<u64>,
+    /// A restricted reader's `bw_visible(...)` over the fetched columns, when the warehouse is
+    /// not sent it exactly: the rows it refuses are dropped as they arrive, so that the limits
+    /// on a scan count what the reader sees.
+    pub visible: Option<String>,
 }
 
 /// The largest first batch of a join's driving scan: the semi-join lists it feeds stay pushed.
@@ -304,7 +323,7 @@ const AGG_IN_MAX: usize = 10_000;
 /// Aggregate functions the translator emits besides the five it can push (`collect` is `list`;
 /// a grouped node carries its other columns with `any_value`), and `unnest`, which multiplies
 /// rows. Over grouped rows they would see one row per group.
-const OTHER_AGGREGATES: [&str; 3] = ["list", "any_value", "unnest"];
+const OTHER_AGGREGATES: [&str; 5] = ["list", "any_value", "unnest", "stddev_samp", "stddev_pop"];
 
 /// What a table reference reads: a warehouse table directly, or a CTE that wraps one
 /// (`SELECT * [REPLACE (bw_iso(c) AS c)] FROM t [WHERE acl]`, read exactly once).
@@ -761,6 +780,7 @@ impl Planner<'_> {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         });
         self.scans.len() - 1
     }
@@ -1568,7 +1588,6 @@ impl Regroup<'_> {
                     })
                 } else {
                     !OTHER_AGGREGATES.contains(&name.as_str())
-                        && !matches!(name.as_str(), "stdev" | "stddev_samp" | "stddev_pop")
                         && !*distinct
                         && args.iter_mut().all(|a| self.walk(a, aggregates))
                 }
@@ -1799,8 +1818,11 @@ pub(crate) fn plan(
                     if let Some(pred) = acl_exact(v, args, arrays) {
                         p.scans[scan].preds.push(pred);
                         filtered = false;
-                    } else if let Some(pred) = acl_prefilter(v, args, binds) {
-                        p.scans[scan].preds.push(pred);
+                    } else {
+                        p.scans[scan].preds.extend(acl_prefilter(v, args, binds));
+                        let args = args.iter().map(|a| literal(a, binds)).collect();
+                        p.scans[scan].visible =
+                            Some(crate::sql::render_expr(&crate::translate::call(name, args)));
                     }
                 }
             }

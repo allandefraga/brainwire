@@ -124,6 +124,21 @@ File input still materializes the parameter document. Read-only MATCH/UNWIND
 can process intermediate rows incrementally; writes and final JSON output remain
 materialized and subject to conservative accounting.
 
+## Parameters from a Bolt driver
+
+A driver sends every Cypher value: null, booleans, integers, floats (NaN and
+infinity too), strings, bytes, lists, maps, dates, times with or without an offset,
+datetimes with an offset or a named zone, and durations. What a query returns as it
+came is equal to what was sent.
+
+- **Bytes** can be returned, compared, sorted and grouped. They cannot be stored in a
+  property: store them as text, for example Base64.
+- **Points** are refused, because a point has no type here. Send the coordinates as
+  numbers.
+- **Nesting.** A request holds lists and maps up to 400 levels deep, two of them its
+  own. A deeper one fails that query and the session goes on. A property holds up to
+  64 levels.
+
 ## Supported Cypher
 
 The clauses and functions below describe the current implementation. The fixed differential test suite covers synthetic query shapes; an older
@@ -139,19 +154,22 @@ query), `CREATE`, `MERGE ... ON CREATE SET / ON MATCH SET`, `SET`
 `DETACH DELETE` (nodes, relationships, paths), `CALL ... YIELD ... WHERE`, and
 `CREATE INDEX` / `DROP INDEX` (mapped to catalog procedures).
 
-`SHOW INDEXES` alone is an alias for `CALL db.indexes()` and keeps its existing
-columns. To filter projected metadata, use `SHOW INDEXES YIELD` followed by
-`RETURN`. The available fields are `name`, `state`, `entityType`, `labelsOrTypes`
-and `properties`; the last two are lists. States use Brainwire's own readiness
-values. For example:
+`SHOW INDEXES` lists every index, full-text and vector ones included, with the
+columns `name`, `state`, `entityType`, `labelsOrTypes`, `properties`, `type`,
+`populationPercent`, `options`, `documents` and `truncatedDocuments`. States use
+Brainwire's own readiness values.
 
 ```cypher
+SHOW INDEXES
+SHOW FULLTEXT INDEXES                       // or RANGE, VECTOR; INDEX works too
+SHOW INDEXES WHERE type = 'VECTOR'
 SHOW INDEXES YIELD labelsOrTypes, properties
 WHERE $label IN labelsOrTypes RETURN properties
 ```
 
-`CALL db.showIndexes()` exposes the same projected fields. `YIELD *`, other
-`SHOW` variants and combining `SHOW` with other clauses are not supported.
+`CALL db.showIndexes()` answers the same. `SHOW CONSTRAINTS` takes the same clauses
+and has Neo4j's columns; it has no rows, because constraints cannot be declared.
+`RETURN` needs a `YIELD` before it, and nothing else can follow. Other `SHOW` commands are not supported.
 
 **Patterns.** Several hops in one pattern, comma-separated patterns, variable
 length `*`, `*n`, `*n..m` (bound 64), untyped relationships `-[r]->`,
@@ -166,7 +184,7 @@ pattern, never a subtraction.
 
 **`SKIP` and `LIMIT`** take any expression over constants and parameters, `CASE`
 and list expressions included. It is computed once, before the first row. A row
-variable, an aggregate, a random value, a pattern or a subquery there is an error.
+variable, an aggregate, a pattern or a subquery there is an error.
 
 **Aggregates inside an expression.** `[x IN collect(p.name) | toUpper(x)]`,
 `reduce(s = 0, x IN collect(p.n) | s + x)` and `any(x IN collect(p.n) WHERE x > 1)`
@@ -178,6 +196,9 @@ expression cannot hold an aggregate.
 map projection, list indexing and slicing, `+ - * / % ^` on numbers, strings
 and lists, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IN`, `XOR`, `n:Label`,
 `IS [NOT] NULL`, parameters and three-valued logic.
+`IS NULL`, `IN`, the text operators and `=~` are read before `=`, `<>`, `<` and `>`:
+`a = b IN c` is `a = (b IN c)`. Against a number, NaN gives `true` for `<>` and
+`false` for every other comparison.
 
 **Subqueries.** A subquery runs once per row and reads that row's variables.
 
@@ -196,14 +217,68 @@ MATCH (a:Page) CALL (a) { MATCH (a)-[:LINK]->(b) RETURN b LIMIT 3 } RETURN a, b
   arguments. `EXISTS` stops at the first row. All outer variables are visible.
 - `CALL { }` sees only what its first `WITH` names, which can only name
   variables; `CALL (a, b) { }` and `CALL (*) { }` import without a `WITH`. It
-  must end with `RETURN`, under names the outer query does not use. An outer
-  row for which it returns no row is dropped.
-- Inside: `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `RETURN` and `CALL { }`.
-  No writes and no procedures. Subqueries nest 8 deep.
+  ends with `RETURN`, under names the outer query does not use, and an outer
+  row for which it returns no row is dropped. It may also end with a write:
+  then it returns nothing and every outer row goes on, once.
+- `CALL { }` also takes writes and the procedures that only read, such as a vector
+  search for each row. `EXISTS`, `COUNT` and `COLLECT` take neither. Subqueries nest
+  8 deep.
 - A subquery or pattern beside an aggregate in the same expression can only read
   variables that are grouping keys: compute it in a `WITH` first. Inside an
   aggregate it can read any.
 - The memory limit, the deadline and the reader's permissions apply inside.
+
+**Writes for each row.** A `CALL { }` that writes runs row by row, and each run reads what
+the ones before it wrote. `FOREACH` does the same for each element of a list, and also
+serves to write on a condition:
+
+```cypher
+MATCH (a:Page) CALL { WITH a MERGE (s:Site {entity_id: a.site}) MERGE (a)-[:ON]->(s) }
+MATCH p = (:Page {entity_id: 'p1'})-[:LINK*1..3]->(:Page {entity_id: 'p9'})
+FOREACH (n IN nodes(p) | SET n.seen = true)
+MATCH (a:Page) FOREACH (_ IN CASE WHEN a.score > 9 THEN [1] ELSE [] END | SET a.top = true)
+```
+
+`FOREACH` takes `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH`. What it binds
+stays inside, and its variable needs a name of its own. An empty list or null writes nothing.
+
+**Large changes in batches.** One transaction holds everything it changes in memory until
+its commit, so a change to millions of nodes does not fit in one. `IN TRANSACTIONS` commits
+it in parts:
+
+```cypher
+MATCH (a:Page) WHERE a.score < 1
+CALL { WITH a DETACH DELETE a } IN TRANSACTIONS OF 5000 ROWS
+```
+
+```mermaid
+flowchart LR
+  A["rows of the query<br/>read from one snapshot"] --> B["batch 1<br/>5000 rows"] --> C[(commit)]
+  A --> D["batch 2<br/>5000 rows"] --> E[(commit)]
+  A --> F["..."]
+  C -.->|then| D
+```
+
+- Without `OF n ROWS` a batch has 1,000 rows. The number is a literal or a parameter.
+- A login that is changed or removed in the middle does not stop it: the batches left are
+  committed (see [bolt-auth.md](bolt-auth.md#change-logins-while-the-server-runs)).
+- **What was committed stays**, also when a later batch fails or the query times out. Write
+  the query so that it can run again: `MERGE`, or a `WHERE` that skips what is done.
+- `ON ERROR FAIL`, the default, stops the query with the error. `ON ERROR CONTINUE` undoes that
+  batch and goes on; `ON ERROR BREAK` starts no other. The rows of a batch that failed or never
+  began have null for what the subquery returns.
+- `REPORT STATUS AS s`, with `CONTINUE` or `BREAK`, gives each row a map: `started`, `committed`,
+  `transactionId` and `errorMessage`.
+- The server's query timeout (30 s) counts for each batch. A timeout the client asks for counts
+  for the whole query.
+- A batch that meets another writer runs again by itself, up to ten times.
+- Indexes can be created and dropped, and labels, relationship types and properties added, while
+  it runs: the next batch goes on with them. Without an index it was using, each row reads the whole
+  label, so drop that one afterwards. Any other schema change stops it, with what was committed.
+- The clauses after it read every batch.
+- Send it as a query of its own (`session.run` in the drivers). It is refused in an explicit
+  transaction, including `execute_query` and `execute_write`, inside another subquery or a
+  `UNION`, after a write in the same query, on cluster graphs and for restricted readers.
 
 **Shortest paths.** `shortestPath((a)-[:LINK*..5]->(b))` is the path with the
 fewest relationships, or null; `allShortestPaths(...)` is every path of that
@@ -227,7 +302,7 @@ filters the paths found.
 `toBooleanList`, `toIntegerList` and `toFloatList` convert each list item using
 the corresponding `...OrNull` conversion. Unconvertible values become `null`;
 a `null` list returns `null`, and a non-list argument is an error. These are
-list conversions, not native vector indexes.
+list conversions; for embeddings see [vector search](vectors.md).
 
 `toBooleanOrNull` accepts booleans, strings and integers; unsupported value types
 and invalid strings return `null`. `toBoolean` retains its stricter type errors.
@@ -251,30 +326,48 @@ bounded Rust regex subset. Pass patterns as parameters. Java-specific
 lookaround and backreferences are unsupported. See the [regex
 contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
-**Dates and times.** `date`, `localtime`, `localdatetime`, `datetime` and
+**Dates and times.** `date`, `localtime`, `time`, `localdatetime`, `datetime` and
 `duration` build values from ISO 8601 text, from a map of components, or from
-another value. Keep dates in the graph as ISO text and convert them in the query:
+another value. A property holds them as they are:
 
 ```cypher
+MERGE (c:Contract {entity_id: 'c-1'}) SET c.ends_at = date('2027-01-31')
+
 MATCH (c:Contract)
-WHERE date(c.ends_at) >= date() AND date(c.ends_at) < date() + duration('P30D')
-RETURN c.name, duration.inDays(date(), date(c.ends_at)).days AS days_left
+WHERE c.ends_at >= date() AND c.ends_at < date() + duration('P30D')
+RETURN c.name, duration.inDays(date(), c.ends_at).days AS days_left
 ORDER BY days_left
 ```
 
 - Text: `date('2026-01-10')`; a datetime text gives its date part, with `T` or a
-  space in the middle. `datetime(...)` without an offset is UTC. Text that is not a
-  date is an error, `null` gives `null`.
+  space in the middle. `datetime(...)` without an offset is UTC; `time(...)` is a time
+  of day with an offset, `time('21:40:32+01:00')`, and `Z` when there is none. Text that
+  is not a date is an error, `null` gives `null`.
 - Maps: `date({year: 2026, month: 2})`, also by `week`/`dayOfWeek`,
   `quarter`/`dayOfQuarter` or `ordinalDay`; `datetime({date: d, hour: 5, timezone:
   '-03:00'})`; `datetime({epochMillis: n})`, `datetime.fromEpoch(s, ns)`,
   `datetime.fromEpochMillis(ms)`; `duration({days: 1.5, hours: 2})`.
 - Now: without an argument, or as `date.transaction()` and `date.statement()`, every
-  call in one query sees the same instant, in UTC (pass an offset for another clock).
-  `date.realtime()` reads the clock each time.
+  call in one query sees the same instant, in UTC (pass an offset or a time zone name
+  for another clock: `date({timezone: 'America/Sao_Paulo'})`,
+  `datetime.transaction('America/Sao_Paulo')`). `date.realtime()` reads the clock each
+  time.
+- Time zones: an offset (`+01:00`, `-03:00`, `Z`) or a name of the IANA database
+  (`America/Sao_Paulo`, spelled exactly), in the `timezone` of a map, in the argument
+  of the now forms and of `truncate`, and in datetime text,
+  `datetime('2026-01-10T10:00:00[America/Sao_Paulo]')` or with the offset,
+  `...-03:00[America/Sao_Paulo]`. A datetime with a named zone keeps it: it prints
+  `2026-01-10T10:00:00-03:00[America/Sao_Paulo]`, `.timezone` is the name (the offset
+  for a fixed one) and `.offset` is the offset in force. Where the clock skips an
+  hour a reading moves forward by the gap; where it shows an hour twice the earlier
+  offset is taken, unless the text gives the other. Adding months or days moves the
+  clock of the zone, adding hours or less moves the instant, and the offset follows.
+  A zone that does not exist is an error. A `time` takes an offset only; a named zone
+  there gives the offset in force now.
 - Components: `.year .quarter .month .week .weekYear .day .dayOfWeek .dayOfQuarter
-  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .offset
-  .epochSeconds .epochMillis`. A duration has totals per group (`.months`, `.days`,
+  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .timezone
+  .offset .offsetMinutes .offsetSeconds .epochSeconds .epochMillis` (the last two on a
+  datetime). A duration has totals per group (`.months`, `.days`,
   `.hours`, `.minutes`, `.seconds`) and remainders (`.monthsOfYear`,
   `.minutesOfHour`, `.secondsOfMinute`). An unknown component is an error.
 - Arithmetic: value ± duration, duration ± duration, duration `*` or `/` number.
@@ -284,21 +377,40 @@ ORDER BY days_left
 - `date.truncate('month', d)`, and the same for the other three types, from
   `millennium` to `microsecond`; a third argument sets the finer components.
 - Values of one type compare and sort in time order; across types `=` is
-  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes compare by instant, then by offset. Durations are only equal or
+  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes and times compare by instant,
+  then by offset (and a datetime then by zone), so `time('10:00+01:00') = time('09:00Z')`
+  is `false`. Durations are only equal or
   not (`P1M` has no fixed number of days); `ORDER BY`, `min` and `max` use their mean
   length.
-- Drivers receive and send native values (`neo4j.time.Date` in Python). The CLI's
+- Drivers receive and send native values (`neo4j.time.Date` in Python; a datetime with
+  a named zone travels as a zoned datetime, a time as a time with an offset). The CLI's
   JSON prints ISO text.
 
-A temporal value **cannot be stored in a property** or passed to a procedure: store
-`toString(value)`. Text in `YYYY-MM-DD` form sorts in time order, so an index range
-over it works as long as every value has the same form:
-`WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
-`date(c.ends_at)` reads every node of the label.
+**Stored dates, times and durations.** A property of a node or a relationship takes any of
+the six types, also inside a list or a map, and gives back the same value to the nanosecond.
+An [index](indexes.md) on it serves `=`, `IN` and, except for durations, `<`, `<=`, `>` and
+`>=`.
 
-Years go from 0001 to 9999. Not supported: named time zones (`Europe/Paris`; use an
-offset such as `+01:00`; `UTC` is accepted), a time with an offset (`time()`), `sum`
-and `avg` of durations, and the `P2026-01-10T...` form of a duration text.
+- A datetime keeps its instant and its zone, the zone by name. When the rules of a zone
+  change, a newer server shows the same instant with the new offset. If a release lacks the
+  zone, the value still reads, with its name and the offset it was written with; only
+  adding to it or truncating it is an error.
+- ISO text is another value: `c.ends_at = '2027-01-31'` is `false` for a stored date, and
+  `<` between the two is `null`. Keep one form per property. To convert text already in
+  the graph: `MATCH (c:Contract) SET c.ends_at = date(c.ends_at)`, which reads a date as
+  well as text, so it can run twice.
+- `entity_id`, the keys of a relationship and the `acl_*` properties stay text. A
+  [declared property type](typed-properties.md) has no date type: leave the property
+  undeclared. A [virtual graph](virtual-graphs.md) refuses a temporal value in a query.
+- An older server cannot read them and refuses to open the store, see
+  [durability](durability.md#rocksdb-in-one-picture).
+
+Years go from -999999999 to 999999999, as in Neo4j. Text of a year before 0000 or after 9999
+has a sign, and a `-` after the year: `date('-0044-03-15')`, `date('+12026-01-01')`. The Python
+driver has no such dates and fails to read one: return `toString(d)`. The zone data (IANA 2026f) is inside the server; for years
+before the zones were set, a zone follows the clock of the zone it is linked to in that
+release (`Europe/Stockholm` before 1900 reads as Berlin). Not supported: `sum` and `avg`
+of durations.
 
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.
@@ -325,6 +437,12 @@ and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `g
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
 
+A call on its own may leave out the parentheses: `db.createLabel`,
+`db.index.vector.queryNodes`, `db.idx.vector.queryNodes` and `db.idx.fulltext.queryNodes` then
+take their arguments from the parameters of the same names (`$newLabel`; `$indexName`,
+`$numberOfNearestNeighbours`, `$query`; `$label`, `$attribute`, `$k`, `$query`). Inside a larger
+query the arguments are written.
+
 `CALL db.assertNodeState($label, $entity_id, $expected)` checks a node's
 bounded scalar properties and adds a transaction dependency. Use it in the
 **same explicit standalone write transaction** as the protected mutations.
@@ -344,13 +462,16 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
 
 - A node has exactly one label, fixed at creation. Writes (`CREATE`, `MERGE`)
   need a label; reads may omit it.
-- `MERGE` without `entity_id` derives the id from the node's properties, so
-  the same properties find the same node. `CREATE` without `entity_id`
-  generates one.
+- `MERGE` without `entity_id` uses every node of the label that has the
+  properties given, and creates one when there is none. Finding them costs an
+  index lookup when a property is [indexed](indexes.md) and a scan of the label
+  otherwise, so a load should give an `entity_id`. In a longer pattern each node
+  is found on its own. A property that is null is refused: nothing equals null.
+  `CREATE` without `entity_id` generates one.
 
-**Not supported.** Writes and procedures inside a subquery, `CALL { } IN
-TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
-queries), spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+**Not supported.** `LOAD CSV`, spatial types other than latitude and longitude points,
+`CALL { } IN n CONCURRENT TRANSACTIONS`, and in a subquery the procedures that change
+the graph, its schema or its access. On a hybrid graph, a subquery,
 a pattern comprehension or a shortest path that can read a virtual label is refused,
 and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
@@ -378,10 +499,18 @@ uses the same executor and store.
 The CLI uses configured `memory.query` as a [conservative allocation guard](query-allocation-guards.md).
 An exceeded guard fails atomically. `LIMIT` stops read pipelines early.
 `server.query_timeout_ms` sets a cooperative execution deadline, including
-rollback on expiry. Caller mistakes (reserved properties, bad signatures, ACL
-validation, unknown nodes, bad element ids) are reported as client errors
-(`Neo.ClientError.Statement.SemanticError`); storage and IO failures stay
+rollback on expiry. A mistake is a client error, with the code Neo4j gives it
+(`Neo.ClientError.Statement.` and the name below); storage and IO failures stay
 database errors.
+
+| Code | Mistake |
+| --- | --- |
+| `SyntaxError` | The text is wrong whatever the data: an unknown variable, a name bound twice, `RETURN 1 AND true`, a negative `LIMIT`, an unsupported construct |
+| `TypeError` | A value of a type the operator or function does not take, found while reading rows |
+| `ArgumentError` | A value out of range, such as a zero step in `range()` |
+| `ArithmeticError` | Integer overflow or division by zero |
+| `EntityNotFound` | A property of a node this query deleted |
+| `SemanticError` | The rest: reserved properties, bad signatures, ACL validation, bad element ids |
 
 A read pattern using an undeclared node label or relationship type produces no
 matches. `OPTIONAL MATCH` preserves the input row with nulls for newly introduced
@@ -402,7 +531,8 @@ reader can call them; they follow the [reader's visibility](#supported-cypher): 
 relationship the reader cannot see is not loaded, counted or hinted at, and a path
 or component never crosses one. They may follow a `MATCH` and take its variables
 (`MATCH (a:Person {entity_id: 'x'}) CALL algo.BFS(a, 2, null) YIELD nodes, edges ...`),
-and run once per row.
+and run once per row. Later clauses may write what they return
+(`CALL algo.WCC() YIELD node, componentId SET node.component = componentId`).
 
 ```cypher
 CALL algo.pageRank('Page', 'LINK') YIELD node, score RETURN node.title, score ORDER BY score DESC LIMIT 5
@@ -419,7 +549,7 @@ flowchart LR
 | Call | Arguments | Yields |
 | --- | --- | --- |
 | `algo.pageRank(label, type)` | a label and a type, or `null` for all | `node, score` |
-| `algo.BFS(start, maxDepth, type)` | a node, depth (`-1` = no limit), a type or `null` | `nodes, edges` |
+| `algo.BFS(start, maxDepth, type)` | a node, depth (`0` or `-1` = no limit), a type or `null` | `nodes, edges` |
 | `algo.SPpaths({...})` | `sourceNode, targetNode, relTypes, weightProp, costProp, maxCost, maxLen, relDirection, pathCount` | `path, pathWeight, pathCost` |
 | `algo.SSpaths({...})` | as above, without `targetNode` | `path, pathWeight, pathCost` |
 | `algo.WCC({...})` | `nodeLabels, relationshipTypes` | `node, componentId` |
@@ -432,6 +562,7 @@ flowchart LR
 | `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
 | `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |
 | `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
+| `db.idx.vector.queryNodes(label, property, k, vector)` | a [vector index](vectors.md) | `node, score` (a distance) |
 
 Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
 `0` means every path of the lightest weight. With `pathCount: 1` each node is expanded once,
@@ -463,7 +594,7 @@ budget has room to keep it, but the algorithm still runs for each row: call them
 - A relationship that lacks the numeric property a call needs is an error, never a zero.
 - `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
   undeclared property is stored in the row, and finding its name would scan the graph.
-- Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
+- Not available: `db.idx.fulltext.createNodeIndex`
   and `drop` (use `CREATE FULLTEXT INDEX`), and any `algo.*` on a [virtual graph](hybrid-graphs.md).
 
 ## How queries are planned
@@ -474,9 +605,8 @@ Each pattern starts from its cheapest node (the anchor), then expands:
 2. `id(n)` / `elementId(n)` equality;
 3. `entity_id` equality or `IN` (primary-key lookups), then an `entity_id`
    range or `STARTS WITH`;
-4. an indexed property with `=`, `IN`, a string range or `STARTS WITH`;
-5. a label scan (including numeric and other non-string ranges, until the
-   scalar index can prove complete coverage).
+4. an indexed property with `=`, `IN`, a range or `STARTS WITH`;
+5. a label scan.
 
 `WHERE` conjuncts run right after the step that binds their variables.
 A label scan expanded in one direction streams the adjacency column family
@@ -508,6 +638,8 @@ is fused into one node write per row when no value reads `n`.
 - Batch writes with `UNWIND $rows AS row MERGE (n:Label {entity_id: row.id})
   SET n.a = row.a`. Start with small batches, measure their memory/latency and
   increase only within the configured query budget.
+- Change or delete many nodes with [`CALL { } IN TRANSACTIONS`](#supported-cypher): one
+  transaction must hold its whole change in memory.
 - Filter early and anchor on the most selective node; a bound or
   `entity_id`-keyed node makes every later hop a seek.
 
@@ -527,8 +659,9 @@ MATCH (c:Customer) WHERE size(c.name) > 3 RETURN c.entity_id, size(c.name)
 
 Exactly one argument is required. Numbers, maps, booleans and node values are
 rejected. Lists can hold document chunks or vector components, but `size()`
-does not provide vector similarity or ANN search. It also works in UNWIND,
-SET and `count(size(...))`; aggregates inside `size()` remain unsupported.
+does not compare vectors; see [vector search](vectors.md). It also works in UNWIND,
+SET, `count(size(...))` and `size(collect(DISTINCT x))`. A pattern has no size:
+write `COUNT { (c)-[:OWNS]->() }`.
 
 The [Python/Bolt integration check](../benchmarks/archive/2026-10-08-size/python_bolt.py)
 starts a disposable local server, verifies parameter sizes and a persisted SET,
@@ -615,7 +748,7 @@ label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
 | Math | `pow`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin`, `log2`, `isNaN` |
 | Other | `typeOf`, `randomUUID`, `toJSON`, `hasLabels(n, [labels])` |
 | Graph | `inDegree(n[, type, ...])`, `outDegree(n[, type, ...])`: count only relationships you may read, to nodes you may read |
-| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance` |
+| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance`, `vector.similarity.cosine`, `vector.similarity.euclidean` |
 
 A null argument gives null. A wrong type or a bad argument is an error. Regular
 expressions follow the same limits as `=~` (see [regular expressions](cypher-regex.md)).

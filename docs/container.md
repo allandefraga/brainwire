@@ -55,6 +55,29 @@ credentials out of shell arguments and source files. If `pull` reports
 `denied` or `unauthorized`, check the token and package access; rebuilding the
 source is the alternative below.
 
+### Check the image before you run it
+
+Images from v0.46 on are signed by the release workflow of this repository, with no private
+key to trust: [cosign](https://docs.sigstore.dev/cosign/) checks that the workflow built the
+image from that tag.
+
+```sh
+TAG=<tag> # v0.46.0 or newer
+ISSUER=https://token.actions.githubusercontent.com
+WORKFLOW=https://github.com/allandefraga/brainwire/.github/workflows/release.yml@refs/tags/$TAG
+cosign verify "ghcr.io/allandefraga/brainwire:$TAG" \
+  --certificate-identity "$WORKFLOW" --certificate-oidc-issuer "$ISSUER"
+```
+
+Each architecture's image also carries a signed list of its components, system packages and
+Rust crates (SPDX). The same files, `sbom-amd64.spdx.json` and `sbom-arm64.spdx.json`, are in
+the GitHub release. To check the signed one, use the digest from `release-metadata.txt`:
+
+```sh
+cosign verify-attestation --type spdxjson "ghcr.io/allandefraga/brainwire@<linux_amd64 digest>" \
+  --certificate-identity "$WORKFLOW" --certificate-oidc-issuer "$ISSUER"
+```
+
 Both commands use the same `BRAINWIRE_IMAGE`: the initializer and server must
 run the same version. This trial publishes only `127.0.0.1:7687`; it does not
 add authentication. Never expose the demo profile to an untrusted Docker
@@ -177,6 +200,10 @@ name. The download is about 190 MiB.
 
 An image you build yourself has them only with
 `--build-arg FEATURES=virtual-duckdb`.
+
+A server whose data directory is empty creates its default graph and starts. Once a server holds
+data, add `--refuse-empty` to `serve`: if the volume is missing, or was replaced by an empty one,
+it then stops with an error instead of serving an empty database that looks healthy.
 
 One volume can hold multiple independent named graphs. Stop the server before
 creating another graph, then use the same volume and a different name:

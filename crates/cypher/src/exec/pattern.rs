@@ -199,6 +199,9 @@ impl Walk<'_, '_> {
         };
         self.ctx.budget.check_deadline()?;
         let (min, max) = hop.rel.length.unwrap_or((1, Some(1)));
+        if max.is_some_and(|max| max < min) {
+            return Ok(false);
+        }
         // The last relationship is looked at once either way.
         let last = index + 1 == self.hops.len() && max == Some(1);
         // Most searches end in a few steps, for less than ruling dead ends out would cost.
@@ -228,7 +231,7 @@ impl Walk<'_, '_> {
             .into());
         }
         let mut found = false;
-        let result = self.edges(hop, current, used, &mut |other, rel, used| {
+        let result = self.edges(index, current, used, &mut |other, rel, used| {
             used.push(rel);
             found = self.hop(index, other, depth + 1, used)?;
             used.pop();
@@ -249,6 +252,9 @@ impl Walk<'_, '_> {
     fn can(&self, index: usize, depth: u32, node: NodeId) -> Result<bool, Flow> {
         let hop = self.hops.get(index);
         let (min, max) = hop.and_then(|hop| hop.rel.length).unwrap_or((1, Some(1)));
+        if max.is_some_and(|max| max < min) {
+            return Ok(false);
+        }
         // With no upper bound, all depths past the lower one are the same.
         let key = (
             index,
@@ -263,7 +269,7 @@ impl Walk<'_, '_> {
         let answer = {
             let _scope = budget.scope();
             (depth > 0 || self.at(index, node)?)
-                && hop.map_or(Ok(true), |hop| self.leads_on(hop, key, (min, max)))?
+                && hop.map_or(Ok(true), |_| self.leads_on(key, (min, max)))?
         };
         self.known.borrow_mut().insert(key, answer);
         // The answers on the way are kept too, and the scope above gave their charge back.
@@ -273,7 +279,6 @@ impl Walk<'_, '_> {
 
     fn leads_on(
         &self,
-        hop: &Hop<'_>,
         (index, mut depth, start): (usize, u32, NodeId),
         (min, max): (u32, Option<u32>),
     ) -> Result<bool, Flow> {
@@ -292,7 +297,7 @@ impl Walk<'_, '_> {
             let mut found = false;
             for node in level {
                 self.ctx.budget.check_deadline()?;
-                let result = self.edges(hop, node, &mut vec![], &mut |other, _, _| {
+                let result = self.edges(index, node, &mut vec![], &mut |other, _, _| {
                     if !seen.insert(other) {
                         return Ok(());
                     }
@@ -331,7 +336,7 @@ impl Walk<'_, '_> {
             let mut next = vec![];
             for node in level {
                 self.ctx.budget.check_deadline()?;
-                let result = self.edges(&self.hops[index], node, used, &mut |other, _, _| {
+                let result = self.edges(index, node, used, &mut |other, _, _| {
                     if seen.contains(&other) {
                         return Ok(());
                     }
@@ -354,31 +359,44 @@ impl Walk<'_, '_> {
         Ok(false)
     }
 
-    /// The relationships of `node` this hop may take, judged like any other read.
+    /// The relationships of `node` this hop may take, judged like any other read. A single
+    /// one that has to end on the node the row holds is looked for, not come across.
     fn edges(
         &self,
-        hop: &Hop<'_>,
+        index: usize,
         node: NodeId,
         used: &mut Vec<Relationship>,
         visit: &mut Visit<'_>,
     ) -> Result<(), Flow> {
+        let hop = &self.hops[index];
+        let end = match hop.rel.length {
+            None => self.nodes[index + 1].id,
+            Some(_) => None,
+        };
         if !hop.rel.types.is_empty() && hop.types.is_empty() {
             return Ok(());
         }
         let ctx = self.ctx;
-        adjacency(ctx, node, hop.direction, &hop.types, &mut |edge, cf| {
-            ctx.budget.tick()?;
-            let rel = relationship(node, &edge, cf);
-            if hop.fixed.is_some_and(|fixed| fixed != rel) || used.contains(&rel) {
-                return Ok(());
-            }
-            if ctx.visibility.is_some() && !graph::visible(ctx, edge.other)? {
-                return Ok(());
-            }
-            if !rel_props_ok(ctx, &hop.rel.props, &rel, self.row)? {
-                return Ok(());
-            }
-            visit(edge.other, rel, used)
-        })
+        adjacency(
+            ctx,
+            node,
+            end,
+            hop.direction,
+            &hop.types,
+            &mut |edge, cf| {
+                ctx.budget.tick()?;
+                let rel = relationship(node, &edge, cf);
+                if hop.fixed.is_some_and(|fixed| fixed != rel) || used.contains(&rel) {
+                    return Ok(());
+                }
+                if ctx.visibility.is_some() && !graph::visible(ctx, edge.other)? {
+                    return Ok(());
+                }
+                if !rel_props_ok(ctx, &hop.rel.props, &rel, self.row)? {
+                    return Ok(());
+                }
+                visit(edge.other, rel, used)
+            },
+        )
     }
 }

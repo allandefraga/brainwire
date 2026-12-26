@@ -16,7 +16,7 @@ fn setup() -> (tempfile::TempDir, Database) {
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let mapping: GraphMapping = serde_json::from_value(serde_json::json!({
         "version": "1",
-        "nodes": [{"label":"User"},{"label":"Ticket","properties":["status"]}],
+        "nodes": [{"label":"User","indexed_fields":["name"]},{"label":"Ticket","properties":["status"],"indexed_fields":["status"]}],
         "edges": [{"type":"OPENED_BY","from":{"label":"Ticket"},"to":{"label":"User"}}]
     }))
     .unwrap();
@@ -144,6 +144,42 @@ fn restricted_metadata_hides_blocked_labels_and_the_snapshot() {
         !blocked.contains("Ticket") && blocked.contains("User"),
         "{blocked}"
     );
+    // Neither do the indexes name it, nor a relationship that needs it.
+    for query in [
+        "CALL db.indexes()",
+        "SHOW INDEXES",
+        "CALL db.schema()",
+        "CALL db.relationshipTypes()",
+        "CALL db.propertyKeys()",
+    ] {
+        let seen = |restricted| format!("{:?}", rows(&["sales.tickets"], restricted, query));
+        assert!(
+            ["Ticket", "status", "OPENED_BY"]
+                .iter()
+                .any(|n| seen(false).contains(n)),
+            "{query}"
+        );
+        for name in ["Ticket", "status", "OPENED_BY"] {
+            assert!(!seen(true).contains(name), "{query}: {}", seen(true));
+        }
+    }
+    // So does a denied table, with no table scope at all.
+    let mut denied = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_read_visibility(ReadVisibility {
+            allow_all: true,
+            denied_tables: vec!["sales.tickets".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let query = "CALL db.labels() YIELD label RETURN collect(label)";
+    let access = QueryAccess {
+        write: false,
+        instance_admin: false,
+    };
+    let seen = denied.run_with_access(query, &BTreeMap::new(), access);
+    let seen = format!("{:?}", seen.unwrap().rows);
+    assert!(!seen.contains("Ticket") && seen.contains("User"), "{seen}");
     let snapshot =
         |restricted| rows(&[], restricted, "EXPLAIN MATCH (u:User) RETURN u")[0][6].clone();
     assert_ne!(snapshot(false), Out::Value(Value::Null));

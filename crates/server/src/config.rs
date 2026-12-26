@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use brainwire_bolt::audit::Level;
 use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
 
@@ -27,7 +29,106 @@ pub struct Config {
     pub server: ServerSection,
     pub memory: MemorySection,
     pub housekeeping: HousekeepingSection,
+    pub audit: AuditSection,
+    pub jwt: JwtSection,
 }
+
+/// Login with signed tokens of an identity provider (docs/token-login.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JwtSection {
+    /// The provider's public keys; unset is no token login.
+    pub jwks_file: Option<PathBuf>,
+    pub issuer: String,
+    pub audience: String,
+    /// The claim that names the login.
+    pub claim: String,
+}
+
+impl Default for JwtSection {
+    fn default() -> Self {
+        JwtSection {
+            jwks_file: None,
+            issuer: String::new(),
+            audience: String::new(),
+            claim: "sub".into(),
+        }
+    }
+}
+
+impl JwtSection {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 4] {
+        [
+            ("jwt.jwks_file", Field::File(&mut self.jwks_file)),
+            ("jwt.issuer", Field::Text(&mut self.issuer)),
+            ("jwt.audience", Field::Text(&mut self.audience)),
+            ("jwt.claim", Field::Text(&mut self.claim)),
+        ]
+    }
+}
+
+/// The audit and slow-statement log (docs/audit-log.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditSection {
+    /// Where the log goes; unset is no log.
+    pub file: Option<PathBuf>,
+    pub level: Level,
+    /// A statement that takes this long is logged at every level; 0 is off.
+    pub slow_ms: u64,
+    /// Log the text of reads and writes too, with the values written in it.
+    pub statement_text: bool,
+    /// The size a file is rotated at, and how many rotated ones are kept.
+    pub max_size: ByteSize,
+    pub keep: u64,
+}
+
+impl Default for AuditSection {
+    fn default() -> Self {
+        AuditSection {
+            file: None,
+            level: Level::Write,
+            slow_ms: 0,
+            statement_text: false,
+            max_size: ByteSize(64 << 20),
+            keep: 9,
+        }
+    }
+}
+
+impl AuditSection {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 6] {
+        [
+            ("audit.file", Field::File(&mut self.file)),
+            ("audit.level", Field::Level(&mut self.level)),
+            ("audit.slow_ms", Field::U64(&mut self.slow_ms)),
+            (
+                "audit.statement_text",
+                Field::Bool(&mut self.statement_text),
+            ),
+            ("audit.max_size", Field::Size(&mut self.max_size)),
+            ("audit.keep", Field::U64(&mut self.keep)),
+        ]
+    }
+
+    /// The log of a server whose default graph is `graph`, if there is to be one.
+    pub fn options(&self, graph: &str) -> Option<brainwire_bolt::audit::Options> {
+        Some(brainwire_bolt::audit::Options {
+            file: self.file.clone()?,
+            level: self.level,
+            slow: (self.slow_ms > 0).then(|| std::time::Duration::from_millis(self.slow_ms)),
+            statement_text: self.statement_text,
+            max_bytes: self.max_size.0,
+            keep: self.keep,
+            default_graph: graph.to_owned(),
+        })
+    }
+}
+
+const LEVELS: [(&str, Level); 4] = [
+    ("off", Level::Off),
+    ("admin", Level::Admin),
+    ("write", Level::Write),
+    ("all", Level::All),
+];
 
 /// The background housekeeping routines (docs/guides/housekeeping.md).
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +181,74 @@ enum Field<'a> {
     Bool(&'a mut bool),
     U64(&'a mut u64),
     Size(&'a mut ByteSize),
+    File(&'a mut Option<PathBuf>),
+    Level(&'a mut Level),
+    Text(&'a mut String),
+}
+
+impl Field<'_> {
+    fn set(self, key: &str, text: &str) -> Result<(), ConfigError> {
+        let bad = |message: String| ConfigError::BadValue {
+            key: key.into(),
+            message,
+        };
+        match self {
+            Field::Bool(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|_| bad("must be true or false".into()))?
+            }
+            Field::U64(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?
+            }
+            Field::Size(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
+            }
+            Field::File(v) => *v = Some(nonblank_path(key, text.into())?),
+            Field::Text(v) => *v = text.to_owned(),
+            Field::Level(v) => {
+                *v = LEVELS
+                    .iter()
+                    .find(|(name, _)| *name == text)
+                    .ok_or_else(|| bad("must be off, admin, write or all".into()))?
+                    .1
+            }
+        }
+        Ok(())
+    }
+
+    fn text(self) -> String {
+        match self {
+            Field::Bool(v) => v.to_string(),
+            Field::U64(v) => v.to_string(),
+            Field::Size(v) => v.to_string(),
+            Field::File(v) => v
+                .as_ref()
+                .map_or_else(|| "<unset>".into(), |path| path.display().to_string()),
+            Field::Level(v) => LEVELS
+                .iter()
+                .find(|(_, level)| level == v)
+                .map_or("", |(name, _)| name)
+                .to_owned(),
+            Field::Text(v) => v.clone(),
+        }
+    }
+}
+
+impl Config {
+    /// The field of a `housekeeping.*`, `audit.*` or `jwt.*` key.
+    fn field(&mut self, key: &str) -> Option<Field<'_>> {
+        self.housekeeping
+            .fields()
+            .into_iter()
+            .chain(self.audit.fields())
+            .chain(self.jwt.fields())
+            .find_map(|(name, field)| (name == key).then_some(field))
+    }
 }
 
 impl HousekeepingSection {
@@ -133,55 +302,20 @@ impl HousekeepingSection {
             ),
         ]
     }
-
-    fn set(&mut self, key: &str, text: &str) -> Result<bool, ConfigError> {
-        let bad = |message: String| ConfigError::BadValue {
-            key: key.into(),
-            message,
-        };
-        let Some((_, field)) = self.fields().into_iter().find(|(k, _)| *k == key) else {
-            return Ok(false);
-        };
-        match field {
-            Field::Bool(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|_| bad("must be true or false".into()))?
-            }
-            Field::U64(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?
-            }
-            Field::Size(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
-            }
-        }
-        Ok(true)
-    }
-
-    fn text(&self, key: &str) -> Option<String> {
-        let mut copy = self.clone();
-        let (_, field) = copy.fields().into_iter().find(|(k, _)| *k == key)?;
-        Some(match field {
-            Field::Bool(v) => v.to_string(),
-            Field::U64(v) => v.to_string(),
-            Field::Size(v) => v.to_string(),
-        })
-    }
 }
 
 /// Bolt listener, data directory, default database and message-size limit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerSection {
     pub listen: String,
+    /// Where `GET /metrics` answers; empty is nowhere.
+    pub metrics_listen: String,
     pub data_dir: PathBuf,
     pub default_database: String,
     pub max_message: ByteSize,
     pub max_decoded_message: ByteSize,
     pub io_timeout_ms: u64,
+    pub max_connections: usize,
     pub query_timeout_ms: u64,
     pub admission_wait_ms: u64,
     pub shutdown_grace_ms: u64,
@@ -226,11 +360,13 @@ impl Default for ServerSection {
     fn default() -> Self {
         ServerSection {
             listen: "127.0.0.1:7687".to_string(),
+            metrics_listen: String::new(),
             data_dir: PathBuf::from("./data"),
             default_database: "default".to_string(),
             max_message: ByteSize(256 << 20),
-            max_decoded_message: ByteSize(64 << 20),
+            max_decoded_message: ByteSize(256 << 20),
             io_timeout_ms: 300_000,
+            max_connections: 256,
             query_timeout_ms: 30_000,
             admission_wait_ms: 900_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
@@ -335,13 +471,15 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 43] = [
+pub(crate) const KEYS: [&str; 55] = [
     "server.listen",
     "server.data_dir",
+    "server.metrics_listen",
     "server.default_database",
     "server.max_message",
     "server.max_decoded_message",
     "server.io_timeout_ms",
+    "server.max_connections",
     "server.query_timeout_ms",
     "server.admission_wait_ms",
     "server.shutdown_grace_ms",
@@ -379,6 +517,16 @@ pub(crate) const KEYS: [&str; 43] = [
     "housekeeping.rocksdb_log_max_size",
     "housekeeping.bulk_session_idle_secs",
     "housekeeping.bulk_publish_drain_timeout_secs",
+    "audit.file",
+    "audit.level",
+    "audit.slow_ms",
+    "audit.statement_text",
+    "audit.max_size",
+    "audit.keep",
+    "jwt.jwks_file",
+    "jwt.issuer",
+    "jwt.audience",
+    "jwt.claim",
 ];
 
 /// The minimum block cache: below this, RocksDB has no room left for the
@@ -390,6 +538,41 @@ fn env_var_name(dotted_key: &str) -> String {
         "BRAINWIRE_{}",
         dotted_key.to_ascii_uppercase().replace('.', "_")
     )
+}
+
+/// Environment names that look like a setting and are not one, each with the name probably
+/// meant. A config file with an unknown key is refused; the environment is shared with other
+/// programs (Kubernetes adds `BRAINWIRE_SERVICE_HOST` by itself), so this only warns.
+pub fn unknown_settings<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let known: Vec<(String, &str)> = KEYS
+        .iter()
+        .filter_map(|key| Some((env_var_name(key), key.split_once('.')?.1)))
+        .collect();
+    let mut warnings: Vec<String> = names
+        .filter_map(|name| {
+            let rest = name.strip_prefix("BRAINWIRE_")?;
+            if known.iter().any(|(var, _)| var == name) {
+                return None;
+            }
+            let (section, field) = rest.split_once('_').unwrap_or(("", rest));
+            let sectioned = matches!(section, "SERVER" | "MEMORY" | "HOUSEKEEPING" | "AUDIT");
+            let field = if sectioned { field } else { rest };
+            let meant = known
+                .iter()
+                .find(|(_, key)| key.eq_ignore_ascii_case(field));
+            match meant {
+                Some((var, _)) => Some(format!(
+                    "{name} is not a setting and is ignored; did you mean {var}?"
+                )),
+                None if sectioned && !field.contains("SERVICE_") && !field.starts_with("PORT") => {
+                    Some(format!("{name} is not a setting and is ignored"))
+                }
+                None => None,
+            }
+        })
+        .collect();
+    warnings.sort();
+    warnings
 }
 
 /// Mirrors `Config` with every field optional, so a partial TOML file can be
@@ -407,9 +590,13 @@ struct FileConfig {
     server: FileServerSection,
     #[serde(default)]
     memory: FileMemorySection,
-    /// Checked key by key against `HousekeepingSection::fields`.
+    /// These three are checked key by key against `Config::field`.
     #[serde(default)]
     housekeeping: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    audit: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    jwt: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -420,6 +607,8 @@ struct FileServerSection {
     #[serde(default)]
     data_dir: Option<PathBuf>,
     #[serde(default)]
+    metrics_listen: Option<String>,
+    #[serde(default)]
     default_database: Option<String>,
     #[serde(default)]
     max_message: Option<ByteSize>,
@@ -427,6 +616,8 @@ struct FileServerSection {
     max_decoded_message: Option<ByteSize>,
     #[serde(default)]
     io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_connections: Option<usize>,
     #[serde(default)]
     query_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -463,19 +654,19 @@ struct FileServerSection {
 #[serde(deny_unknown_fields)]
 struct FileMemorySection {
     #[serde(default)]
-    cache: Option<ByteSize>,
+    cache: Option<Amount>,
     #[serde(default)]
-    memtables: Option<ByteSize>,
+    memtables: Option<Amount>,
     #[serde(default)]
-    query: Option<ByteSize>,
+    query: Option<Amount>,
     #[serde(default)]
-    ingress: Option<ByteSize>,
+    ingress: Option<Amount>,
     #[serde(default)]
-    limit: Option<ByteSize>,
+    limit: Option<Amount>,
     #[serde(default, rename = "virtual")]
-    virtual_graphs: Option<ByteSize>,
+    virtual_graphs: Option<Amount>,
     #[serde(default)]
-    total: Option<ByteSize>,
+    total: Option<Amount>,
 }
 
 /// Looks for `brainwire.toml` in `cwd`, for the implicit lookup `load` itself
@@ -507,7 +698,9 @@ fn load_with_limit(
         let cap = if shared { LIGHT_CACHE } else { u64::MAX };
         config.memory.cache = ByteSize((limit.bytes / 4).min(cap));
         config.memory.memtables = ByteSize((limit.bytes / 16).min(LIGHT_MEMTABLES));
-        config.memory.query = ByteSize(limit.bytes / 8);
+        // Queries get a quarter of a container. `memory.total` keeps an eighth: its parts must
+        // add up, and a larger one would refuse configurations that start today.
+        config.memory.query = ByteSize(limit.bytes / if shared { 8 } else { 4 });
         config.memory.ingress = ByteSize((limit.bytes / 8).min(512 << 20));
         config.memory.limit = ByteSize(limit.bytes / 10 * 9);
         // Each virtual graph's DuckDB: never more than a quarter of a small container.
@@ -529,11 +722,17 @@ fn load_with_limit(
             );
         }
     }
+    let mut shares = Shares::new();
     if let Some(path) = path {
-        apply_file(path, &mut config, &mut sources)?;
+        apply_file(path, &mut config, &mut sources, &mut shares)?;
     }
-    apply_env(env, &mut config, &mut sources)?;
+    apply_env(env, &mut config, &mut sources, &mut shares)?;
+    let detected = limit.as_ref().map(|limit| limit.bytes);
+    resolve_shares(&mut config, &shares, detected)?;
     split_total(&mut config, &mut sources)?;
+    if !shares.is_empty() && config.memory.total.0 == 0 {
+        shares_fit(&config, detected)?;
+    }
     if let Some(limit) = &limit {
         if limit.bytes < 256 << 20 && matches!(sources["memory.cache"], Source::Detected(_)) {
             return Err(ConfigError::Invalid(format!(
@@ -618,10 +817,138 @@ fn split_total(
     Ok(())
 }
 
+/// A memory budget as written: a size, or a percentage of the memory there is.
+#[derive(Debug, Clone, Copy)]
+enum Amount {
+    Size(ByteSize),
+    Percent(f64),
+}
+
+/// The budgets given as a percentage, until [`resolve_shares`] makes them sizes.
+type Shares = BTreeMap<&'static str, f64>;
+
+impl FromStr for Amount {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let Some(number) = text.trim().strip_suffix('%') else {
+            return text
+                .parse()
+                .map(Amount::Size)
+                .map_err(|e: crate::size::ParseByteSizeError| e.to_string());
+        };
+        match number.trim().parse::<f64>() {
+            Ok(percent) if percent > 0.0 && percent <= 100.0 => Ok(Amount::Percent(percent)),
+            _ => Err(format!(
+                "invalid percentage {text:?}: expected more than 0% and at most 100%"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Bytes(u64),
+            Text(String),
+        }
+        match Written::deserialize(deserializer)? {
+            Written::Bytes(bytes) => Ok(Amount::Size(ByteSize(bytes))),
+            Written::Text(text) => text.parse().map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+fn parse_amount(value: &str, key: &str) -> Result<Amount, ConfigError> {
+    value.parse().map_err(|message| ConfigError::BadValue {
+        key: key.to_string(),
+        message,
+    })
+}
+
+fn set_memory(slot: &mut ByteSize, key: &'static str, amount: Amount, shares: &mut Shares) {
+    match amount {
+        Amount::Size(size) => {
+            *slot = size;
+            shares.remove(key); // the environment overrides a percentage of the file
+        }
+        Amount::Percent(percent) => {
+            shares.insert(key, percent);
+        }
+    }
+}
+
+/// Percentages become whole MiB of `memory.total` when it is set, else of the memory
+/// detected; `memory.total` itself is always of the memory detected.
+fn resolve_shares(
+    config: &mut Config,
+    shares: &Shares,
+    detected: Option<u64>,
+) -> Result<(), ConfigError> {
+    let m = &mut config.memory;
+    let part = |key: &str, base: Option<u64>| -> Result<Option<ByteSize>, ConfigError> {
+        let Some(percent) = shares.get(key) else {
+            return Ok(None);
+        };
+        let base = base.ok_or_else(|| ConfigError::BadValue {
+            key: key.to_string(),
+            message: "no memory limit was detected to take a percentage of; set a size".into(),
+        })?;
+        // Never 0, which means "unset" or "no limit" for some of them.
+        let mib = ((base as f64 * percent / 100.0) as u64 >> 20).max(1);
+        Ok(Some(ByteSize(mib << 20)))
+    };
+    if let Some(size) = part("memory.total", detected)? {
+        m.total = size;
+    }
+    let base = (m.total.0 != 0).then_some(m.total.0).or(detected);
+    for (key, slot) in [
+        ("memory.cache", &mut m.cache),
+        ("memory.memtables", &mut m.memtables),
+        ("memory.query", &mut m.query),
+        ("memory.ingress", &mut m.ingress),
+        ("memory.virtual", &mut m.virtual_graphs),
+        ("memory.limit", &mut m.limit),
+    ] {
+        if let Some(size) = part(key, base)? {
+            *slot = size;
+        }
+    }
+    Ok(())
+}
+
+/// Percentages divide the memory there is, so a division that cannot work is refused
+/// ([`split_total`] does it for those of `memory.total`).
+/// Sizes that do not fit are only warned about ([`memory_overcommit_warning`]).
+fn shares_fit(config: &Config, detected: Option<u64>) -> Result<(), ConfigError> {
+    let m = &config.memory;
+    let room = [m.limit.0, detected.unwrap_or(0)]
+        .into_iter()
+        .filter(|bytes| *bytes != 0)
+        .min()
+        .unwrap_or(u64::MAX);
+    let sum = [m.cache.0, m.query.0, m.ingress.0, m.virtual_graphs.0]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    if sum > room {
+        return Err(ConfigError::Invalid(format!(
+            "memory.cache, memory.query, memory.ingress and memory.virtual add up to {} MiB, \
+             more than the {} MiB the server may use (memory.limit, or the memory detected \
+             when it is lower); lower the percentages",
+            sum >> 20,
+            room >> 20
+        )));
+    }
+    Ok(())
+}
+
 fn apply_file(
     path: &Path,
     config: &mut Config,
     sources: &mut BTreeMap<&'static str, Source>,
+    shares: &mut Shares,
 ) -> Result<(), ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
@@ -634,6 +961,10 @@ fn apply_file(
     if let Some(v) = file.server.data_dir {
         config.server.data_dir = v;
         sources.insert("server.data_dir", Source::File(path.to_path_buf()));
+    }
+    if let Some(v) = file.server.metrics_listen {
+        config.server.metrics_listen = v;
+        sources.insert("server.metrics_listen", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.server.default_database {
         config.server.default_database = v;
@@ -692,6 +1023,10 @@ fn apply_file(
             "server.virtual_duckdb_spill_mib",
             Source::File(path.to_path_buf()),
         );
+    }
+    if let Some(v) = file.server.max_connections {
+        config.server.max_connections = v;
+        sources.insert("server.max_connections", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.server.admission_wait_ms {
         config.server.admission_wait_ms = v;
@@ -756,36 +1091,45 @@ fn apply_file(
         sources.insert("server.request_ledger", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.cache {
-        config.memory.cache = v;
+        set_memory(&mut config.memory.cache, "memory.cache", v, shares);
         sources.insert("memory.cache", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.memtables {
-        config.memory.memtables = v;
+        set_memory(&mut config.memory.memtables, "memory.memtables", v, shares);
         sources.insert("memory.memtables", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.query {
-        config.memory.query = v;
+        set_memory(&mut config.memory.query, "memory.query", v, shares);
         sources.insert("memory.query", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.ingress {
-        config.memory.ingress = v;
+        set_memory(&mut config.memory.ingress, "memory.ingress", v, shares);
         sources.insert("memory.ingress", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.limit {
-        config.memory.limit = v;
+        set_memory(&mut config.memory.limit, "memory.limit", v, shares);
         sources.insert("memory.limit", Source::File(path.to_path_buf()));
     }
-    for (name, value) in &file.housekeeping {
-        let key = format!("housekeeping.{name}");
+    let sections = [
+        ("housekeeping", &file.housekeeping),
+        ("audit", &file.audit),
+        ("jwt", &file.jwt),
+    ];
+    for (section, name, value) in sections
+        .iter()
+        .flat_map(|(section, keys)| keys.iter().map(move |(name, value)| (section, name, value)))
+    {
+        let key = format!("{section}.{name}");
         let text = match value {
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        if !config.housekeeping.set(&key, &text)? {
+        let Some(field) = config.field(&key) else {
             return Err(ConfigError::Parse(format!(
-                "unknown field `{name}` in [housekeeping]"
+                "unknown field `{name}` in [{section}]"
             )));
-        }
+        };
+        field.set(&key, &text)?;
         let key = KEYS
             .iter()
             .find(|k| **k == key)
@@ -793,11 +1137,16 @@ fn apply_file(
         sources.insert(key, Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.virtual_graphs {
-        config.memory.virtual_graphs = v;
+        set_memory(
+            &mut config.memory.virtual_graphs,
+            "memory.virtual",
+            v,
+            shares,
+        );
         sources.insert("memory.virtual", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.total {
-        config.memory.total = v;
+        set_memory(&mut config.memory.total, "memory.total", v, shares);
         sources.insert("memory.total", Source::File(path.to_path_buf()));
     }
 
@@ -808,6 +1157,7 @@ fn apply_env(
     env: &BTreeMap<String, String>,
     config: &mut Config,
     sources: &mut BTreeMap<&'static str, Source>,
+    shares: &mut Shares,
 ) -> Result<(), ConfigError> {
     let var = env_var_name("server.listen");
     if let Some(v) = env.get(&var) {
@@ -821,6 +1171,11 @@ fn apply_env(
         sources.insert("server.data_dir", Source::Env(var));
     }
 
+    let var = env_var_name("server.metrics_listen");
+    if let Some(v) = env.get(&var) {
+        config.server.metrics_listen = v.clone();
+        sources.insert("server.metrics_listen", Source::Env(var));
+    }
     let var = env_var_name("server.default_database");
     if let Some(v) = env.get(&var) {
         config.server.default_database = v.clone();
@@ -916,6 +1271,17 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
+    }
+    let var = env_var_name("server.max_connections");
+    if let Some(value) = env.get(&var) {
+        config.server.max_connections =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.max_connections".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.max_connections", Source::Env(var));
     }
     let var = env_var_name("server.admission_wait_ms");
     if let Some(value) = env.get(&var) {
@@ -1023,49 +1389,84 @@ fn apply_env(
 
     let var = env_var_name("memory.cache");
     if let Some(v) = env.get(&var) {
-        config.memory.cache = parse_byte_size(v, "memory.cache")?;
+        set_memory(
+            &mut config.memory.cache,
+            "memory.cache",
+            parse_amount(v, "memory.cache")?,
+            shares,
+        );
         sources.insert("memory.cache", Source::Env(var));
     }
 
     let var = env_var_name("memory.memtables");
     if let Some(v) = env.get(&var) {
-        config.memory.memtables = parse_byte_size(v, "memory.memtables")?;
+        set_memory(
+            &mut config.memory.memtables,
+            "memory.memtables",
+            parse_amount(v, "memory.memtables")?,
+            shares,
+        );
         sources.insert("memory.memtables", Source::Env(var));
     }
 
     let var = env_var_name("memory.query");
     if let Some(v) = env.get(&var) {
-        config.memory.query = parse_byte_size(v, "memory.query")?;
+        set_memory(
+            &mut config.memory.query,
+            "memory.query",
+            parse_amount(v, "memory.query")?,
+            shares,
+        );
         sources.insert("memory.query", Source::Env(var));
     }
 
     let var = env_var_name("memory.ingress");
     if let Some(v) = env.get(&var) {
-        config.memory.ingress = parse_byte_size(v, "memory.ingress")?;
+        set_memory(
+            &mut config.memory.ingress,
+            "memory.ingress",
+            parse_amount(v, "memory.ingress")?,
+            shares,
+        );
         sources.insert("memory.ingress", Source::Env(var));
     }
 
     let var = env_var_name("memory.limit");
     if let Some(v) = env.get(&var) {
-        config.memory.limit = parse_byte_size(v, "memory.limit")?;
+        set_memory(
+            &mut config.memory.limit,
+            "memory.limit",
+            parse_amount(v, "memory.limit")?,
+            shares,
+        );
         sources.insert("memory.limit", Source::Env(var));
     }
-    for key in KEYS.iter().filter(|k| k.starts_with("housekeeping.")) {
+    for key in KEYS {
         let var = env_var_name(key);
-        if let Some(v) = env.get(&var) {
-            config.housekeeping.set(key, v)?;
+        if let (Some(v), Some(field)) = (env.get(&var), config.field(key)) {
+            field.set(key, v)?;
             sources.insert(key, Source::Env(var));
         }
     }
 
     let var = env_var_name("memory.virtual");
     if let Some(v) = env.get(&var) {
-        config.memory.virtual_graphs = parse_byte_size(v, "memory.virtual")?;
+        set_memory(
+            &mut config.memory.virtual_graphs,
+            "memory.virtual",
+            parse_amount(v, "memory.virtual")?,
+            shares,
+        );
         sources.insert("memory.virtual", Source::Env(var));
     }
     let var = env_var_name("memory.total");
     if let Some(v) = env.get(&var) {
-        config.memory.total = parse_byte_size(v, "memory.total")?;
+        set_memory(
+            &mut config.memory.total,
+            "memory.total",
+            parse_amount(v, "memory.total")?,
+            shares,
+        );
         sources.insert("memory.total", Source::Env(var));
     }
 
@@ -1102,6 +1503,28 @@ fn parse_byte_size(value: &str, key: &str) -> Result<ByteSize, ConfigError> {
 }
 
 fn validate(config: &Config) -> Result<(), ConfigError> {
+    if config.audit.max_size.0 < 1 << 20 || config.audit.keep > 1000 {
+        return Err(ConfigError::Invalid(
+            "audit.max_size must be at least 1 MiB and audit.keep at most 1000".into(),
+        ));
+    }
+    if config.audit.slow_ms > 0 && config.audit.file.is_none() {
+        return Err(ConfigError::Invalid(
+            "audit.slow_ms needs audit.file, the file slow statements are written to".into(),
+        ));
+    }
+    let jwt = &config.jwt;
+    let set = [&jwt.issuer, &jwt.audience].map(|text| !text.trim().is_empty());
+    if set != [jwt.jwks_file.is_some(); 2] {
+        return Err(ConfigError::Invalid(
+            "jwt.jwks_file, jwt.issuer and jwt.audience must be configured together".into(),
+        ));
+    }
+    if jwt.jwks_file.is_some() && (config.server.auth_file.is_none() || jwt.claim.is_empty()) {
+        return Err(ConfigError::Invalid(
+            "jwt.jwks_file needs server.auth_file, the policy that says what each login may do, and a jwt.claim".into(),
+        ));
+    }
     if config.housekeeping.interval_secs == 0 || config.housekeeping.rocksdb_log_keep == 0 {
         return Err(ConfigError::Invalid(
             "housekeeping.interval_secs and housekeeping.rocksdb_log_keep must be positive (turn housekeeping off with housekeeping.enabled = false)".into(),
@@ -1142,6 +1565,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.query_timeout_ms must be between 1 and 3600000".into(),
         ));
     }
+    if !(1..=10_000).contains(&config.server.max_connections) {
+        return Err(ConfigError::Invalid(
+            "server.max_connections must be between 1 and 10000".into(),
+        ));
+    }
     if config.server.admission_wait_ms > 3_600_000 {
         return Err(ConfigError::Invalid(
             "server.admission_wait_ms must be at most 3600000".into(),
@@ -1168,10 +1596,15 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         ));
     }
     if let Some(root) = &config.server.checkpoint_dir {
-        // Lexical guard: a checkpoint under data_dir would reopen as a named graph.
-        if root.starts_with(&config.server.data_dir) || config.server.data_dir.starts_with(root) {
+        // Lexical guard: a checkpoint under data_dir would reopen as a named graph. One name is
+        // free inside it, which no graph can have: on the graphs' own volume a checkpoint is hard
+        // links, and a container needs one volume.
+        let inside = root.starts_with(&config.server.data_dir)
+            && *root != config.server.data_dir.join(".checkpoints");
+        if inside || config.server.data_dir.starts_with(root) {
             return Err(ConfigError::Invalid(
-                "server.checkpoint_dir must be outside server.data_dir and not contain it".into(),
+                "server.checkpoint_dir must be .checkpoints in server.data_dir, or outside it and not contain it"
+                    .into(),
             ));
         }
     }
@@ -1226,6 +1659,8 @@ pub fn default_file() -> String {
          [server]\n\
          # Address the Bolt server listens on.\n\
          listen = \"{listen}\"\n\
+         # Where a monitor reads GET /metrics (Prometheus). It has no login: private network only.\n\
+         # metrics_listen = \"127.0.0.1:2004\"\n\
          # Directory holding one subdirectory per database.\n\
          data_dir = \"{data_dir}\"\n\
          # Database used when a driver does not name one in BEGIN or RUN.\n\
@@ -1239,6 +1674,9 @@ pub fn default_file() -> String {
          \n\
          # Cooperative per-RUN deadline; storage calls and commit can overrun.\n\
          query_timeout_ms = {query_timeout_ms}\n\
+         # Connections open at the same time; one more is told to try again.\n\
+         max_connections = {max_connections}\n\
+         \n\
          # Longest a RUN waits for memory other queries hold before it is refused, within\n\
          # its deadline (0 refuses at once).\n\
          admission_wait_ms = {admission_wait_ms}\n\
@@ -1254,7 +1692,7 @@ pub fn default_file() -> String {
          # tls_key_file = \"/run/secrets/brainwire-key.pem\"\n\
          \n\
          # Optional root for online admin `CALL db.checkpoint(name)`; must be\n\
-         # outside data_dir. Omit to disable online checkpoints.\n\
+         # .checkpoints in data_dir, or outside it. Omit to disable online checkpoints.\n\
          # checkpoint_dir = \"/backups\"\n\
          \n\
          # Experimental request outcome ledger: new stores only, authentication required.\n\
@@ -1286,6 +1724,7 @@ pub fn default_file() -> String {
          \n\
          [memory]\n\
          # Leave these unset for detected host/container defaults. Commented values are legacy examples, not detected defaults.\n\
+         # Each may also be a percentage of `total`, else of the detected memory: \"40%\".\n\
          # RocksDB block cache. The memtables below are charged inside it.\n\
          # cache = \"{cache}\"\n\
          # Total memtable budget across all open databases, charged inside `cache`.\n\
@@ -1324,7 +1763,29 @@ pub fn default_file() -> String {
          # Online bulk load sessions: abort one unused this long; wait this long for running\n\
          # queries before publishing.\n\
          # bulk_session_idle_secs = 900\n\
-         # bulk_publish_drain_timeout_secs = 60\n",
+         # bulk_publish_drain_timeout_secs = 60\n\
+         \n\
+         [audit]\n\
+         # Who did what, and slow statements, as JSON lines (docs/audit-log.md). Unset is no log.\n\
+         # file = \"/var/log/brainwire/audit.log\"\n\
+         # off (slow statements only), admin (logins, refusals, schema, permissions), write, all.\n\
+         # level = \"write\"\n\
+         # Log every statement that takes this long, whatever the level; 0 is off.\n\
+         # slow_ms = 0\n\
+         # Also log the text of reads and writes, with the values written in it.\n\
+         # statement_text = false\n\
+         # The size a file is rotated at, and how many rotated files are kept.\n\
+         # max_size = \"64MiB\"\n\
+         # keep = 9\n\
+         \n\
+         [jwt]\n\
+         # Login with signed tokens of an identity provider (docs/token-login.md): its public\n\
+         # keys in a local file, and what a token must say. The first three go together.\n\
+         # jwks_file = \"/run/secrets/jwks.json\"\n\
+         # issuer = \"https://idp.example.com/\"\n\
+         # audience = \"brainwire\"\n\
+         # The claim compared with the `jwt_subject` of each principal of the policy.\n\
+         # claim = \"sub\"\n",
         listen = d.server.listen,
         data_dir = d.server.data_dir.display(),
         default_database = d.server.default_database,
@@ -1332,6 +1793,7 @@ pub fn default_file() -> String {
         max_decoded_message = d.server.max_decoded_message,
         io_timeout_ms = d.server.io_timeout_ms,
         query_timeout_ms = d.server.query_timeout_ms,
+        max_connections = d.server.max_connections,
         admission_wait_ms = d.server.admission_wait_ms,
         shutdown_grace_ms = d.server.shutdown_grace_ms,
         cache = d.memory.cache,
@@ -1486,11 +1948,13 @@ fn value_text(config: &Config, key: &str) -> String {
     match key {
         "server.listen" => config.server.listen.clone(),
         "server.data_dir" => config.server.data_dir.display().to_string(),
+        "server.metrics_listen" => config.server.metrics_listen.clone(),
         "server.default_database" => config.server.default_database.clone(),
         "server.max_message" => config.server.max_message.to_string(),
         "server.max_decoded_message" => config.server.max_decoded_message.to_string(),
         "server.io_timeout_ms" => config.server.io_timeout_ms.to_string(),
         "server.query_timeout_ms" => config.server.query_timeout_ms.to_string(),
+        "server.max_connections" => config.server.max_connections.to_string(),
         "server.admission_wait_ms" => config.server.admission_wait_ms.to_string(),
         "server.shutdown_grace_ms" => config.server.shutdown_grace_ms.to_string(),
         "server.request_ledger" => config.server.request_ledger.to_string(),
@@ -1544,7 +2008,11 @@ fn value_text(config: &Config, key: &str) -> String {
         "memory.limit" => config.memory.limit.to_string(),
         "memory.virtual" => config.memory.virtual_graphs.to_string(),
         "memory.total" => config.memory.total.to_string(),
-        key => config.housekeeping.text(key).unwrap_or_default(),
+        key => config
+            .clone()
+            .field(key)
+            .map(Field::text)
+            .unwrap_or_default(),
     }
 }
 
@@ -1617,7 +2085,7 @@ mod tests {
         let loaded = load_with_limit(None, &env(&[]), limit(1 << 30)).unwrap();
         let summary = memory_budget_summary(&loaded);
         assert!(
-            summary.contains("configured_budget_bytes=536870912"),
+            summary.contains("configured_budget_bytes=671088640"),
             "{summary}"
         );
         assert!(
@@ -1658,6 +2126,32 @@ mod tests {
         assert_eq!(
             loaded.sources["memory.cache"],
             Source::Env("BRAINWIRE_MEMORY_CACHE".into())
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_setting_is_named_with_the_one_meant() {
+        let names = [
+            "BRAINWIRE_DATA_DIR",
+            "BRAINWIRE_MEMORY_LISTEN",
+            "BRAINWIRE_SERVER_DATADIR",
+            // Settings, what Kubernetes adds for a service, and what other parts read.
+            "BRAINWIRE_SERVER_DATA_DIR",
+            "BRAINWIRE_MEMORY_CACHE",
+            "BRAINWIRE_SERVICE_HOST",
+            "BRAINWIRE_PORT_7687_TCP",
+            "BRAINWIRE_SERVER_SERVICE_PORT_BOLT",
+            "BRAINWIRE_SERVER_PORT",
+            "BRAINWIRE_BOLT_AUTH_FILE",
+            "PATH",
+        ];
+        assert_eq!(
+            unknown_settings(names.into_iter()),
+            [
+                "BRAINWIRE_DATA_DIR is not a setting and is ignored; did you mean BRAINWIRE_SERVER_DATA_DIR?",
+                "BRAINWIRE_MEMORY_LISTEN is not a setting and is ignored; did you mean BRAINWIRE_SERVER_LISTEN?",
+                "BRAINWIRE_SERVER_DATADIR is not a setting and is ignored",
+            ]
         );
     }
 
@@ -1754,17 +2248,19 @@ mod tests {
             assert_eq!(loaded.config.memory.cache.0, gib << 28);
             // Nothing the budgets add up to reaches the admission threshold (95% of 90%).
             let m = &loaded.config.memory;
-            assert!(m.cache.0 + m.query.0 + m.ingress.0 <= (gib << 30) / 2);
+            assert!(m.cache.0 + m.query.0 + m.ingress.0 <= (gib << 30) / 8 * 5);
             let host = memory_defaults::MemoryLimit {
                 kind: memory_defaults::MemoryCapacityKind::HostPhysical,
                 ..limit(gib << 30).unwrap()
             };
             let host = load_with_limit(None, &env(&[]), Some(host)).unwrap();
             assert_eq!(host.config.memory.cache.0, (gib << 28).min(LIGHT_CACHE));
+            assert_eq!(host.config.memory.query.0, gib << 27);
             let total = env(&[("BRAINWIRE_MEMORY_TOTAL", &format!("{gib}GiB"))]);
             let total = load_with_limit(None, &total, limit(gib << 30)).unwrap();
             assert_eq!(total.config.memory.cache.0, gib << 28);
-            assert_eq!(loaded.config.memory.query.0, gib << 27);
+            assert_eq!(total.config.memory.query.0, gib << 27);
+            assert_eq!(loaded.config.memory.query.0, gib << 28);
             assert_eq!(
                 loaded.config.memory.memtables.0,
                 (gib << 26).min(LIGHT_MEMTABLES)
@@ -1783,6 +2279,91 @@ mod tests {
 
     /// One knob for the whole process: every budget is a share of `memory.total`, the RSS
     /// guard refuses new queries at 90% of it, and an explicit key still wins.
+    #[test]
+    fn a_memory_budget_may_be_a_percentage() {
+        let load = |file: Option<&str>, vars: &[(&str, &str)], bytes: Option<u64>| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("brainwire.toml");
+            std::fs::write(&path, file.unwrap_or_default()).unwrap();
+            load_with_limit(file.map(|_| &*path), &env(vars), bytes.and_then(limit))
+        };
+        let mib = |size: ByteSize| size.0 >> 20;
+        let three = Some(3 << 30);
+
+        // Of the detected memory, in whole MiB; what is not set keeps its default.
+        let got = load(
+            None,
+            &[
+                ("BRAINWIRE_MEMORY_CACHE", "40%"),
+                ("BRAINWIRE_MEMORY_QUERY", " 12.5 % "),
+            ],
+            three,
+        )
+        .unwrap();
+        assert_eq!(mib(got.config.memory.cache), 1228);
+        assert_eq!(mib(got.config.memory.query), 384);
+        assert_eq!(mib(got.config.memory.ingress), 384);
+        assert_eq!(
+            got.sources["memory.cache"],
+            Source::Env("BRAINWIRE_MEMORY_CACHE".into())
+        );
+
+        // Of memory.total when there is one, itself a percentage of the detected memory.
+        let file = "[memory]\ntotal = \"50%\"\ncache = \"50%\"\nquery = 134217728\n";
+        let got = load(Some(file), &[], Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.total), 2048);
+        assert_eq!(mib(got.config.memory.cache), 1024);
+        assert_eq!(mib(got.config.memory.query), 128);
+        // The environment wins over the file, whichever of the two is a percentage.
+        let vars = [("BRAINWIRE_MEMORY_CACHE", "300MiB")];
+        let got = load(Some(file), &vars, Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.cache), 300);
+        let vars = [("BRAINWIRE_MEMORY_QUERY", "10%")];
+        let got = load(Some(file), &vars, Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.query), 204);
+
+        for (name, value, bytes, message) in [
+            ("BRAINWIRE_MEMORY_CACHE", "0%", three, "invalid percentage"),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "101%",
+                three,
+                "invalid percentage",
+            ),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "NaN%",
+                three,
+                "invalid percentage",
+            ),
+            ("BRAINWIRE_MEMORY_CACHE", "x%", three, "invalid percentage"),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "40%",
+                None,
+                "no memory limit was detected",
+            ),
+            (
+                "BRAINWIRE_MEMORY_TOTAL",
+                "0.001%",
+                three,
+                "at least 256 MiB",
+            ),
+            // 70 + 25 + 12.5 is more than the 90% new queries are admitted under.
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "70%",
+                three,
+                "lower the percentages",
+            ),
+        ] {
+            let error = load(None, &[(name, value)], bytes).unwrap_err().to_string();
+            assert!(error.contains(message), "{value}: {error}");
+        }
+        let error = load(Some("[memory]\ncache = \"140%\"\n"), &[], three).unwrap_err();
+        assert!(error.to_string().contains("invalid percentage"), "{error}");
+    }
+
     #[test]
     fn a_memory_total_splits_into_every_budget_unless_one_is_set() {
         let loaded = load_with_limit(
@@ -1932,7 +2513,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.config.memory.cache.0, 1 << 30);
-        assert_eq!(loaded.config.memory.query.0, 128 << 20);
+        assert_eq!(loaded.config.memory.query.0, 256 << 20);
         assert_eq!(loaded.config.memory.memtables.0, 64 << 20);
         assert!(matches!(loaded.sources["memory.cache"], Source::Env(_)));
         assert!(matches!(
@@ -1984,7 +2565,7 @@ mod tests {
         assert!(describe(&loaded)
             .iter()
             .any(|(key, value, source)| *key == "server.max_decoded_message"
-                && value == "64 MiB"
+                && value == "256 MiB"
                 && source == "default"));
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("brainwire.toml");
@@ -2084,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_dir_is_optional_nonblank_and_outside_data_dir() {
+    fn checkpoint_dir_is_optional_nonblank_and_never_a_graph() {
         let loaded = load(None, &env(&[])).unwrap();
         assert_eq!(loaded.config.server.checkpoint_dir, None);
         let loaded = load(
@@ -2097,7 +2678,17 @@ mod tests {
             .any(|(key, value, source)| *key == "server.checkpoint_dir"
                 && value == "/backups"
                 && source == "env BRAINWIRE_SERVER_CHECKPOINT_DIR"));
-        for invalid in ["", "  ", "./data", "./data/backups", "."] {
+        let inside = "./data/.checkpoints";
+        load(None, &env(&[("BRAINWIRE_SERVER_CHECKPOINT_DIR", inside)])).unwrap();
+        for invalid in [
+            "",
+            "  ",
+            "./data",
+            "./data/backups",
+            "./data/.vgraphs",
+            "./data/.checkpoints/x",
+            ".",
+        ] {
             assert!(
                 load(None, &env(&[("BRAINWIRE_SERVER_CHECKPOINT_DIR", invalid)])).is_err(),
                 "{invalid:?}"
@@ -2264,6 +2855,25 @@ mod tests {
             assert!(load(None, &env).is_err(), "{bad}");
         }
         assert_eq!(Config::default().server.shutdown_grace_ms, 8_000);
+    }
+
+    #[test]
+    fn the_number_of_connections_can_be_set() {
+        assert_eq!(Config::default().server.max_connections, 256);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brainwire.toml");
+        std::fs::write(&path, "[server]\nmax_connections=2000\n").unwrap();
+        let loaded = load(Some(&path), &BTreeMap::new()).unwrap();
+        assert_eq!(loaded.config.server.max_connections, 2000);
+        let env = |v: &str| BTreeMap::from([(env_var_name("server.max_connections"), v.into())]);
+        let loaded = load(Some(&path), &env("500")).unwrap();
+        assert_eq!(loaded.config.server.max_connections, 500);
+        assert!(describe(&loaded)
+            .iter()
+            .any(|(key, value, _)| *key == "server.max_connections" && value == "500"));
+        for bad in ["0", "10001", "many"] {
+            assert!(load(None, &env(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2469,11 +3079,13 @@ mod tests {
             &env(&[
                 ("BRAINWIRE_SERVER_LISTEN", "0.0.0.0:9999"),
                 ("BRAINWIRE_SERVER_DATA_DIR", "/tmp/brainwire-data"),
+                ("BRAINWIRE_SERVER_METRICS_LISTEN", "127.0.0.1:2004"),
                 ("BRAINWIRE_SERVER_DEFAULT_DATABASE", "other_db"),
                 ("BRAINWIRE_SERVER_MAX_MESSAGE", "512MiB"),
                 ("BRAINWIRE_SERVER_MAX_DECODED_MESSAGE", "32MiB"),
                 ("BRAINWIRE_SERVER_IO_TIMEOUT_MS", "12000"),
                 ("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "1250"),
+                ("BRAINWIRE_SERVER_MAX_CONNECTIONS", "77"),
                 ("BRAINWIRE_SERVER_ADMISSION_WAIT_MS", "250"),
                 ("BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS", "20000"),
                 ("BRAINWIRE_SERVER_AUTH_FILE", "/run/secrets/policy.json"),
@@ -2511,6 +3123,16 @@ mod tests {
                     "BRAINWIRE_HOUSEKEEPING_BULK_PUBLISH_DRAIN_TIMEOUT_SECS",
                     "9",
                 ),
+                ("BRAINWIRE_AUDIT_FILE", "/log/audit.log"),
+                ("BRAINWIRE_AUDIT_LEVEL", "all"),
+                ("BRAINWIRE_AUDIT_SLOW_MS", "250"),
+                ("BRAINWIRE_AUDIT_STATEMENT_TEXT", "true"),
+                ("BRAINWIRE_AUDIT_MAX_SIZE", "2MiB"),
+                ("BRAINWIRE_AUDIT_KEEP", "3"),
+                ("BRAINWIRE_JWT_JWKS_FILE", "/run/jwks.json"),
+                ("BRAINWIRE_JWT_ISSUER", "https://idp.example.com/"),
+                ("BRAINWIRE_JWT_AUDIENCE", "graph"),
+                ("BRAINWIRE_JWT_CLAIM", "email"),
                 ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
                 ("BRAINWIRE_MEMORY_TOTAL", "8GiB"),
             ]),
@@ -2521,10 +3143,12 @@ mod tests {
             loaded.config.server.data_dir,
             PathBuf::from("/tmp/brainwire-data")
         );
+        assert_eq!(loaded.config.server.metrics_listen, "127.0.0.1:2004");
         assert_eq!(loaded.config.server.default_database, "other_db");
         assert_eq!(loaded.config.server.max_message.0, 512 << 20);
         assert_eq!(loaded.config.server.max_decoded_message.0, 32 << 20);
         assert_eq!(loaded.config.server.io_timeout_ms, 12000);
+        assert_eq!(loaded.config.server.max_connections, 77);
         assert_eq!(loaded.config.server.query_timeout_ms, 1250);
         assert_eq!(loaded.config.server.admission_wait_ms, 250);
         assert_eq!(loaded.config.server.shutdown_grace_ms, 20000);
@@ -2554,6 +3178,26 @@ mod tests {
         assert_eq!(loaded.config.memory.query.0, 128 << 20);
         assert_eq!(loaded.config.memory.ingress.0, 16 << 20);
         assert_eq!(loaded.config.memory.limit.0, 3 << 30);
+        assert_eq!(
+            loaded.config.audit,
+            AuditSection {
+                file: Some("/log/audit.log".into()),
+                level: Level::All,
+                slow_ms: 250,
+                statement_text: true,
+                max_size: ByteSize(2 << 20),
+                keep: 3,
+            }
+        );
+        assert_eq!(
+            loaded.config.jwt,
+            JwtSection {
+                jwks_file: Some("/run/jwks.json".into()),
+                issuer: "https://idp.example.com/".into(),
+                audience: "graph".into(),
+                claim: "email".into(),
+            }
+        );
         for key in KEYS {
             assert!(
                 matches!(&loaded.sources[key], Source::Env(_)),
@@ -2604,6 +3248,76 @@ mod tests {
             load(Some(&file), &env(&[])),
             Err(ConfigError::BadValue { .. })
         ));
+    }
+
+    #[test]
+    fn audit_keys_are_checked_and_slow_statements_need_a_file() {
+        assert_eq!(load(None, &env(&[])).unwrap().config.audit.file, None);
+        for (key, value) in [
+            ("BRAINWIRE_AUDIT_LEVEL", "everything"),
+            ("BRAINWIRE_AUDIT_FILE", " "),
+            ("BRAINWIRE_AUDIT_MAX_SIZE", "1KiB"),
+            ("BRAINWIRE_AUDIT_SLOW_MS", "100"),
+        ] {
+            assert!(load(None, &env(&[(key, value)])).is_err(), "{key}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        std::fs::write(&file, "[audit]\nfile = \"/log/a\"\nslow_ms = 9\n").unwrap();
+        let audit = load(Some(&file), &env(&[])).unwrap().config.audit;
+        assert_eq!((audit.slow_ms, audit.level), (9, Level::Write));
+        std::fs::write(&file, "[audit]\nfiles = \"/log/a\"\n").unwrap();
+        assert!(matches!(
+            load(Some(&file), &env(&[])),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn token_login_is_configured_whole_and_with_a_policy_or_not_at_all() {
+        let policy = ("BRAINWIRE_SERVER_AUTH_FILE", "/run/policy.json");
+        let whole = [
+            ("BRAINWIRE_JWT_JWKS_FILE", "/run/jwks.json"),
+            ("BRAINWIRE_JWT_ISSUER", "https://idp.example.com/"),
+            ("BRAINWIRE_JWT_AUDIENCE", "brainwire"),
+        ];
+        let load_with = |pairs: &[(&str, &str)]| load(None, &env(pairs));
+        assert_eq!(
+            load(None, &env(&[])).unwrap().config.jwt,
+            JwtSection::default()
+        );
+        let [keys, issuer, audience] = whole;
+        let jwt = load_with(&[policy, keys, issuer, audience])
+            .unwrap()
+            .config
+            .jwt;
+        assert_eq!((jwt.issuer.as_str(), jwt.claim.as_str()), (issuer.1, "sub"));
+        for (part, wanted) in [
+            (vec![policy, keys], "together"),
+            (vec![policy, issuer, audience], "together"),
+            (vec![policy, keys, issuer], "together"),
+            (vec![policy, keys, audience], "together"),
+            (
+                vec![policy, keys, issuer, ("BRAINWIRE_JWT_AUDIENCE", " ")],
+                "together",
+            ),
+            (vec![keys, issuer, audience], "server.auth_file"),
+            (
+                vec![policy, keys, issuer, audience, ("BRAINWIRE_JWT_CLAIM", "")],
+                "jwt.claim",
+            ),
+        ] {
+            let error = load_with(&part).unwrap_err().to_string();
+            assert!(error.contains(wanted), "{part:?}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        let text = "[server]\nauth_file='/p'\n[jwt]\njwks_file='/k'\nissuer='i'\naudience='a'\nclaim='email'\n";
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(
+            load(Some(&file), &env(&[])).unwrap().config.jwt.claim,
+            "email"
+        );
     }
 
     #[test]

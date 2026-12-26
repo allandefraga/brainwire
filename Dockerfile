@@ -1,4 +1,4 @@
-FROM rust:1.98.1-bookworm AS builder
+FROM rust:1.98.1-trixie AS builder
 
 # Keep the image's compiler even when the development toolchain tracks stable.
 ENV RUSTUP_TOOLCHAIN=1.98.1
@@ -11,6 +11,8 @@ ARG FEATURES=""
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang libclang-dev cmake pkg-config && \
     rm -rf /var/lib/apt/lists/*
+# Keeps the list of crates inside the binary, so a scanner finds them in the image.
+RUN cargo install --locked --version 0.7.8 cargo-auditable
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
@@ -20,14 +22,14 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo clean --release --workspace && \
-    cargo build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
+    cargo auditable build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
     cp target/release/brainwire /src/brainwire
 
 # The DuckDB extensions a virtual-graph source loads (files: delta, httpfs, aws, azure;
 # ducklake: ducklake, sqlite_scanner, postgres_scanner), fetched at build time only: the server
 # never downloads one at run time. Empty without `virtual-duckdb`. DuckDB verifies each file's
 # signature when it loads it.
-FROM rust:1.98.1-bookworm AS duckdb-extensions
+FROM rust:1.98.1-trixie AS duckdb-extensions
 ARG FEATURES=""
 ARG TARGETARCH
 # The DuckDB the `duckdb` crate bundles (Cargo.lock: duckdb 1.20001.0 is DuckDB 2.0.1).
@@ -40,7 +42,7 @@ RUN mkdir -p /ext && case ",$FEATURES," in *,virtual-duckdb,*) \
       done ;; \
     esac
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libstdc++6 && \
@@ -55,6 +57,12 @@ COPY --from=builder /src/brainwire /usr/local/bin/brainwire
 COPY --from=duckdb-extensions /ext /opt/brainwire/duckdb-extensions
 COPY LICENSE /usr/share/licenses/brainwire/LICENSE
 COPY crates/core/tests/fixtures/graph_mapping.json /opt/brainwire/example-schema.json
+# The S3 backup helper, as source only (no Python here): a host copies it out and runs it, so the
+# digest of the image also pins the helper.
+COPY examples/python/s3_backup_requirements.txt /opt/brainwire/backup/requirements.txt
+COPY brainwire /opt/brainwire/backup/brainwire
+COPY examples/python/connection.py examples/python/checkpoint_backup.py examples/python/s3_checkpoint.py \
+    examples/python/s3_backup.py /opt/brainwire/backup/examples/python/
 
 ENV BRAINWIRE_SERVER_DATA_DIR=/data \
     BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR=/opt/brainwire/duckdb-extensions \

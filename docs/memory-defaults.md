@@ -15,14 +15,15 @@ be inspected. On macOS, physical host memory comes from `hw.memsize`.
 
 | Effective memory | Cache | Memtables (inside cache) | Query reservations | Bolt ingress | Accounted total |
 | --- | --- | --- | --- | --- | --- |
-| 1 GiB | 256 MiB | 64 MiB | 128 MiB | 128 MiB | 512 MiB |
-| 2 GiB | 512 MiB | 128 MiB | 256 MiB | 256 MiB | 1 GiB |
-| 4 GiB | 1 GiB | 256 MiB | 512 MiB | 512 MiB | 2 GiB |
-| 16 GiB container | 4 GiB | 256 MiB | 2 GiB | 512 MiB | 6.5 GiB |
+| 1 GiB | 256 MiB | 64 MiB | 256 MiB | 128 MiB | 640 MiB |
+| 2 GiB | 512 MiB | 128 MiB | 512 MiB | 256 MiB | 1.25 GiB |
+| 4 GiB | 1 GiB | 256 MiB | 1 GiB | 512 MiB | 2.5 GiB |
+| 16 GiB container | 4 GiB | 256 MiB | 4 GiB | 512 MiB | 8.5 GiB |
 | 16 GiB host, no container limit | 2 GiB | 256 MiB | 2 GiB | 512 MiB | 4.5 GiB |
 
-Cache uses one quarter of detected memory, query reservations one eighth, and
-memtables one sixteenth, at most 256 MiB. A container limit is memory given to
+Cache uses one quarter of detected memory, query reservations one quarter of a
+container limit (one eighth of a host's physical memory), and memtables one
+sixteenth, at most 256 MiB. A container limit is memory given to
 Brainwire, so the cache follows it. Without one, detection finds the physical
 memory of a host other processes share, and the cache stops at 2 GiB: a store
 larger than memory is read through the operating system's page cache, which
@@ -31,7 +32,7 @@ holds the compressed table files, and the process stays small
 2 GiB / 256 MiB. Explicit values are never capped. **Memtables are charged inside the cache**: do not add
 them again when summing the budgets. Bolt ingress defaults to one eighth,
 capped at 512 MiB. For the 1/2/4 GiB examples, cache + query + ingress budgets
-total half of detected capacity; the ingress cap lowers that fraction on larger
+total five eighths of the container limit; the ingress cap lowers that fraction on larger
 hosts. The remaining capacity is not measured free memory or proven workload
 headroom. TOML overrides defaults per field; environment overrides TOML per
 field. `config show` identifies the detected source, file or environment variable.
@@ -48,6 +49,34 @@ satisfy the existing memtables-inside-cache validation. Existing validation
 for a minimum 64 MiB cache and positive query budgets still applies.
 If neither host memory nor cgroup bounds can be detected, legacy fixed defaults
 remain; inspect `config show` and configure explicit budgets on unsupported hosts.
+
+**Any memory budget may be a percentage** instead of a size: `cache = "40%"` in the
+file, or `BRAINWIRE_MEMORY_CACHE=40%`. It is taken from `memory.total` when that is
+set, else from the detected memory, and rounded down to a whole MiB, so the same
+setting fits a container of any size. `memory.total` itself is a percentage of the
+detected memory. The server refuses to start when a value is not above 0% and up to
+100%, when a percentage has no detected memory to be taken of, and when, with any
+percentage set, cache + query + ingress + virtual come to more than `memory.limit` or
+the detected memory (with `memory.total`: more than it). `config show` prints the
+resulting sizes.
+
+```sh
+docker run --memory 3g --env BRAINWIRE_MEMORY_CACHE=40% \
+  --env BRAINWIRE_MEMORY_QUERY=25% ...   # 1228 MiB and 768 MiB
+```
+
+**Why queries got more and the cache did not.** Measured on v0.45.0 with explicit
+budgets, no swap, every answer checked. With 1M nodes and up to 32 clients, a quarter
+for queries (beside a larger cache) cut refused queries from 65 to 22 at 512 MiB and
+from 23 to 0 at 1 GiB. All of them were one query, a `collect()` of 1M values: at
+1 GiB it needs the larger share to be answered beside writes, and at 512 MiB it is
+still refused after an update. With 6M nodes and more than 2 GiB of tables in a 2 GiB
+container, killed four times during writes, three splits kept every acknowledged write
+and had no OOM kill; a 40% cache only used more memory (anonymous peak 1,507 MiB,
+against 1,407 with 25% for cache and queries and 1,130 with 1/8 for queries; in the
+40% run no kill landed inside a flush). Heavy
+stored and virtual reads together peaked near 1,440 MiB of 2 GiB, also without an OOM
+kill. One run each: they show that the split holds, not how much faster it is.
 
 `memory.total` (`BRAINWIRE_MEMORY_TOTAL`) is the one-knob alternative to
 detection: every budget left unset becomes a share of it (cache 1/4,
@@ -145,7 +174,9 @@ At 512 MiB the only refusal is the list of every id, every time, with
 `reason=statement_limit`: one list must fit `memory.query`. At 1 GiB it fits, but
 not with 10% more nodes.
 
-Heavy queries wait for one of two slots, so with many clients they wait long:
+These containers give heavy queries two slots; from v0.46.0 a larger one gives more, one for
+each 256 MiB of `memory.query` and every two CPUs, up to eight.
+Heavy queries wait for a slot, so with many clients they wait long:
 the slowest waited 140 s, well inside the default `server.admission_wait_ms` of
 15 minutes. A client that gives up first, through its own transaction timeout or by
 closing the connection, leaves the line at once; a timeout ends with
@@ -190,7 +221,8 @@ batch. Start with bounded batches and a few clients, then measure peak and
 idle memory while increasing the representative load.
 
 A `Neo.TransientError.General.MemoryPressure` refusal means reduce concurrent
-work or batch size. A missing write acknowledgement is different: reconcile
+work; `Neo.ClientError.Statement.MemoryLimitExceeded` means one statement needs
+more than `memory.query`: send it smaller or raise the setting. A missing write acknowledgement is different: reconcile
 its outcome before retrying. Container restart after a kernel OOM is recovery,
 not evidence that the load is safe. Sustained 2/4/8 GiB production-load
 qualification remains open for this beta.
@@ -221,10 +253,31 @@ flowchart LR
     B --> D[(disk)]
 ```
 
+### Hot nodes and relationship lists
+
+A quarter of `memory.cache` holds what queries read most, ready to use: node rows, the
+relationship list of a node, and the access lists of 1,024 neighbouring nodes at a time. A
+hop then costs a lookup in memory instead of a search inside RocksDB blocks.
+
+```mermaid
+flowchart LR
+    H[a hop of a query] --> M{"kept in memory?"}
+    M -->|yes| J["judge this reader's access"]
+    M -->|no| R[(RocksDB)] -->|keep the bytes| J
+    J --> A[answer]
+    W[a commit] -->|before anyone can see it,<br/>drops what it changed| M
+```
+
+- It keeps stored bytes, never a decision: what a reader may see is judged on every read.
+- A query sees exactly its own snapshot. One that began before a commit neither uses nor
+  keeps what that commit changed.
+- A row or a list longer than 1/2,048 of `memory.cache` (512 KiB for 1 GiB) is not kept.
+- Under memory pressure all of it is given back at once, before the block cache shrinks.
+
 `CALL db.memory()` shows whether the cache works: `blockCacheDataHits` and
 `blockCacheDataMisses` (data blocks of this database since it opened; index and
 filter blocks are not counted), `blockCacheUsageBytes` (the shared cache now,
-memtables included) and `blockCacheCapacityBytes` (the configured size). A load
+memtables and hot nodes included) and `blockCacheCapacityBytes` (the size in force). A load
 that leaves the hit rate of your queries unchanged is not evicting them. The
 counters are RocksDB statistics at the `ExceptDetailedTimers` level: atomic
 increments, no timers on the read path.
@@ -261,7 +314,8 @@ The first 16 KiB of each message are outside this accounting, so RUN, COMMIT,
 ROLLBACK and RESET are read under any memory pressure, also before
 authentication. A connection reads one message at a time and there are at most 64
 connections, so this is at most 1 MiB, and the pool is smaller by that amount:
-both together stay inside `memory.ingress`. Beyond that a message waits for
+both together stay inside `memory.ingress`. The bytes read from a socket and not yet decoded
+are also outside it, up to 128 KiB per logged-on connection (8 MiB for 64). Beyond that a message waits for
 memory, in order, for up to `server.admission_wait_ms`. A request that cannot fit returns
 `Neo.TransientError.General.MemoryPressure` with `reason=ingress` and a size
 hint before it reaches the engine. A logged-on session stays open: the rest of

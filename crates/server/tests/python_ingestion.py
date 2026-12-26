@@ -279,7 +279,7 @@ limit = "2GiB"
                                         # DISTINCT must retain the fanout; consume() may cancel a lazy stream.
                                         tx.run("UNWIND $values AS a UNWIND $values AS b UNWIND $values AS c RETURN DISTINCT a,b,c,$padding", values=list(range(400)), padding="x"*4096).consume()
                                 except Neo4jError as error:
-                                    assert error.code == "Neo.TransientError.General.MemoryPressure", error
+                                    assert error.code == "Neo.ClientError.Statement.MemoryLimitExceeded", error
                                     assert "reason=statement_limit" in str(error), error
                                     assert "rolled_back=true" in str(error), error
                                 else:

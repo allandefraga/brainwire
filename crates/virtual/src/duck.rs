@@ -481,7 +481,10 @@ pub(crate) fn classify_text(m: String) -> VirtualError {
         .filter(|r| r.ends_with(" must be nonnegative"))
     {
         // `error(...)`, written by the translator for a negative substring/left/right bound.
-        VirtualError::Semantic(r.to_string())
+        VirtualError::Procedure(brainwire_cypher::ExecError::Statement {
+            code: "Neo.ClientError.Statement.ArgumentError",
+            message: r.to_string(),
+        })
     } else if is("Invalid Input Error: Cannot execute statement of type")
         && m.contains("read-only mode")
     {
@@ -1490,6 +1493,11 @@ fn bind(v: &Value) -> Result<DValue, VirtualError> {
         Value::Int(i) => DValue::BigInt(*i),
         Value::Float(f) => DValue::Double(*f),
         Value::Str(s) => DValue::Text(s.clone()),
+        Value::Bytes(_) => {
+            return Err(VirtualError::Unsupported {
+                construct: "bytes parameter".into(),
+            });
+        }
         Value::List(l) => DValue::List(l.iter().map(bind).collect::<Result<_, _>>()?),
         Value::Map(_) => {
             return Err(VirtualError::Unsupported {

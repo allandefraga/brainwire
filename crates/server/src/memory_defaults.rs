@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemoryCapacityKind {
+pub(crate) enum MemoryCapacityKind {
     HostPhysical,
     Cgroup,
 }
@@ -17,13 +17,13 @@ impl MemoryCapacityKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MemoryLimit {
+pub(crate) struct MemoryLimit {
     pub bytes: u64,
     pub source: String,
     pub kind: MemoryCapacityKind,
 }
 
-pub(super) fn detect() -> Option<MemoryLimit> {
+pub(crate) fn detect() -> Option<MemoryLimit> {
     #[cfg(target_os = "linux")]
     {
         let host = std::fs::read_to_string("/proc/meminfo")

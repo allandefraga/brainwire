@@ -5,6 +5,7 @@ use super::super::val::{equals, sort_cmp, Key, Val};
 use super::*;
 use brainwire_core::ids::EdgeTypeId;
 use brainwire_core::temporal::Kind;
+use brainwire_core::vector::{coordinate, Similarity};
 use brainwire_store::txn::Cf;
 
 const EARTH_RADIUS_M: f64 = 6_378_140.0;
@@ -401,6 +402,7 @@ pub(super) fn call(
                 Val::Int(_) => "Integer",
                 Val::Float(_) => "Float",
                 Val::Str(_) => "String",
+                Val::Bytes(_) => "ByteArray",
                 Val::List(_) => "List",
                 Val::Map(m) if is_point(m) => "Point",
                 Val::Map(_) => "Map",
@@ -409,7 +411,7 @@ pub(super) fn call(
                 Val::Path(_) => "Path",
                 Val::Temporal(t) => match t.kind() {
                     Some(Kind::Date) => "Date",
-                    Some(Kind::LocalTime) => "Time",
+                    Some(Kind::LocalTime | Kind::Time) => "Time",
                     Some(Kind::LocalDateTime | Kind::DateTime) => "Datetime",
                     None => "Duration",
                 },
@@ -669,6 +671,29 @@ pub(super) fn call(
                 }
             }
         },
+        "vector.similarity.cosine" | "vector.similarity.euclidean" => {
+            let Some((a, b)) = vector_pair(&args, name)? else {
+                return Ok(Val::Null);
+            };
+            ctx.budget.check_deadline()?;
+            let similarity = if name == "vector.similarity.cosine" {
+                Similarity::Cosine
+            } else {
+                Similarity::Euclidean
+            };
+            let single = |v: Vec<f64>| -> Result<Vec<f32>, ExecError> {
+                v.into_iter()
+                    .map(coordinate)
+                    .collect::<Option<Vec<f32>>>()
+                    .filter(|v| !v.is_empty() && similarity.accepts(v))
+                    .ok_or_else(|| {
+                        semantic(format!(
+                            "{name} needs vectors that are finite in 32 bits, not empty and, for cosine, not all zeros"
+                        ))
+                    })
+            };
+            Val::Float(similarity.score(&single(a)?, &single(b)?))
+        }
         "indegree" | "outdegree" => degree_fn(name, &args, ctx)?,
         _ => return Err(ExecError::Unsupported(format!("function {name}"))),
     })

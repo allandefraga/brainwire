@@ -16,13 +16,14 @@ use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_cypher::exec::QueryOutputLease;
-use brainwire_cypher::{ExternalQueryBudget, QueryAccess, QueryOutput};
+use brainwire_cypher::{explain_prefix, ExternalQueryBudget, QueryAccess, QueryOutput};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
 
 use super::{
-    error, execution_error, expired_transaction, forbidden, output_to_bolt, params_from_pack,
-    timeout_error, Command, PulledRows, RunAdmission, LAZY_OPEN, LAZY_PAGE,
+    already_active, described, error, execution_error, expired_transaction, forbidden,
+    output_to_bolt, params_from_pack, plan, timeout_error, Command, PulledRows, RunAdmission,
+    LAZY_OPEN, LAZY_PAGE, NONE,
 };
 use crate::databases::Databases;
 
@@ -64,12 +65,13 @@ fn for_reader(e: EngineError, restricted: bool) -> EngineError {
 }
 
 /// Runs `work` on a scoped thread and returns its value. A command that arrives meanwhile (the
-/// session is gone, reset or discarding) or a passed deadline sets `cancel` and interrupts
+/// session is discarding), `gone` (its client left or sent RESET) or a passed deadline sets `cancel` and interrupts
 /// DuckDB until `work` returns; the command is handed back, and `true` says it was interrupted.
 fn watched<T: Send>(
     receiver: &mpsc::Receiver<Command>,
     deadlines: [Option<Instant>; 2],
     cancel: &AtomicBool,
+    gone: &AtomicBool,
     interrupt: &duckdb::InterruptHandle,
     work: impl FnOnce() -> T + Send,
 ) -> (T, bool, Option<Command>) {
@@ -89,7 +91,7 @@ fn watched<T: Send>(
             }
             if !interrupted {
                 let now = Instant::now();
-                if deadlines.iter().flatten().any(|d| now >= *d) {
+                if gone.load(Ordering::Acquire) || deadlines.iter().flatten().any(|d| now >= *d) {
                     interrupted = true;
                 } else {
                     match receiver.try_recv() {
@@ -139,6 +141,8 @@ impl Live {
 /// The transaction and the result being read from it. While the producer runs it owns the
 /// transaction; it comes back when the result ends or is discarded.
 struct Results {
+    /// The session's client left or sent RESET.
+    gone: Arc<AtomicBool>,
     txn: Option<VirtualTxn>,
     live: Option<Live>,
     /// Rows received and not yet pulled, each holding its page's lease.
@@ -222,6 +226,7 @@ impl Results {
             receiver,
             [query_deadline, deadline],
             &cancel,
+            &self.gone,
             &interrupt,
             move || txn.start(query, params, budget, LAZY_PAGE),
         );
@@ -273,6 +278,7 @@ impl Results {
                 receiver,
                 [live_deadline, deadline],
                 &live.cancel,
+                &self.gone,
                 &live.interrupt,
                 || stream.next(),
             );
@@ -455,6 +461,7 @@ pub(super) fn serve(
     };
     let _ = reply.send(Ok(()));
     let mut results = Results {
+        gone: Arc::clone(&admission.gone),
         txn: Some(txn),
         live: None,
         rows: VecDeque::new(),
@@ -525,14 +532,14 @@ pub(super) fn serve(
                     } else {
                         (vec![], None, LAZY_OPEN)
                     };
-                    (
-                        QueryResult {
-                            memory,
-                            fields,
-                            rows,
-                        },
-                        left,
-                    )
+                    let plan = explain_prefix(&query).and_then(|_| plan(&fields, &rows));
+                    let result = QueryResult {
+                        memory,
+                        fields,
+                        rows,
+                        summary: plan.into_iter().collect(),
+                    };
+                    (described(result, name, "r", NONE), left)
                 });
                 let _ = reply.send(result.map_err(|e| for_reader(e, restricted)));
                 pending = interrupting;
@@ -545,6 +552,10 @@ pub(super) fn serve(
             Command::Check(reply) => {
                 let _ = reply.send(Ok(()));
             }
+            // Rows of a virtual graph come with leases of their own.
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Ok(None));
+            }
             Command::Commit(reply) => {
                 let _ = reply.send(Ok(None));
                 return;
@@ -554,10 +565,10 @@ pub(super) fn serve(
                 return;
             }
             Command::Begin(_, _, _, _, _, _, reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Transaction.TransactionStartFailed",
-                    "transaction already active",
-                )));
+                let _ = reply.send(Err(already_active()));
+            }
+            Command::Route(_, reply) => {
+                let _ = reply.send(Err(already_active()));
             }
         }
     }
@@ -771,7 +782,30 @@ mod tests {
         let Err(error) = engine.run(Some("shop"), ALL, &PackValue::Map(vec![])) else {
             panic!("an oversized page must be refused");
         };
-        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_LIMIT);
+        engine.abort().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn a_client_that_gives_up_interrupts_the_source() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let gone = engine.client_gone().unwrap();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            gone.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let started = std::time::Instant::now();
+        assert!(engine
+            .run(Some("shop"), slow, &PackValue::Map(vec![]))
+            .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        client.join().unwrap();
         engine.abort().unwrap();
         assert_eq!(reserved(&databases), 0);
         drop(engine);
@@ -858,14 +892,17 @@ mod tests {
         let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
         engine.begin(Some("shop")).unwrap();
         let explain = |engine: &mut DbEngine| {
-            engine
+            let explained = engine
                 .run(
                     Some("shop"),
                     &format!("EXPLAIN {ALL}"),
                     &PackValue::Map(vec![]),
                 )
-                .unwrap()
-                .rows
+                .unwrap();
+            let plan = explained.summary.iter().find(|(name, _)| name == "plan");
+            let sql = plan.and_then(|(_, plan)| plan.get("args")?.get("sql"));
+            assert_eq!(sql, Some(&explained.rows[0][3]));
+            explained.rows
         };
         let before = explain(&mut engine);
         drop(
@@ -945,6 +982,7 @@ mod tests {
             .map_err(|(_, e)| e)
             .unwrap();
         let mut results = super::Results {
+            gone: Arc::default(),
             txn: None,
             live: Some(super::Live {
                 stream,

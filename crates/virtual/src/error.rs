@@ -24,6 +24,8 @@ pub enum VirtualError {
     ReadOnly,
     #[error("full-text indexes are not available on virtual graphs")]
     FulltextUnavailable,
+    #[error("vector indexes are not available on virtual graphs")]
+    VectorUnavailable,
     #[error("source error: {0}")]
     Source(String),
     #[error(transparent)]
@@ -65,11 +67,12 @@ impl From<VirtualError> for String {
 impl VirtualError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Unsupported { .. } | Self::ReadOnly | Self::FulltextUnavailable => {
-                "Neo.ClientError.Statement.NotSupported"
-            }
+            Self::Unsupported { .. }
+            | Self::ReadOnly
+            | Self::FulltextUnavailable
+            | Self::VectorUnavailable => "Neo.ClientError.Statement.NotSupported",
             Self::Syntax(_) => "Neo.ClientError.Statement.SyntaxError",
-            Self::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
+            Self::Semantic(_) => "Neo.ClientError.Statement.SyntaxError",
             Self::TypeMismatch(_) => "Neo.ClientError.Statement.TypeError",
             Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
             // A bad mapping or missing extension fails the same way every time: drivers retry
@@ -83,6 +86,7 @@ impl VirtualError {
                     "Neo.ClientError.Statement.SyntaxError"
                 }
                 ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
+                ExecError::Statement { code, .. } => code,
                 ExecError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
                 ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
                 _ => "Neo.DatabaseError.General.UnknownError",

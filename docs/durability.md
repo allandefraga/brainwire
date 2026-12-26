@@ -37,9 +37,12 @@ flowchart LR
 A graph has these column families (`COLUMN_FAMILIES` in `db.rs`): `meta`,
 `node`, `pk`, `out`, `in`, `lbl`, `idx`, `ident`, `event`, `acl`, `note`.
 Some formats add one: `relationship_index_v1` (`server.relationship_indexes`),
-`typed_properties_v1` (typed graphs), `request_ledger`
+`typed_properties_v1` (typed graphs), `temporal_values_v1` (from the first commit that
+stores a date, a time or a duration; it holds nothing), `request_ledger`
 (`server.request_ledger`) and `bulk_load_pending_v1` (only while a bulk load
-is being published).
+is being published). A server that does not know one of them refuses to open the graph and
+names it. So once a graph holds a date, going back to a release without stored dates takes a
+backup from before; a graph that never held one opens in either.
 
 Every family uses the same table options (`table_options` in `db.rs`):
 
@@ -101,7 +104,10 @@ sequenceDiagram
 - Before any of this, a commit checks the volume's free space. With less than
   the WAL cap below plus its own batch free, it is refused with
   `Neo.TransientError.General.DiskSpaceExhausted` and rolled back; nothing was
-  written, reads go on, and writes resume once space is back. The check is not a
+  written, reads go on, and writes resume once space is back. A transaction that
+  removes more than it adds may go down to half of that, so deleting data is a way
+  out of a full volume that cannot grow (`CALL dbms.housekeeping.run()` then gives
+  the space back sooner). The check is not a
   reservation: if a compaction, a query spill or another process takes the rest,
   the write fails and the store is quarantined as above.
 
@@ -152,11 +158,20 @@ flowchart LR
 | A half-published bulk load | Finishes it or undoes it, then opens |
 | A full volume | Deletes `.disk-reserve` (64 MiB), opens, and refuses writes until there is space |
 | A log damaged before commits that were acknowledged | Refuses to open and names the file |
-| An older log that is missing | Refuses to open and names the file |
+| An older log that is missing, or no log at all | Refuses to open and says which |
+| A damaged or missing file of the database | Refuses to open and names the file |
 
-The last two are damage from outside (a bad disk, a deleted file). Opening would lose
-acknowledged writes without saying so; restore a checkpoint instead. A deleted *newest* log
-cannot be told from an empty one, so never delete `.log` files by hand.
+The last three are damage from outside (a bad disk, a deleted file). Opening would lose
+acknowledged writes without saying so; restore a checkpoint instead. Two cases cannot be told
+from a crash and open without the writes that are gone: the *newest* log deleted while older ones
+are left, and the newest log emptied or cut short. So never delete or truncate `.log` files, and
+keep clean-up jobs for `*.log` away from the data directory.
+
+With several databases in the data directory, only the damaged one is left out: the server
+starts, logs `DAMAGED`, serves the others, and answers
+`Neo.DatabaseError.Database.UnableToStartDatabase` for that one until it is restored and the
+server restarted. If the default database is the damaged one the server does not start, because
+its readiness check reads it.
 
 The reserve is written on a volume with at least 1 GiB free. It is not a substitute for
 monitoring: free some space or grow the volume.
@@ -168,7 +183,11 @@ Use a local disk or a block volume attached to one host at a time. Network file 
 a second engine can open the same directory, and the first one can write to it when it
 comes back. In 1 of 8 simulated runs over NFS that destroyed the data.
 
-On a local volume, 63 simulated power cuts under write load lost no acknowledged commit.
+On a local volume (ext4), more than 900 simulated power cuts lost no acknowledged commit and left nothing
+half done. Most of them (2026-12-25) hit writes, deletes, index changes, checkpoints, bulk loads,
+`CREATE` and `DROP DATABASE`, `CALL { } IN TRANSACTIONS` and vector index builds. The same test
+with syncs turned off lost data at the first cut, so it does notice. It assumes a disk that keeps
+what it says it synced.
 
 ### Replay on start
 
@@ -178,7 +197,7 @@ time, whether the last stop was clean or a SIGKILL:
 ```mermaid
 flowchart TD
   O["DB::open_cf_descriptors"] --> R["RocksDB replays every live WAL file<br/>into memtables, flushes them to L0<br/>and starts a new empty WAL"]
-  R --> B["bulk::recover: delete bulk-load.tmp/,<br/>finish or drop a half-published bulk load"]
+  R --> B["bulk::recover: delete bulk-load.tmp/,<br/>finish or drop a half-published bulk load;<br/>remove an interrupted checkpoint"]
   B --> S["load commit/sequence marker<br/>(the last durable commit)"]
   S --> T["typed-format check"]
   T --> F["fulltext::rebuild: load persisted<br/>full-text statistics (recount if missing)"]
@@ -206,7 +225,7 @@ effective value and its source.
 | --- | --- | --- | --- |
 | `memory.cache` | `BRAINWIRE_MEMORY_CACHE` | 1/4 of the container limit; on a host with no limit, 1/4 of its memory up to 2 GiB | RocksDB block cache: data, index and filter blocks of every graph, plus the memtable reservation. Minimum 64 MiB. |
 | `memory.memtables` | `BRAINWIRE_MEMORY_MEMTABLES` | 1/16, at most 256 MiB | RocksDB write buffer manager for every graph. Charged **inside** the cache and must be smaller than it. Also sets the WAL cap. |
-| `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/8 | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
+| `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/4 of the container limit; 1/8 on a host with no limit | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
 | `memory.ingress` | `BRAINWIRE_MEMORY_INGRESS` | 1/8, at most 512 MiB | Assembled Bolt messages and decoded PackStream storage across all connections. |
 | `memory.limit` | `BRAINWIRE_MEMORY_LIMIT` | 90% of detected memory | Sampled RSS admission threshold (the memory guard). `0` disables it. |
 | `memory.virtual` | `BRAINWIRE_MEMORY_VIRTUAL` | 0 (no shared total) | DuckDB memory every virtual graph and virtual-graph cache build shares (virtual builds). |
@@ -279,7 +298,7 @@ flowchart TD
 ### What uses memory under writes
 
 - **Block cache.** Grows to `memory.cache` with reads and with the memtable
-  reservation. The guard's log line prints `cache=` (block cache usage,
+  reservation; a quarter of it holds [hot nodes](memory-defaults.md#hot-nodes-and-relationship-lists). The guard's log line prints `cache=` (block cache usage,
   memtable reservation included) and `memtables=`.
 - **Memtables.** When the total reaches `memory.memtables`, RocksDB flushes
   (the write buffer manager is created with `allow_stall = false`, so one busy
@@ -303,11 +322,13 @@ flowchart TD
     OPTIONS-000790                 last two RocksDB option files
     LOG  LOG.old.<micros>          RocksDB diagnostic log, one old file per open
     bulk-load.tmp/                 bulk-loader scratch, removed at open
+    checkpoint.pending             names the checkpoint being made, removed when it ends
   other/                           another graph
   .vgraphs/  .hybrid/              virtual and hybrid graph definitions
   .brainwire-cluster.json          quorum metadata, only in a cluster
+  .checkpoints/                    checkpoints, if `server.checkpoint_dir` is this directory
   .disk-reserve                    64 MiB given back when a full volume would stop the start
-<server.checkpoint_dir>/           checkpoints, if configured (hard links)
+<server.checkpoint_dir>/           checkpoints, if configured (hard links on the same volume)
 ```
 
 `brainwire db files <name>` lists every file with its kind, family and level;
@@ -481,7 +502,9 @@ Result: **pass**.
 - Throughput was host-bound: an earlier run on a quieter host acknowledged
   5,355 batches (2.7 million Customers) in the first 60 s, against 2,124 here.
 
-Not covered: power loss or a kernel crash (SIGKILL leaves the page cache to
-the kernel; `sync = true` is what protects against power loss), a WAL larger
-than 128 MiB (larger `memory.memtables`), bulk loads and full-text builds
-under a kill, and stores larger than the host's page cache.
+Not covered by this harness: power loss or a kernel crash (SIGKILL leaves the
+page cache to the kernel; simulated power cuts were
+tested [apart](#which-disk-to-use)), a WAL larger
+than 128 MiB (larger `memory.memtables`), and stores larger than the host's page cache.
+Kills in the middle of bulk loads, index builds and `CREATE` or `DROP DATABASE` were tested apart
+too: 400, with nothing lost or half done.

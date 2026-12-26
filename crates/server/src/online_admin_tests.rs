@@ -119,6 +119,24 @@ fn online_admin_changes_graphs_while_a_session_reads() {
         [r#"[String("lake2"), String("ok")]"#]
     );
     assert_eq!(ok(&mut admin, Some("lake2"), ORDERS, &[]), ["[Int(2)]"]);
+    // show: what create takes back.
+    admin.begin_read_only(None).unwrap();
+    let shown = admin
+        .run(
+            None,
+            "CALL dbms.vgraph.show('lake2') YIELD mapping",
+            &PackValue::Map(vec![]),
+        )
+        .unwrap();
+    let PackValue::String(shown) = &shown.rows[0][0] else {
+        panic!("{:?}", shown.rows)
+    };
+    admin.abort().unwrap();
+    let again = [("m", shown.as_str())];
+    let copy = "CALL dbms.vgraph.create('copy', $m) YIELD status";
+    assert_eq!(ok(&mut admin, None, copy, &again), [r#"[String("ok")]"#]);
+    assert_eq!(ok(&mut admin, Some("copy"), ORDERS, &[]), ["[Int(2)]"]);
+    ok(&mut admin, None, "CALL dbms.vgraph.drop('copy')", &[]);
     let digest = |e: &mut DbEngine| {
         let list = ok(e, None, "CALL dbms.vgraph.list()", &[]);
         let row = list
@@ -348,6 +366,7 @@ fn online_admin_needs_an_instance_admin() {
     engine.set_access(principal(false)).unwrap();
     for q in [
         "CALL dbms.vgraph.list()",
+        "CALL dbms.vgraph.show('lake')",
         "CALL dbms.vgraph.create('x', '{}')",
         "CALL dbms.vgraph.drop('lake')",
         "CALL dbms.vgraph.setCredentials('lake', {token: 't'})",
@@ -420,6 +439,7 @@ fn online_changes_need_a_write_grant_and_a_write_transaction() {
     }
     for q in [
         "CALL dbms.vgraph.list()",
+        "CALL dbms.vgraph.show('lake')",
         "CALL db.hybrid.status()",
         "CALL db.bulk.status()",
         "CALL dbms.housekeeping.status()",

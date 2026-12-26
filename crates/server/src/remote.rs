@@ -287,11 +287,25 @@ fn virtual_source(limits: &mut Limits, value: &PackValue) -> Result<Option<Strin
     }))
 }
 
+/// Checks what a type says about itself: `description`, `synonyms`, `propertyDescriptions`.
 fn description(limits: &mut Limits, value: &PackValue) -> Result<(), String> {
     if let Some(value) = optional(value, "description") {
         let text = limits.text(value)?;
         if text.len() > 4096 || text.contains('\0') {
             return Err("invalid schema description".into());
+        }
+    }
+    if let Some(value) = optional(value, "synonyms") {
+        limits.strings(value)?;
+    }
+    if let Some(value) = optional(value, "propertyDescriptions") {
+        let PackValue::Map(entries) = value else {
+            return Err("expected schema property descriptions map".into());
+        };
+        limits.add_entries(entries.len())?;
+        for (name, text) in entries {
+            limits.add_text(name)?;
+            limits.text(text)?;
         }
     }
     Ok(())
@@ -366,6 +380,8 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
             &["label", "properties", "indexedFields"],
             &[
                 "description",
+                "synonyms",
+                "propertyDescriptions",
                 "propertyTypes",
                 "virtual",
                 "sourceKind",
@@ -401,6 +417,8 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
             &["name", "source", "target", "properties"],
             &[
                 "description",
+                "synonyms",
+                "propertyDescriptions",
                 "mergeKeyFields",
                 "propertyTypes",
                 "virtual",

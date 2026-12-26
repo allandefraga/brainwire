@@ -285,6 +285,7 @@ fn visibility() -> impl Strategy<Value = ReadVisibility> {
                     entry_strict,
                     knowledge_grants,
                     table_scope,
+                    ..Default::default()
                 }
             },
         )

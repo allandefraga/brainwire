@@ -104,7 +104,9 @@ the credential directory outside the repository.
 
 The server accepts concurrent sessions: each connection has its own worker and
 transaction, and transactions commit with optimistic conflict detection. Two
-transactions that touch the same node or edge cannot both commit; the loser
+transactions that touch the same node or edge at the same time cannot both commit.
+When the first statement of each is the write, the second
+[waits for the first](transactions.md#writers-of-the-same-nodes); otherwise the loser
 gets `Neo.TransientError.Transaction.Outdated`, and nothing it staged is
 visible. `GraphClient` uses explicit one-shot transactions and propagates
 failures. Earlier beta helpers used the Bolt driver's managed `execute_write`,
@@ -126,7 +128,7 @@ To reduce contention:
   concurrent newer values even when it does not create duplicate nodes. For
   retained quorum identities, use `write_transaction(..., request_id=...)` and
   follow the [request lookup contract](quorum-replication.md).
-- **Stay under the connection limit.** The server admits 64 connections by
+- **Stay under the connection limit.** The server admits 256 connections by
   default ([connection limits](connection-limits.md)); one driver per process
   with one session in use needs one connection.
 

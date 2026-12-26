@@ -16,7 +16,7 @@
 //!            | CALL name ('.' name)* '(' [expr (',' expr)*] ')' [YIELD name [AS name] (',' ...)* [WHERE expr]]
 //!            | CREATE INDEX [name] [IF NOT EXISTS] FOR (v:Label) ON (v.key)
 //!            | DROP INDEX name [IF EXISTS] | DROP INDEX ON :Label(key)
-//!            | SHOW INDEXES             (standalone inventory alias)
+//!            | SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..]
 //! projection:= [DISTINCT] ('*' | item) (',' item)* [ORDER BY expr [ASC|DESC] (',' ...)*] [SKIP expr] [LIMIT expr]
 //! pattern   := [var '='] node (rel node)*
 //! node      := '(' [var] (':' label)* [map] ')'
@@ -330,7 +330,13 @@ impl<'a> Parser<'a> {
             "CREATE" if self.keyword_at(1, "FULLTEXT") && self.keyword_at(2, "INDEX") => {
                 self.parse_create_fulltext_index()
             }
+            "CREATE" if self.keyword_at(1, "VECTOR") && self.keyword_at(2, "INDEX") => {
+                self.parse_create_vector_index()
+            }
             "CREATE" => self.parse_create(),
+            "DROP" if self.keyword_at(1, "VECTOR") && self.keyword_at(2, "INDEX") => {
+                self.parse_drop_vector_index()
+            }
             "DROP" => self.parse_drop_index(),
             "SET" => {
                 self.advance();
@@ -355,8 +361,9 @@ impl<'a> Parser<'a> {
                 Ok(Clause::Return(self.parse_projection(false)?))
             }
             "CALL" => self.parse_call(),
-            "SHOW" => self.parse_show_indexes(),
-            "FOREACH" | "LOAD" | "USE" | "EXPLAIN" | "PROFILE" => {
+            "SHOW" => self.parse_show(),
+            "FOREACH" => self.parse_foreach(),
+            "LOAD" | "USE" | "EXPLAIN" | "PROFILE" => {
                 Err(self.error_here(format!("not supported yet: {}", kw.to_ascii_uppercase())))
             }
             _ => Err(self.error_here(EXPECTED_CLAUSE)),
@@ -409,6 +416,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self) -> Result<Clause, ParseError> {
+        let first = self.pos == 0;
         self.advance();
         if matches!(self.peek(), Tok::LBrace | Tok::LParen) {
             return self.parse_call_subquery();
@@ -418,8 +426,10 @@ impl<'a> Parser<'a> {
             self.advance();
             parts.push(self.expect_ident("a procedure name segment")?);
         }
+        let name = crate::procnames::canonical(parts.join("."));
         let mut args = vec![];
-        if self.check(&Tok::LParen) {
+        let written = self.check(&Tok::LParen);
+        if written {
             self.advance();
             if !self.check(&Tok::RParen) {
                 loop {
@@ -432,9 +442,29 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::RParen, "')'")?;
         }
-        let (yields, where_) = self.parse_yield()?;
+        let (yields, where_) = if self.check_keyword("YIELD") && self.peek_at(1) == Some(&Tok::Star)
+        {
+            // Every column, which is what a call on its own answers.
+            self.advance();
+            self.advance();
+            if !self.is_eof() && !self.check(&Tok::Semicolon) {
+                return Err(self.error_here("YIELD * must end the query: name the fields instead"));
+            }
+            (vec![], None)
+        } else {
+            self.parse_yield()?
+        };
+        let implicit = crate::procnames::arguments(&name).filter(|a| !written && !a.is_empty());
+        if let Some(implicit) = implicit {
+            if !first || !(self.is_eof() || self.check(&Tok::Semicolon)) {
+                return Err(self.error_here(format!(
+                    "CALL {name} takes arguments: only a call on its own reads them from the parameters"
+                )));
+            }
+            args.extend(implicit.iter().map(|(arg, _)| Expr::Param(arg.to_string())));
+        }
         Ok(Clause::Call {
-            name: crate::procnames::canonical(parts.join(".")),
+            name,
             args,
             yields,
             where_,
@@ -465,33 +495,58 @@ impl<'a> Parser<'a> {
         Ok((yields, where_))
     }
 
-    fn parse_show_indexes(&mut self) -> Result<Clause, ParseError> {
+    /// `SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..] [RETURN ..]`, and
+    /// the same with `[ALL] CONSTRAINT[S]`.
+    fn parse_show(&mut self) -> Result<Clause, ParseError> {
         if self.pos != 0 {
-            return Err(self.error_here("SHOW INDEXES must be a standalone query"));
+            return Err(self.error_here("SHOW must be a standalone query"));
         }
         self.advance(); // SHOW
-        self.expect_keyword("INDEXES")?;
-        let projected = self.check_keyword("YIELD");
-        let (yields, where_) = self.parse_yield()?;
-        if projected && !self.check_keyword("RETURN") {
-            return Err(self.error_here("SHOW INDEXES YIELD requires RETURN"));
+        let kind = ["ALL", "RANGE", "FULLTEXT", "VECTOR"]
+            .into_iter()
+            .find(|kind| self.eat_keyword(kind));
+        let constraints = kind.is_none_or(|kind| kind == "ALL")
+            && (self.eat_keyword("CONSTRAINT") || self.eat_keyword("CONSTRAINTS"));
+        let (name, columns) = if constraints {
+            ("db.showConstraints", crate::procnames::SHOW_CONSTRAINTS)
+        } else {
+            if !self.eat_keyword("INDEX") {
+                self.expect_keyword("INDEXES")?;
+            }
+            ("db.showIndexes", crate::procnames::SHOW_INDEXES)
+        };
+        let every = || -> Vec<YieldItem> {
+            let item = |field: &&str| YieldItem {
+                field: field.to_string(),
+                alias: field.to_string(),
+            };
+            columns.iter().map(item).collect()
+        };
+        let (mut yields, mut where_);
+        if self.check_keyword("YIELD") && self.peek_at(1) == Some(&Tok::Star) {
+            self.advance();
+            self.advance();
+            (yields, where_) = (every(), None);
+        } else {
+            (yields, where_) = self.parse_yield()?;
         }
-        if !self.is_eof()
-            && !self.check(&Tok::Semicolon)
-            && !(projected && self.check_keyword("RETURN"))
-        {
-            return Err(
-                self.error_here("SHOW INDEXES supports YIELD with an optional WHERE and RETURN")
-            );
+        if where_.is_none() && self.eat_keyword("WHERE") {
+            where_ = Some(self.parse_expr()?);
+        }
+        let more = !yields.is_empty() && self.check_keyword("RETURN");
+        if yields.is_empty() {
+            yields = every();
+        }
+        if !self.is_eof() && !self.check(&Tok::Semicolon) && !more {
+            return Err(self.error_here("SHOW takes YIELD, WHERE and, after YIELD, RETURN"));
         }
         Ok(Clause::Call {
-            name: if projected {
-                "db.showIndexes"
-            } else {
-                "db.indexes"
-            }
-            .into(),
-            args: Vec::new(),
+            name: name.into(),
+            args: kind
+                .filter(|kind| *kind != "ALL")
+                .map(|kind| Expr::Literal(Value::Str(kind.into())))
+                .into_iter()
+                .collect(),
             yields,
             where_,
         })
@@ -679,6 +734,95 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Neo4j's and FalkorDB's `CREATE VECTOR INDEX [name] [IF NOT EXISTS] FOR (v:Label)
+    /// ON (v.key) OPTIONS {...}`, as `CALL db.createVectorIndex(name_or_empty, label, key,
+    /// options_or_null, if_not_exists)`. The procedure validates the options.
+    fn parse_create_vector_index(&mut self) -> Result<Clause, ParseError> {
+        self.advance(); // CREATE
+        self.advance(); // VECTOR
+        self.advance(); // INDEX
+        let name = if self.check_keyword("FOR") || self.check_keyword("IF") {
+            String::new()
+        } else {
+            self.expect_ident("an index name")?
+        };
+        let mut if_not_exists = false;
+        if self.eat_keyword("IF") {
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("EXISTS")?;
+            if_not_exists = true;
+        }
+        let (label, key) = self.parse_vector_index_target()?;
+        let options = if self.eat_keyword("OPTIONS") {
+            self.parse_expr()?
+        } else {
+            Expr::Literal(Value::Null)
+        };
+        Ok(Clause::Call {
+            name: "db.createVectorIndex".into(),
+            args: vec![
+                Expr::Literal(Value::Str(name)),
+                Expr::Literal(Value::Str(label)),
+                Expr::Literal(Value::Str(key)),
+                options,
+                Expr::Literal(Value::Bool(if_not_exists)),
+            ],
+            yields: vec![],
+            where_: None,
+        })
+    }
+
+    /// FalkorDB's `DROP VECTOR INDEX FOR (v:Label) ON (v.key)`, as
+    /// `CALL db.dropIndex(label, key, true)`.
+    fn parse_drop_vector_index(&mut self) -> Result<Clause, ParseError> {
+        self.advance(); // DROP
+        self.advance(); // VECTOR
+        self.advance(); // INDEX
+        let (label, key) = self.parse_vector_index_target()?;
+        Ok(Clause::Call {
+            name: "db.dropIndex".into(),
+            args: vec![
+                Expr::Literal(Value::Str(label)),
+                Expr::Literal(Value::Str(key)),
+                Expr::Literal(Value::Bool(true)),
+            ],
+            yields: vec![],
+            where_: None,
+        })
+    }
+
+    /// `FOR (v:Label) ON (v.key)`.
+    fn parse_vector_index_target(&mut self) -> Result<(String, String), ParseError> {
+        let relationship = "vector indexes on relationships are not supported";
+        self.expect_keyword("FOR")?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.check(&Tok::RParen) {
+            return Err(self.error_here(relationship));
+        }
+        let var = self.expect_ident("a variable")?;
+        if self.check(&Tok::RParen) {
+            return Err(self.error_here(relationship));
+        }
+        self.expect(Tok::Colon, "':'")?;
+        let label = self.expect_ident("a label")?;
+        if self.check(&Tok::Pipe) || self.check(&Tok::Colon) {
+            return Err(self.error_here("vector indexes on several labels are not supported"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        self.expect_keyword("ON")?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.expect_ident("a variable")? != var {
+            return Err(self.error_here("index property must belong to the pattern variable"));
+        }
+        self.expect(Tok::Dot, "'.'")?;
+        let key = self.expect_ident("a property key")?;
+        if self.check(&Tok::Comma) {
+            return Err(self.error_here("a vector index covers one property"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        Ok((label, key))
+    }
+
     fn parse_legacy_index_target(&mut self) -> Result<(String, String), ParseError> {
         self.expect(Tok::Colon, "':'")?;
         let label = self.expect_ident("a label")?;
@@ -724,7 +868,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_item(&mut self) -> Result<SetItem, ParseError> {
+        // `SET (n).name = 1` names the same variable.
+        let parens = self.check(&Tok::LParen);
+        if parens {
+            self.advance();
+        }
         let var = self.expect_ident("a variable")?;
+        if parens {
+            self.expect(Tok::RParen, "')'")?;
+        }
         match self.peek() {
             Tok::Dot => {
                 self.advance();
@@ -957,9 +1109,15 @@ impl<'a> Parser<'a> {
                 let name = var.get_or_insert_with(|| format!(" alt{at}")).clone();
                 alts.push((name, alternatives));
             }
+            let map = p.check(&Tok::LBrace);
             let props = p.parse_optional_map()?;
             p.expect(Tok::RParen, "')'")?;
-            Ok(NodePat { var, labels, props })
+            Ok(NodePat {
+                var,
+                labels,
+                props,
+                map,
+            })
         })
     }
 
@@ -1037,9 +1195,6 @@ impl<'a> Parser<'a> {
             self.advance();
             let max = bound(self)?;
             let min = min.unwrap_or(1);
-            if max.is_some_and(|max| max < min) {
-                return Err(self.error_here("variable-length maximum is below the minimum"));
-            }
             Ok((min, max))
         } else {
             match min {
@@ -1177,30 +1332,39 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
-        let mut left = self.parse_additive()?;
+        let left = self.parse_additive()?;
+        let mut left = self.parse_predicates(left)?;
         // Whether `left` is a comparison the next operator continues (`a < b < c`).
         let mut linked = false;
         loop {
             let offset = self.current_span().0;
             let op = match self.peek() {
-                Tok::Eq => Some(CmpOp::Eq),
-                Tok::Ne => Some(CmpOp::Ne),
-                Tok::Lt => Some(CmpOp::Lt),
-                Tok::Le => Some(CmpOp::Le),
-                Tok::Gt => Some(CmpOp::Gt),
-                Tok::Ge => Some(CmpOp::Ge),
-                _ => None,
+                Tok::Eq => CmpOp::Eq,
+                Tok::Ne => CmpOp::Ne,
+                Tok::Lt => CmpOp::Lt,
+                Tok::Le => CmpOp::Le,
+                Tok::Gt => CmpOp::Gt,
+                Tok::Ge => CmpOp::Ge,
+                _ => break,
             };
-            if let Some(op) = op {
-                self.advance();
-                let right = self.parse_additive()?;
-                left = self.link(left, linked, op, right, offset)?;
-                linked = true;
-                continue;
-            }
-            if std::mem::take(&mut linked) {
-                left.expr = split_chain(left.expr);
-            }
+            self.advance();
+            let right = self.parse_additive()?;
+            let right = self.parse_predicates(right)?;
+            left = self.link(left, linked, op, right, offset)?;
+            linked = true;
+        }
+        if linked {
+            left.expr = split_chain(left.expr);
+        }
+        Ok(left)
+    }
+
+    /// `IS NULL`, `IN`, the text operators and `=~` after an operand. They bind tighter than a
+    /// comparison: `a = b IS NULL` is `a = (b IS NULL)`. Out of line, as `link` is.
+    #[inline(never)]
+    fn parse_predicates(&mut self, mut left: ParsedExpr) -> Result<ParsedExpr, ParseError> {
+        loop {
+            let offset = self.current_span().0;
             if self.check_keyword("IS") {
                 self.advance();
                 let negated = self.eat_keyword("NOT");
@@ -1896,7 +2060,8 @@ mod tests {
                 start: NodePat {
                     var: Some("c".into()),
                     labels: vec!["Customer".into()],
-                    props: vec![("entity_id".into(), s("c1")), ("name".into(), s("Ana"))]
+                    props: vec![("entity_id".into(), s("c1")), ("name".into(), s("Ana"))],
+                    map: true,
                 },
                 hops: vec![],
             }])]
@@ -1979,7 +2144,6 @@ mod tests {
             };
             assert_eq!(patterns[0].hops[0].0.length, Some(length), "{source}");
         }
-        assert!(parse("MATCH (a)-[*3..1]->(b) RETURN b").is_err());
         assert!(parse("MATCH (a)-[*1..65]->(b) RETURN b").is_err());
     }
 
@@ -2020,6 +2184,31 @@ mod tests {
         assert!(matches!(items[2], Expr::Slice(_, Some(_), None)));
         assert!(matches!(items[3], Expr::Slice(_, None, Some(_))));
         assert!(matches!(items[5], Expr::Cmp(_, CmpOp::Ne, _)));
+    }
+
+    /// openCypher TCK, Precedence1 to 4: null, list and text predicates before comparisons.
+    #[test]
+    fn predicates_bind_tighter_than_comparisons() {
+        let item = |text: &str| {
+            let q = parse(&format!("RETURN {text}")).unwrap();
+            format!("{:?}", only_return(&q).items[0].expr)
+        };
+        for (plain, grouped) in [
+            ("a = b IS NULL", "a = (b IS NULL)"),
+            ("a IS NULL = b IS NOT NULL", "(a IS NULL) = (b IS NOT NULL)"),
+            ("a <> b IN c", "a <> (b IN c)"),
+            ("a IN b = c", "(a IN b) = c"),
+            ("a = b STARTS WITH c", "a = (b STARTS WITH c)"),
+            ("a = b ENDS WITH c", "a = (b ENDS WITH c)"),
+            ("a = b CONTAINS c", "a = (b CONTAINS c)"),
+            ("a = b =~ c", "a = (b =~ c)"),
+            ("a < b < c IS NULL", "a < b < (c IS NULL)"),
+            ("a + b IN c", "(a + b) IN c"),
+            ("NOT a IN b", "NOT (a IN b)"),
+        ] {
+            assert_eq!(item(plain), item(grouped), "{plain}");
+        }
+        assert_ne!(item("a = b IS NULL"), item("(a = b) IS NULL"));
     }
 
     #[test]
@@ -2516,7 +2705,8 @@ mod tests {
                 start: NodePat {
                     var: None,
                     labels: vec![],
-                    props: vec![]
+                    props: vec![],
+                    map: false,
                 },
                 hops: vec![],
             }])]

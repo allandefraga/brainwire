@@ -6,17 +6,16 @@
 //! beside them, and every graph change is an ordinary transaction (WAL-logged and synced like
 //! any commit) that conflicts instead of overwriting a concurrent writer.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use brainwire_core::ids::{EdgeTypeId, NodeId, TypeId};
 use brainwire_core::keys::get_u16;
 use brainwire_core::schema::Catalog;
 
-use crate::db::{Database, StoreError, COLUMN_FAMILIES, RELATIONSHIP_INDEX_FAMILY};
+use crate::db::{Database, StoreError};
 use crate::graph::{
     decode_edge_key, edge_key, index_field_prefix, node_id_value, node_key, GraphError,
-    MAX_ATOMIC_BACKFILL_KEYS,
 };
 use crate::txn::{Cf, Txn};
 
@@ -25,6 +24,9 @@ use crate::txn::{Cf, Txn};
 pub const MAX_ORPHANS: usize = 100_000;
 /// Keys one orphan-scan transaction reads before it ends and the next one resumes.
 pub const ORPHAN_SCAN_CHUNK: usize = 1_000_000;
+/// Pages of 65,536 node ids (8 KiB each) the scan remembers as existing: 256 MiB, two billion
+/// ids in a row. A node past them is looked up, so the answer stays right.
+const MAX_PRESENT_PAGES: usize = 32 * 1024;
 /// Orphans deleted per repair transaction.
 const REPAIR_BATCH: usize = 1024;
 /// A family is compacted for tombstones only with at least this many deletions in its SSTs:
@@ -104,9 +106,31 @@ impl From<StoreError> for Stop {
     }
 }
 
-/// Whether node `id` exists. The scan asks this for every key it walks, so it reads past
-/// the block cache: a full scan would otherwise load the whole node family and evict what
-/// queries keep hot.
+/// The nodes that existed when the scan began, one bit each: every other family is then judged
+/// without a read per key. A clear bit is only a suspicion (the node may be newer).
+#[derive(Default)]
+struct Present(HashMap<u64, Box<[u64; 1024]>>);
+
+impl Present {
+    fn add(&mut self, id: NodeId) {
+        let page = id.0 >> 16;
+        if self.0.len() < MAX_PRESENT_PAGES || self.0.contains_key(&page) {
+            let bits = self.0.entry(page).or_insert_with(|| Box::new([0; 1024]));
+            bits[(id.0 >> 6) as usize & 1023] |= 1 << (id.0 & 63);
+        }
+    }
+
+    fn has(&self, txn: &Txn<'_>, id: NodeId) -> Result<bool, StoreError> {
+        let known = self
+            .0
+            .get(&(id.0 >> 16))
+            .is_some_and(|bits| bits[(id.0 >> 6) as usize & 1023] >> (id.0 & 63) & 1 == 1);
+        Ok(known || node_exists(txn, id)?)
+    }
+}
+
+/// Whether node `id` exists, read past the block cache: a scan must not evict what queries
+/// keep hot.
 fn node_exists(txn: &Txn<'_>, id: NodeId) -> Result<bool, StoreError> {
     txn.exists_uncached(Cf::Node, &node_key(id))
 }
@@ -193,13 +217,6 @@ impl Database {
         self.db
             .flush_cfs_opt(&families.iter().collect::<Vec<_>>(), &options)?;
         Ok(())
-    }
-
-    fn family_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        COLUMN_FAMILIES.into_iter().chain(
-            self.has_relationship_index_format()
-                .then_some(RELATIONSHIP_INDEX_FAMILY),
-        )
     }
 
     /// Families whose SSTs have at least `l0_files` level-0 files (0: never), or deletions
@@ -364,12 +381,19 @@ impl Database {
                 orphans.push(orphan);
             }
         };
+        let mut present = Present::default();
+        self.scan_chunks(Cf::Node, None, chunk, stop, |_, key, _| {
+            if let Ok(id) = node_id_value(key) {
+                present.add(id);
+            }
+            Ok(())
+        })?;
         // Scalar index keys: type id (below 0x10) .. node id; full-text keys start 0xFF.
         let mut kept = 0;
         self.scan_chunks(Cf::Idx, Some(&[0xFF]), chunk, stop, |txn, key, _| {
             let tail = key.get(key.len().saturating_sub(8)..).unwrap_or_default();
             if let Ok(id) = node_id_value(tail) {
-                if !node_exists(txn, id)? {
+                if !present.has(txn, id)? {
                     keep(
                         &mut report.index,
                         &mut kept,
@@ -382,7 +406,7 @@ impl Database {
         let mut kept = 0;
         self.scan_chunks(Cf::Pk, None, chunk, stop, |txn, key, value| {
             if let Ok(id) = node_id_value(value) {
-                if !node_exists(txn, id)? {
+                if !present.has(txn, id)? {
                     keep(
                         &mut report.pk,
                         &mut kept,
@@ -395,7 +419,7 @@ impl Database {
         let mut kept = 0;
         self.scan_chunks(Cf::Acl, None, chunk, stop, |txn, key, _| {
             if let Ok(id) = node_id_value(key) {
-                if !node_exists(txn, id)? {
+                if !present.has(txn, id)? {
                     keep(
                         &mut report.acl,
                         &mut kept,
@@ -410,21 +434,19 @@ impl Database {
             // Keys are sorted by their own side: remember its last answer (it may span a
             // chunk edge; the cache then simply asks again in the next transaction).
             let mut own: Option<(NodeId, bool)> = None;
-            // ponytail: one point read per adjacency key for the far side; a sorted merge
-            // with the node family if a full verify gets too slow on billions of edges.
             self.scan_chunks(cf, None, chunk, stop, |txn, key, _| {
                 let (a, ty, b, id) = decode_edge_key(key)?;
                 let a_exists = match own {
                     Some((node, there)) if node == a => there,
                     _ => {
-                        let there = node_exists(txn, a)?;
+                        let there = present.has(txn, a)?;
                         own = Some((a, there));
                         there
                     }
                 };
                 let missing = if !a_exists {
                     Some(a)
-                } else if !node_exists(txn, b)? {
+                } else if !present.has(txn, b)? {
                     Some(b)
                 } else {
                     None
@@ -567,25 +589,16 @@ pub(crate) fn stage_prune(
             }
             "label" => {
                 let ty = catalog.node_type(&item.name).expect("reported").clone();
-                // Scalar entries of a label with no node are stale; remove them now so a
-                // later index never sees them. Too many: keep the label for a repair.
-                let mut stale = Vec::new();
+                // Its scalar entries are stale; whoever declares the same id and property
+                // again clears them first, or has them cleared before it builds.
                 for field in &ty.indexed {
-                    let prefix = index_field_prefix(ty.id, field);
-                    stale.extend(crate::catalog::take_keys(
-                        MAX_ATOMIC_BACKFILL_KEYS + 1,
-                        |visit| txn.visit_prefix(Cf::Idx, &prefix, |key, _| visit(key)),
-                    )?);
-                    crate::catalog::clear_jobs(txn, &prefix);
-                }
-                if stale.len() > MAX_ATOMIC_BACKFILL_KEYS {
-                    return Err(GraphError::IndexBackfillTooLarge);
-                }
-                for key in stale {
-                    txn.delete(Cf::Idx, key);
+                    crate::catalog::queue_drop(txn, &index_field_prefix(ty.id, field));
                 }
                 for index in &ty.fulltext {
                     crate::fulltext::drop_by_name(txn, &mut catalog, &index.name)?;
+                }
+                for index in &ty.vector {
+                    crate::vector::drop_by_name(txn, &mut catalog, &index.name)?;
                 }
                 catalog.node_types.retain(|t| t.id != ty.id);
                 dropped.push(item);
@@ -608,10 +621,10 @@ fn report(
     used_edges: &HashSet<EdgeTypeId>,
 ) -> Result<Vec<SchemaItem>, StoreError> {
     // A dropped type's id may go to the next new type (`Catalog::apply` allocates after the
-    // highest): safe, because nothing stays keyed by it — no node or edge (checked), its
-    // scalar index keys are deleted here, a pending drop job of a relationship or full-text
-    // index makes a new index on the same key wait for it, and a new scalar index is built
-    // from nodes, not from keys.
+    // highest): safe, because nothing stays keyed by it — no node or edge (checked), the drop
+    // job of its scalar indexes runs before any build, a pending drop job of a relationship or
+    // full-text index makes a new index on the same key wait for it, and a new scalar index is
+    // built from nodes, not from keys.
     let common = |name: &str| {
         if name.starts_with('_') {
             "internal name".to_string()

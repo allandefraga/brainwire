@@ -25,25 +25,44 @@ fn setup() -> (tempfile::TempDir, Database) {
 }
 
 #[test]
-fn standalone_show_indexes_is_the_existing_procedure_ast() {
-    let expected = parse("CALL db.indexes()").unwrap();
+fn standalone_show_indexes_lists_every_kind() {
+    let expected = parse("SHOW ALL INDEXES").unwrap();
     for query in ["SHOW INDEXES", "show indexes;", "sHoW InDeXeS // inventory"] {
         assert_eq!(parse(query).unwrap(), expected, "{query}");
     }
 }
 
 #[test]
+fn show_constraints_has_the_neo4j_columns_and_no_row() {
+    let (_dir, db) = setup();
+    let ask = |query| execute(&db, query, &BTreeMap::new()).unwrap();
+    for query in [
+        "SHOW CONSTRAINTS",
+        "SHOW ALL CONSTRAINTS",
+        "SHOW CONSTRAINT",
+    ] {
+        let result = ask(query);
+        assert_eq!(
+            result.fields[..5],
+            ["id", "name", "type", "entityType", "labelsOrTypes"]
+        );
+        assert!(result.rows.is_empty());
+    }
+    let result = ask("SHOW CONSTRAINTS YIELD name, type WHERE type = 'UNIQUENESS' RETURN name");
+    assert_eq!(result.fields, ["name"]);
+    assert!(parse("SHOW VECTOR CONSTRAINTS").is_err());
+}
+
+#[test]
 fn unsupported_show_variants_fail_instead_of_silently_changing_semantics() {
     for query in [
-        "SHOW INDEX",
-        "SHOW RANGE INDEXES",
         "SHOW NODE INDEXES",
-        "SHOW INDEXES YIELD *",
-        "SHOW INDEXES YIELD name",
+        "SHOW RANGE FULLTEXT INDEXES",
+        "SHOW INDEXES YIELD",
+        "SHOW INDEXES YIELD * WHERE name = 'a' WHERE name = 'b'",
         "SHOW INDEXES YIELD name RETURN name UNION RETURN 'other'",
         "SHOW INDEXES YIELD name RETURN name MATCH (n) RETURN n",
         "SHOW INDEXES YIELD name CREATE (:Item) RETURN name",
-        "SHOW INDEXES WHERE entityType = 'node'",
         "SHOW INDEXES RETURN name",
         "SHOW INDEXES()",
         "SHOW INDEXES UNION CALL db.indexes()",
@@ -143,15 +162,13 @@ fn show_indexes_yield_keeps_native_states_and_reader_memory_contracts() {
 }
 
 #[test]
-fn show_indexes_returns_exact_existing_columns_rows_and_population_states() {
+fn db_indexes_keeps_its_columns_rows_and_population_states() {
     let (_dir, db) = setup();
     for ready in [false, true] {
         if ready {
             db.build_pending_indexes().unwrap();
         }
-        let expected = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
-        let actual = execute(&db, "SHOW INDEXES", &BTreeMap::new()).unwrap();
-        assert_eq!(actual, expected);
+        let actual = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
         // Pinned to the columns before full-text: a client built then
         // accepts exactly these and refuses a sixth.
         assert_eq!(
@@ -200,7 +217,7 @@ fn show_indexes_preserves_reader_access_and_memory_error_contract() {
     };
     let mut transaction = QueryTransaction::begin(&db).unwrap();
     let expected = transaction
-        .run_with_access("CALL db.indexes()", &BTreeMap::new(), read)
+        .run_with_access("CALL db.showIndexes()", &BTreeMap::new(), read)
         .unwrap();
     let actual = transaction
         .run_with_access("SHOW INDEXES", &BTreeMap::new(), read)
@@ -213,7 +230,7 @@ fn show_indexes_preserves_reader_access_and_memory_error_contract() {
         ..Default::default()
     };
     let expected =
-        execute_with_limits(&db, "CALL db.indexes()", &BTreeMap::new(), limits).unwrap_err();
+        execute_with_limits(&db, "CALL db.showIndexes()", &BTreeMap::new(), limits).unwrap_err();
     let actual = execute_with_limits(&db, "SHOW INDEXES", &BTreeMap::new(), limits).unwrap_err();
     match (actual, expected) {
         (
@@ -405,7 +422,14 @@ fn list_available_analyzers() {
     .unwrap()
     .rows;
     let names: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
-    assert_eq!(names, [s("standard-folding"), s("standard-no-stop-words")]);
+    assert_eq!(
+        names,
+        [
+            s("standard-folding"),
+            s("standard-no-stop-words"),
+            s("standard-emoji")
+        ]
+    );
     for row in &rows {
         assert!(matches!(&row[1], Out::Value(Value::Str(d)) if !d.is_empty()));
         assert_eq!(row[2], v(Value::List(vec![])));
@@ -421,4 +445,53 @@ fn list_available_analyzers() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn show_indexes_takes_a_kind_every_column_and_a_filter_without_return() {
+    let (_dir, db) = full_text_db();
+    let run = |q: &str| execute(&db, q, &BTreeMap::new()).unwrap();
+    let every = run("CALL db.showIndexes()");
+    assert_eq!(every.fields.len(), 10);
+    let kind = |k: &str| -> Vec<Vec<Out>> {
+        let kind = Out::Value(Value::Str(k.into()));
+        every
+            .rows
+            .iter()
+            .filter(|r| r[5] == kind)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(kind("FULLTEXT").len(), 1);
+    assert!(!kind("RANGE").is_empty() && kind("VECTOR").is_empty());
+    for (query, rows) in [
+        ("SHOW ALL INDEXES", every.rows.clone()),
+        ("SHOW INDEXES YIELD *", every.rows.clone()),
+        ("show fulltext index", kind("FULLTEXT")),
+        ("SHOW RANGE INDEXES YIELD *", kind("RANGE")),
+        ("SHOW VECTOR INDEXES", vec![]),
+        ("SHOW INDEXES WHERE type = 'FULLTEXT'", kind("FULLTEXT")),
+        (
+            "SHOW INDEXES YIELD * WHERE name = 'item_text' RETURN *",
+            kind("FULLTEXT"),
+        ),
+    ] {
+        let shown = run(query);
+        assert_eq!(shown.rows.len(), rows.len(), "{query}");
+        if !query.ends_with("RETURN *") {
+            assert_eq!(shown.fields, every.fields, "{query}");
+            assert_eq!(shown.rows, rows, "{query}");
+        }
+    }
+    let names = run("SHOW FULLTEXT INDEXES YIELD name, state");
+    assert_eq!(names.fields, ["name", "state"]);
+    assert_eq!(names.rows[0][0], Out::Value(Value::Str("item_text".into())));
+    let counted =
+        run("SHOW ALL INDEXES YIELD type RETURN type, count(*) AS n ORDER BY type LIMIT 1");
+    assert_eq!(counted.rows.len(), 1);
+    // The parser's argument is not an interface.
+    for args in ["'HASH'", "1", "'RANGE', 'VECTOR'", "$kind"] {
+        let q = format!("CALL db.showIndexes({args})");
+        assert!(execute(&db, &q, &BTreeMap::new()).is_err(), "{q}");
+    }
 }

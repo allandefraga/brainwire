@@ -47,8 +47,13 @@ every table but `names`. Each node's tables are its ACL `sources` (stored with
 `db.setNodeAcl(..., sources: [...])`, or a virtual label's `sources` field,
 usually a constant naming its table). A node is readable when **any** of its
 tables is: a node merged from an allowed and a blocked table is shown with all
-its properties, including those the blocked table wrote (per-property hiding is
-not implemented). A virtual row has one table, so a blocked table hides it. `*` (untracked) is never a table, and
+its properties, including those the blocked table wrote. On stored graphs two
+more policy fields, `property_scope` and `denied_tables`, hide a property or the
+whole node by the table that wrote it
+([node ACL](../node-acl.md#hiding-a-property-by-the-table-that-wrote-it));
+a virtual graph applies them [when its elements name their
+tables](#property-rules-and-denied-tables). A virtual row has one
+table, so a blocked table hides it. `*` (untracked) is never a table, and
 a node without tables is hidden while the scope restricts anything. Names
 compare in one canonical form on both sides (spaces trimmed, `"` and backtick
 quoting dropped, `/` read as `.`, lower case), so `fabric/s/atendente` and
@@ -58,26 +63,25 @@ grants too. Stored and virtual nodes apply the same rule, in Rust and in SQL.
 
 ```mermaid
 flowchart LR
-  N["node sources<br/>[fabric.s.atendente, clean.x]"] --> A{"every name readable?"}
+  N["node sources<br/>[fabric.s.atendente, clean.x]"] --> A{"any name readable?"}
   S["table_scope<br/>names=[fabric.s.atendente], allow=false"] --> A
   A -->|no| H[hidden]
   A -->|yes| R["ENTRY / OPEN / ROW as usual"]
 ```
 
-The axis fails closed: a node with any blocked table is hidden, and so is
-every relationship that touches it. Relationships are judged too, by the
-tables they declare:
+In the drawing `clean.x` is readable, so the node goes on to the other rules. The
+axis fails closed: a node with no readable table, or with no table at all, is
+hidden, and so is every relationship that touches it. Relationships are judged
+too, by the tables they declare (any readable one is enough):
 
 - **Stored relationships** carry their tables in the reserved property
   `acl_sources` (a list of names, written like any property; as every `acl_*`
   name it reads as null). Every pattern, variable-length expansion, pattern
-  predicate and `graph.*` projection skips a relationship with a blocked table.
+  predicate and `graph.*` projection skips a relationship with no readable table.
 - **Virtual edge tables and hybrid links** take an optional `sources` list in
   the mapping or link definition, decided once per query.
 - A relationship that declares no tables follows its endpoints alone: stamp
   `acl_sources` (or `sources`) on every relationship whose table can be blocked.
-- **Property hiding by table** (`hidden_props`) is not implemented: a node
-  merged from a blocked table is hidden instead.
 
 ```mermaid
 flowchart LR
@@ -89,6 +93,31 @@ flowchart LR
 
 Without `sources` on it, the edge between `a` and `b` is still returned; the edge to `c` is not,
 because `c` is hidden.
+
+### Property rules and denied tables
+
+A virtual row comes from one table. When the mapping names that table (`"sources": {"const":
+["crm.clients"]}` on a label, `"sources": ["crm.clients"]` on a relationship or link), a reader's
+`property_scope` and `denied_tables` are settled once per transaction: either the reader may read
+the table and nothing of the row is hidden, or the whole row is.
+
+```mermaid
+flowchart LR
+  P["policy with property_scope<br/>or denied_tables"] --> Q{"would a rule hide a property<br/>of a row that stays visible,<br/>or is a table not known?"}
+  Q -->|no| R["runs, on the table axis alone"]
+  Q -->|yes| F["refused"]
+```
+
+A reader is refused, and in a hybrid graph the attached graph is closed to it as without a grant,
+when one element of the graph:
+
+- names several tables, and the policy blocks some of them;
+- takes its `sources` from a column, or names none, while the policy denies a table or has a rule
+  on one of the element's properties. A label that names no table is the exception under
+  `denied_tables`: as on a stored graph, all its rows are hidden and the rest of the graph is read;
+- maps a column that a `writer` rule reads.
+
+So name the table of every label, relationship and link that such readers use.
 
 ### Deny
 
@@ -103,8 +132,9 @@ must send it to `setNodeAcl` as it sends it in the virtual mapping.
 - An **ungoverned** graph has no ACL at all: invisible to restricted readers.
   Readers that see everything (no visibility, or `allow_all` without
   `deny_all` and without principals, table scope or document grants) read it whole.
-- A relationship (a virtual edge table or a hybrid link) has no ACL of its own:
-  it is visible when **both** endpoints are. Counts, `OPTIONAL MATCH`,
+- A relationship (a virtual edge table or a hybrid link) has no allow list of its
+  own: it is visible when **both** endpoints are, and one of the tables it
+  declares, if any, is readable. Counts, `OPTIONAL MATCH`,
   aggregates, `LIMIT`, unlabeled scans and `UNION` all run after the filter.
 
 ## 2. The column contract
@@ -175,7 +205,7 @@ does not intersect lists across edges, so the decided ANY semantics are kept.
 | Constant-ACL label | decided at plan time: hidden reads nothing (no SQL, no error, no row cap); visible reads as unrestricted (aggregates and `LIMIT` pushed) |
 | Cache mode | the cache copies the ACL columns; the same filter runs on the copy |
 | `vgraph materialize` | writes each row's ACL (columns and constants) onto the stored node |
-| Redshift, Databricks scans | **new**: the reader's principals are sent as a prefilter, the local filter still decides |
+| Redshift, Databricks scans | the reader's principals are sent as a prefilter, the local filter still decides |
 | Platform readers (document grants, table scope) | compiled to SQL too, vectorized in the scan, instead of a per-row function call |
 | Too large | a restricted reader gets a generic "result too large", never the table or the cap |
 | `EXPLAIN` | shows SQL with placeholders; never the mapping's constant grants or the reader's principals |
@@ -198,6 +228,11 @@ It is not sent (the full scan runs, as before) for document grants, more than
 64 principals, a constant `allow`, a `SUPER`/`json` column, or a principal with
 a character a JSON writer may escape (`"`, `\`, `/`, non-ASCII). Deny,
 ENTRY and `entry_strict` are always applied locally.
+
+Whatever the warehouse returns, the rows the reader may not see are dropped page by
+page as they arrive, so the row limit counts only the rows of a node table that the
+reader sees. A relationship table has no ACL columns: all its rows that match the
+query count.
 
 ## 4. Test plan for the platform stack
 
@@ -310,6 +345,9 @@ Also check:
 The same matrix runs automatically in
 `crates/virtual/tests/acl_contract.rs` (every reader, every read path, against
 `is_visible`) and, stored against virtual on DuckDB, DuckLake, Redshift and
-Databricks stand-ins, in `row_acl_oracle_*` and
-`capped_row_acl_sends_the_reader_principals` in
-`crates/server/src/hybrid_tests.rs`.
+Databricks stand-ins, in `row_acl_oracle_*`,
+`capped_row_acl_sends_the_reader_principals` and
+`capped_row_acl_counts_only_what_the_reader_sees` in
+`crates/server/src/hybrid_tests.rs`. `a_hidden_row_changes_no_answer_and_no_error`
+in `crates/virtual/tests/graph.rs` compares a table with one whose hidden rows
+were deleted, over expressions that fail on every hidden row.

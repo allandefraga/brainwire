@@ -15,12 +15,21 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
+use crate::intents::{Claim, Wanted};
+use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
 
 /// Keys a range scan reads through the block cache before it switches to an
 /// uncached, read-ahead iterator (see `visit_matching`).
 const LONG_SCAN_KEYS: usize = 4096;
 /// Readahead of a long scan's uncached iterator.
 const LONG_SCAN_READAHEAD: usize = 2 << 20;
+/// A transaction that touches more keys than this claims none: the table's lock is shared.
+/// About 10,000 rows that each merge two nodes and a relationship.
+const MAX_CLAIMED_KEYS: usize = 200_000;
+/// The families whose staged keys a transaction claims (`Txn::wanted`).
+const CLAIMED: [Cf; 4] = [Cf::Meta, Cf::Node, Cf::Pk, Cf::Acl];
+/// The longest a statement should wait for others that write the same nodes.
+pub const TURN: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cf {
@@ -36,6 +45,7 @@ pub enum Cf {
     Acl,
     Note,
     RelationshipIdx,
+    VectorIdx,
 }
 
 impl Cf {
@@ -53,6 +63,7 @@ impl Cf {
             Cf::Acl => "acl",
             Cf::Note => "note",
             Cf::RelationshipIdx => crate::db::RELATIONSHIP_INDEX_FAMILY,
+            Cf::VectorIdx => crate::db::VECTOR_INDEX_FAMILY,
         }
     }
 }
@@ -83,11 +94,87 @@ pub(crate) struct Committer {
     counts_tracked: std::sync::atomic::AtomicBool,
     /// Notified when a group is published or failed and when a drain ends.
     changed: Condvar,
+    /// Held by the one checkpoint being made.
+    checkpointing: Mutex<()>,
+}
+
+/// Names, inside the database, the checkpoint being made. RocksDB builds it in
+/// `<destination>.tmp`, whose hard links would hold deleted data's space for good if the
+/// process died there and nobody asked for the same name again.
+const PENDING_CHECKPOINT: &str = "checkpoint.pending";
+/// Where a checkpoint is captured, inside the database: hard links on its own file system,
+/// so commits wait for an instant and not for a copy to another disk.
+const CHECKPOINT_STAGE: &str = "checkpoint.stage";
+
+/// Remove what an interrupted checkpoint of the database in `path` left behind.
+pub(crate) fn clear_partial_checkpoint(path: &std::path::Path) -> std::io::Result<()> {
+    let absent = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    };
+    for stage in [CHECKPOINT_STAGE, "checkpoint.stage.tmp"] {
+        std::fs::remove_dir_all(path.join(stage)).or_else(absent)?;
+    }
+    let marker = path.join(PENDING_CHECKPOINT);
+    let destination = match std::fs::read_to_string(&marker) {
+        Ok(destination) => destination,
+        Err(e) => return absent(e),
+    };
+    // Cut short by the same crash, the name is empty: nothing was started yet.
+    if !destination.is_empty() {
+        // Refuses a symlink, and never follows one inside.
+        std::fs::remove_dir_all(format!("{destination}.tmp")).or_else(absent)?;
+    }
+    std::fs::remove_file(&marker).or_else(absent)
+}
+
+#[cfg(test)]
+type DuringCopy = Box<dyn Fn()>;
+#[cfg(test)]
+thread_local! {
+    /// Treats the destination as another file system, and runs while the copy is made.
+    pub(crate) static OTHER_DISK: std::cell::RefCell<Option<DuringCopy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Give a captured checkpoint its final name: renamed on one file system, else copied to
+/// `<destination>.tmp`, made durable and renamed there.
+fn place_checkpoint(stage: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let one_disk = OTHER_DISK.with_borrow(|during| {
+        during.iter().for_each(|run| run());
+        during.is_none()
+    });
+    #[cfg(not(test))]
+    let one_disk = true;
+    let sync = |path: &std::path::Path| std::fs::File::open(path)?.sync_all();
+    let parent = destination.parent().expect("checked by the caller");
+    if one_disk {
+        match std::fs::rename(stage, destination) {
+            Ok(()) => return sync(parent),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut partial = destination.as_os_str().to_owned();
+    partial.push(".tmp");
+    let partial = std::path::PathBuf::from(partial);
+    std::fs::create_dir(&partial)?;
+    for file in std::fs::read_dir(stage)? {
+        let file = file?;
+        let copy = partial.join(file.file_name());
+        std::fs::copy(file.path(), &copy)?;
+        sync(&copy)?;
+    }
+    sync(&partial)?;
+    std::fs::rename(&partial, destination)?;
+    sync(parent)
 }
 
 impl Committer {
     pub(crate) fn new(conflict_history_keys: usize, sequence: Option<u64>) -> Committer {
         Committer {
+            checkpointing: Mutex::new(()),
             state: Mutex::new(CommitState {
                 cap: conflict_history_keys,
                 byte_cap: MAX_CONFLICT_HISTORY_BYTES,
@@ -180,14 +267,31 @@ impl Committer {
         db: &rocksdb::DB,
         destination: &std::path::Path,
     ) -> Result<Option<u64>, StoreError> {
-        let st = self.lock_quiet();
-        if st.unknown_write {
-            return Err(StoreError::Corrupt(
-                "uncertain storage write requires reopen".into(),
-            ));
-        }
-        rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(destination)?;
-        Ok(st.tracked.then_some(st.seq))
+        // One at a time: they share the stage and the marker. Commits do not wait here.
+        let _one = self.checkpointing.lock().unwrap_or_else(|p| p.into_inner());
+        let error = |e: std::io::Error| StoreError::Checkpoint(e.to_string());
+        std::fs::write(
+            db.path().join(PENDING_CHECKPOINT),
+            destination.as_os_str().as_encoded_bytes(),
+        )
+        .map_err(error)?;
+        let stage = db.path().join(CHECKPOINT_STAGE);
+        let capture = || -> Result<Option<u64>, StoreError> {
+            let st = self.lock_quiet();
+            if st.unknown_write {
+                return Err(StoreError::Corrupt(
+                    "uncertain storage write requires reopen".into(),
+                ));
+            }
+            rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(&stage)?;
+            Ok(st.tracked.then_some(st.seq))
+        };
+        let made = capture().and_then(|sequence| {
+            place_checkpoint(&stage, destination).map_err(error)?;
+            Ok(sequence)
+        });
+        clear_partial_checkpoint(db.path()).map_err(error)?;
+        made
     }
 
     pub(crate) fn known_request_read<T>(
@@ -235,6 +339,10 @@ impl Committer {
         st
     }
 
+    pub(crate) fn needs_reopen(&self) -> bool {
+        self.lock().unknown_write
+    }
+
     /// Stop every later commit until reopen, as after an ambiguous write.
     /// Commits still queued are never written and fail as rolled back; a
     /// group already being written publishes normally.
@@ -250,14 +358,16 @@ impl Committer {
     /// once no group is queued or being written, so no transaction begins or
     /// commits meanwhile, and fills a batch that is written synchronously
     /// with the next sequence marker. Writers that began before fail closed:
-    /// their conflicts with the published keys cannot be checked. A failure
-    /// leaves the store uncertain until reopen.
+    /// their conflicts with the published keys cannot be checked. `delta` is what
+    /// the data adds to the counts, so exact ones stay exact. A failure leaves the
+    /// store uncertain until reopen.
     pub(crate) fn publish_external(
         &self,
         db: &Database,
+        delta: &crate::counts::Delta,
         publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
     ) -> Result<u64, StoreError> {
-        db.check_free_disk(0)?;
+        db.check_free_disk(0, false)?;
         let mut st = self.lock_quiet();
         if st.unknown_write {
             return Err(StoreError::Corrupt(
@@ -274,8 +384,14 @@ impl Committer {
         #[cfg(test)]
         let mut syncs = None;
         let mut batch = rocksdb::WriteBatch::default();
+        let mut counts = std::mem::take(&mut st.counts);
         let written = publish(&mut batch).and_then(|()| {
             put_marker(db, &mut batch, seq)?;
+            // A recount under way ended with the handles that ran it: only exact counts go on.
+            if !matches!(counts, crate::counts::State::Valid(_)) {
+                counts = crate::counts::State::Invalid;
+            }
+            counts.apply(delta, &mut batch, &db.cf("meta")?, seq);
             let mut opts = rocksdb::WriteOptions::default();
             opts.set_sync(true);
             #[cfg(test)]
@@ -296,11 +412,11 @@ impl Committer {
         st.seq = seq;
         st.assigned = seq;
         st.tracked = true;
-        // Data written outside the overlay: the counts are no longer exact.
-        st.counts = crate::counts::State::Invalid;
+        st.counts = counts;
         self.sync_counts_flag(&st);
         // Raises `pruned_through` to `seq`: a writer that began before fails closed.
         st.discard_history(seq);
+        db.records.clear(seq);
         #[cfg(test)]
         assert_synced(db, &st, seq);
         Ok(seq)
@@ -558,6 +674,29 @@ impl CommitState {
     }
 }
 
+/// What the graph writes of a transaction did, as Neo4j counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub nodes_created: u64,
+    pub nodes_deleted: u64,
+    pub relationships_created: u64,
+    pub relationships_deleted: u64,
+    /// Every property a write gave a value, the same one included, or removed.
+    pub properties_set: u64,
+    pub labels_added: u64,
+}
+
+impl Changes {
+    pub fn add(&mut self, other: &Changes) {
+        self.nodes_created += other.nodes_created;
+        self.nodes_deleted += other.nodes_deleted;
+        self.relationships_created += other.relationships_created;
+        self.relationships_deleted += other.relationships_deleted;
+        self.properties_set += other.properties_set;
+        self.labels_added += other.labels_added;
+    }
+}
+
 pub struct Txn<'db> {
     db: &'db Database,
     snapshot: rocksdb::Snapshot<'db>,
@@ -572,10 +711,10 @@ pub struct Txn<'db> {
     /// at commit after `writes`, invisible to this transaction's reads, and
     /// never in the conflict history (like every posting key).
     postings: Vec<(Vec<u8>, Vec<u8>)>,
-    /// `idx` key ranges `[from, to)` deleted at commit before `writes`, by a
-    /// full-text drop (`delete_fulltext_range`); invisible to this
+    /// Key ranges `[from, to)` deleted at commit before `writes`, by the drop
+    /// of a full-text or vector index (`delete_index_range`); invisible to this
     /// transaction's reads and never in the conflict history.
-    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    range_deletes: Vec<(Cf, Vec<u8>, Vec<u8>)>,
     depends: BTreeSet<Key>,
     /// Range dependencies recorded by `scan_prefix_for_update`: (cf, prefix)
     /// pairs such that a write landing anywhere under that prefix, by a
@@ -594,6 +733,11 @@ pub struct Txn<'db> {
     /// Point reads of the node and primary-key families skip the block cache
     /// (see [`Txn::set_cold_reads`]).
     cold_reads: bool,
+    /// A vector index was declared: its column family exists from this commit on.
+    pub(crate) vector_format: bool,
+    pub(crate) changes: Changes,
+    /// What others wait for until this transaction ends (`crate::intents`).
+    claim: Option<Claim<'db>>,
 }
 
 impl Database {
@@ -648,6 +792,7 @@ impl Database {
             writes: BTreeMap::new(),
             postings: Vec::new(),
             range_deletes: Vec::new(),
+            vector_format: false,
             depends: BTreeSet::new(),
             depends_prefix: BTreeSet::new(),
             done: false,
@@ -658,11 +803,23 @@ impl Database {
             replication_valid: true,
             fulltext: Default::default(),
             cold_reads: false,
+            changes: Changes::default(),
+            claim: None,
         }
     }
 }
 
 impl<'db> Txn<'db> {
+    /// What was written since the last call.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
+    /// Counts what other transactions of the same query wrote as this one's.
+    pub fn add_changes(&mut self, other: &Changes) {
+        self.changes.add(other);
+    }
+
     /// Opt into staged ID counters before any mutation or standalone allocation.
     /// Replicated writes must be prepared, never committed directly.
     pub fn with_replicated_ids(mut self) -> Self {
@@ -709,18 +866,7 @@ impl<'db> Txn<'db> {
     }
 
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Some(v) = self.writes.get(&(cf, key.to_vec())) {
-            return Ok(v.clone());
-        }
-        if self.cold(cf) {
-            let mut options = rocksdb::ReadOptions::default();
-            options.fill_cache(false);
-            return Ok(self
-                .snapshot
-                .get_pinned_cf_opt(&self.db.cf(cf.name())?, key, options)?
-                .map(|value| value.to_vec()));
-        }
-        Ok(self.snapshot.get_cf(&self.db.cf(cf.name())?, key)?)
+        self.with_get(cf, key, |value| Ok(value.map(<[u8]>::to_vec)))
     }
 
     /// Whether `key` holds a value, like [`Self::get`], but without filling the block
@@ -752,6 +898,24 @@ impl<'db> Txn<'db> {
                 return visit(value.as_deref());
             }
         }
+        let record = matches!(cf, Cf::Node | Cf::Acl)
+            .then(|| self.record(cf, key))
+            .flatten();
+        if let Some((records, seq, at)) = record {
+            if let Some(row) = records.get(at, seq) {
+                // In debug builds every test looks for a write path that did not `forget`.
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    row.as_deref(),
+                    self.snapshot
+                        .get_pinned_cf(&self.db.cf(cf.name())?, key)
+                        .map_err(StoreError::from)?
+                        .as_deref(),
+                    "a stale {cf:?} row in memory"
+                );
+                return visit(row.as_deref());
+            }
+        }
         let value = if self.cold(cf) {
             let mut options = rocksdb::ReadOptions::default();
             options.fill_cache(false);
@@ -761,7 +925,149 @@ impl<'db> Txn<'db> {
             self.snapshot.get_pinned_cf(&self.db.cf(cf.name())?, key)
         }
         .map_err(StoreError::from)?;
+        if let Some((records, seq, key)) = record {
+            if value
+                .as_ref()
+                .is_none_or(|row| row.len() <= records.longest())
+            {
+                records.put(key, seq, value.as_deref().map(Into::into));
+            }
+        }
         visit(value.as_deref())
+    }
+
+    /// Where this snapshot's committed rows under `key` are kept, with its commit sequence:
+    /// nowhere when the store cannot say which commits the snapshot holds.
+    fn record(&self, cf: Cf, key: &[u8]) -> Option<(&'db Records, u64, RecordKey)> {
+        let seq = self.snapshot_commit_sequence.filter(|_| !self.cold(cf))?;
+        Some((&self.db.records, seq, record_key(cf, key)?))
+    }
+
+    /// What [`Self::keep_acl_page`] kept for the ids from `lo`, when it is what this
+    /// transaction would read.
+    pub(crate) fn acl_page(&self, lo: u64, documents: bool) -> Option<std::sync::Arc<[u8]>> {
+        let (records, seq, _) = self
+            .record(Cf::Acl, &lo.to_be_bytes())
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))?;
+        records.get(acl_page_key(lo, documents), seq).flatten()
+    }
+
+    /// Keep what was read of the [`ACL_PAGE`] ids from `lo`, for later snapshots too.
+    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: &[u8]) {
+        if let Some((records, seq, _)) = self
+            .record(Cf::Acl, &lo.to_be_bytes())
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))
+        {
+            records.put(acl_page_key(lo, documents), seq, Some(page.into()));
+        }
+    }
+
+    /// The `cf` (`Out` or `In`) keys under `prefix`, a node id and maybe a relationship type:
+    /// [`Self::visit_prefix`] without the values, from memory when the same list was read to
+    /// its end before.
+    pub(crate) fn visit_adjacency<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let known = self.record(cf, prefix);
+        let Some((records, seq, record)) = known.filter(|_| !self.staged_under(cf, prefix)) else {
+            return self.visit_prefix(cf, prefix, |key, _| visit(key));
+        };
+        const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
+        if let Some(Some(list)) = records.get(record, seq) {
+            #[cfg(debug_assertions)]
+            {
+                let mut stored = Vec::new();
+                self.visit_prefix::<StoreError>(cf, prefix, |key, _| {
+                    stored.extend_from_slice(&key[prefix.len()..]);
+                    Ok(())
+                })?;
+                assert_eq!(*list, *stored, "a stale {cf:?} list in memory");
+            }
+            let mut key = [0; KEY];
+            key[..prefix.len()].copy_from_slice(prefix);
+            for rest in list.chunks_exact(KEY - prefix.len()) {
+                key[prefix.len()..].copy_from_slice(rest);
+                visit(&key)?;
+            }
+            return Ok(());
+        }
+        // Copied while the caller visits, so a caller that stops early reads nothing more.
+        let mut list = Some(Vec::new());
+        let longest = records.longest();
+        self.visit_prefix(cf, prefix, |key, _| {
+            list = list
+                .take()
+                .filter(|list| key.len() == KEY && list.len() + KEY <= longest)
+                .map(|mut list| {
+                    list.extend_from_slice(&key[prefix.len()..]);
+                    list
+                });
+            visit(key)
+        })?;
+        if let Some(list) = list {
+            records.put(record, seq, Some(list.into()));
+        }
+        Ok(())
+    }
+
+    fn staged_under(&self, cf: Cf, prefix: &[u8]) -> bool {
+        let staged = |((family, key), _): (&Key, _)| *family == cf && key.starts_with(prefix);
+        !self.writes.is_empty()
+            && self
+                .writes
+                .range((cf, prefix.to_vec())..)
+                .next()
+                .is_some_and(staged)
+    }
+
+    /// The keys [`Self::visit_adjacency`] visits, in order and without their `prefix`, when
+    /// they are in memory or few enough to be read and kept there. `None`: look for the one
+    /// wanted instead (a long list, one this transaction changed, one just emptied).
+    pub(crate) fn short_adjacency(
+        &self,
+        cf: Cf,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Option<std::sync::Arc<[u8]>>, StoreError> {
+        const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
+        let known = self.record(cf, prefix);
+        let Some((records, seq, record)) = known.filter(|_| !self.staged_under(cf, prefix)) else {
+            return Ok(None);
+        };
+        if let Some(Some(list)) = records.get(record, seq) {
+            return Ok(Some(list));
+        }
+        let mut options = rocksdb::ReadOptions::default();
+        if let Some(upper) = prefix_end(prefix) {
+            options.set_iterate_upper_bound(upper);
+        }
+        // Relationships deleted a moment ago are still passed one by one.
+        options.set_max_skippable_internal_keys(8 * limit as u64);
+        let mut disk = self
+            .snapshot
+            .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options);
+        disk.seek(prefix);
+        let mut list = Vec::new();
+        while let Some(key) = disk.key().filter(|key| key.starts_with(prefix)) {
+            if key.len() != KEY || list.len() == limit * (KEY - prefix.len()) {
+                return Ok(None);
+            }
+            list.extend_from_slice(&key[prefix.len()..]);
+            disk.next();
+        }
+        match disk.status() {
+            Ok(()) => {}
+            Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let list: std::sync::Arc<[u8]> = list.into();
+        if list.len() <= records.longest() {
+            records.put(record, seq, Some(list.clone()));
+        }
+        Ok(Some(list))
     }
 
     /// A reader of `cf` for keys asked in ascending order (an ACL row per node of a label
@@ -898,12 +1204,12 @@ impl<'db> Txn<'db> {
         self.postings.push((key, value));
     }
 
-    /// Delete every `idx` key in `[from, to)` with one range tombstone. For
-    /// a dropped full-text id only, which nothing writes any more.
-    pub(crate) fn delete_fulltext_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
-        debug_assert!(crate::fulltext::is_fulltext_key(Cf::Idx, &from));
+    /// Delete every key of `cf` in `[from, to)` with one range tombstone. For
+    /// a dropped full-text or vector index id only, which nothing writes any more.
+    pub(crate) fn delete_index_range(&mut self, cf: Cf, from: Vec<u8>, to: Vec<u8>) {
+        debug_assert!(cf == Cf::VectorIdx || crate::fulltext::is_fulltext_key(cf, &from));
         self.touch();
-        self.range_deletes.push((from, to));
+        self.range_deletes.push((cf, from, to));
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -952,6 +1258,7 @@ impl<'db> Txn<'db> {
             prefix,
             prefix_end(prefix),
             |key| key.starts_with(prefix),
+            false,
             visit,
         )
     }
@@ -967,7 +1274,22 @@ impl<'db> Txn<'db> {
         if lo >= hi {
             return Ok(());
         }
-        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, visit)
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, false, visit)
+    }
+
+    /// [`Self::visit_range`] that never fills the block cache, not even with its first
+    /// keys: for one long scan split over many short ranges.
+    pub fn visit_range_uncached<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        hi: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if lo >= hi {
+            return Ok(());
+        }
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, true, visit)
     }
 
     /// Stream every key of a family from `lo` (inclusive) to its end.
@@ -977,7 +1299,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.visit_matching(cf, lo, None, |_| true, visit)
+        self.visit_matching(cf, lo, None, |_| true, false, visit)
     }
 
     fn visit_matching<E: From<StoreError>>(
@@ -986,6 +1308,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         upper: Option<Vec<u8>>,
         in_range: impl Fn(&[u8]) -> bool,
+        uncached: bool,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         // An upper bound stops RocksDB at the end of the range instead of
@@ -1006,7 +1329,7 @@ impl<'db> Txn<'db> {
             }
             self.snapshot.raw_iterator_cf_opt(&handle, options)
         };
-        let mut disk = iterator(false);
+        let mut disk = iterator(uncached);
         disk.seek(lo);
         let mut read = 0_usize;
         let mut overlay = self
@@ -1017,7 +1340,7 @@ impl<'db> Txn<'db> {
         loop {
             disk.status().map_err(StoreError::from)?;
             read += 1;
-            if read == LONG_SCAN_KEYS {
+            if read == LONG_SCAN_KEYS && !uncached {
                 if let Some(key) = disk.key().map(<[u8]>::to_vec) {
                     disk = iterator(true);
                     disk.seek(&key);
@@ -1146,6 +1469,11 @@ impl<'db> Txn<'db> {
     }
 
     fn has_conflict(&self, st: &CommitState) -> bool {
+        self.conflicts_on(st, |_| true)
+    }
+
+    /// [`Self::has_conflict`], looking only at the staged keys of the families `counts` names.
+    fn conflicts_on(&self, st: &CommitState, counts: impl Fn(Cf) -> bool) -> bool {
         let start = self.start_seq;
         let touched_anything = !self.writes.is_empty()
             || !self.postings.is_empty()
@@ -1161,7 +1489,7 @@ impl<'db> Txn<'db> {
             || self
                 .writes
                 .keys()
-                .filter(|(cf, key)| !is_posting_key(*cf, key))
+                .filter(|(cf, key)| counts(*cf) && !is_posting_key(*cf, key))
                 .chain(self.depends.iter())
                 .any(|k| st.last_write.get(k).is_some_and(|&s| s > start))
             || self.depends_prefix.iter().any(|(cf, prefix)| {
@@ -1170,6 +1498,82 @@ impl<'db> Txn<'db> {
                     .take_while(|((c, k), _)| c == cf && k.starts_with(prefix))
                     .any(|(_, &s)| s > start)
             })
+    }
+
+    /// Claims what this transaction wrote and depends on, so that others which claim too
+    /// wait for it to end. True: it may be answered, and its commit then loses only to a
+    /// writer that claims nothing. False: another transaction holds one of the keys, or
+    /// changed one since this snapshot. Commit all the same, or [`Self::restart`].
+    pub fn claim(&mut self) -> bool {
+        if self.writes.len() + self.depends.len() > MAX_CLAIMED_KEYS {
+            self.claim = None;
+            return true;
+        }
+        let wanted = self.wanted();
+        let held = self
+            .claim
+            .as_mut()
+            .is_some_and(|claim| claim.extend(&wanted));
+        if !held {
+            // Out of every queue before joining again: a holder never waits.
+            self.claim = None;
+            self.claim = Some(self.db.intents.join(wanted));
+        }
+        if !self.claim.as_ref().is_some_and(Claim::holds) {
+            return false;
+        }
+        // The other keys follow these; the commit looks at all of them.
+        let decides = |cf| CLAIMED.contains(&cf);
+        let st = self.db.committer.lock();
+        st.assigned == self.start_seq || !self.conflicts_on(&st, decides)
+    }
+
+    /// After [`Self::claim`] said no: drops what was staged, waits for the turn of this
+    /// transaction until `end` or until `gone`, and begins it again on a fresh snapshot.
+    /// Without its turn it begins with no claim.
+    pub fn restart(mut self, end: std::time::Instant, gone: &dyn Fn() -> bool) -> Txn<'db> {
+        let (db, claim) = (self.db, self.claim.take());
+        drop(self);
+        let claim = claim.and_then(|mut claim| claim.wait(end, gone).then_some(claim));
+        let mut txn = db.begin();
+        txn.claim = claim;
+        txn
+    }
+
+    /// The statement was answered: a client that does not end its transaction soon no
+    /// longer makes others wait, and one that did not get its turn leaves the line.
+    pub fn answered(&mut self) {
+        self.claim = self.claim.take().filter(Claim::holds);
+        if let Some(claim) = &self.claim {
+            claim.idle();
+        }
+    }
+
+    /// The keys that decide a conflict between two transactions. A row's index, label and
+    /// adjacency entries follow its node key. In `Meta` every writer depends on the catalog,
+    /// with the others, and a schema change writes it, alone.
+    fn wanted(&self) -> Wanted {
+        use std::hash::{Hash, Hasher};
+        let hash = |prefix: bool, key: &Key| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (prefix, key).hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut wanted = Wanted::default();
+        for key in &self.depends {
+            wanted.insert(hash(false, key), self.writes.contains_key(key));
+        }
+        for prefix in &self.depends_prefix {
+            let writes = self.staged_under(prefix.0, &prefix.1);
+            wanted.insert(hash(true, prefix), writes);
+        }
+        for family in CLAIMED {
+            let staged = self.writes.range((family, Vec::new())..);
+            for (key, _) in staged.take_while(|((cf, _), _)| *cf == family) {
+                wanted.insert(hash(false, key), true);
+            }
+        }
+        wanted
     }
 
     /// Move trusted overlay mutations into a canonical entry after MVCC validation.
@@ -1188,6 +1592,11 @@ impl<'db> Txn<'db> {
         if self.db.has_relationship_index_format() {
             return Err(ApplyError::Invalid(
                 "relationship indexes require standalone storage",
+            ));
+        }
+        if self.db.has_vector_index_format() || self.vector_format {
+            return Err(ApplyError::Invalid(
+                "vector indexes require standalone storage",
             ));
         }
         if self.db.committer.lock().unknown_write {
@@ -1226,9 +1635,11 @@ impl<'db> Txn<'db> {
         if self.has_conflict(&st) {
             return Err(TxnError::Conflict.into());
         }
+        // A replica that cannot read these rows must refuse the batch, not store it.
+        let version = if self.stages_temporals() { 2 } else { 1 };
         let writes = std::mem::take(&mut self.writes);
         let batch = Batch {
-            version: 1,
+            version,
             index,
             mutations: writes
                 .into_iter()
@@ -1244,6 +1655,26 @@ impl<'db> Txn<'db> {
         st.release(self.registered, self.writer);
         self.done = true;
         Ok(Some(batch))
+    }
+
+    /// Whether a staged node or relationship holds a date, a time or a duration.
+    fn stages_temporals(&self) -> bool {
+        [Cf::Node, Cf::Out].into_iter().any(|cf| {
+            self.writes
+                .range((cf, Vec::new())..)
+                .take_while(|((family, _), _)| *family == cf)
+                .filter_map(|(_, value)| value.as_deref())
+                .any(|value| {
+                    let row = match cf {
+                        Cf::Node => crate::graph::split_node(value).map(|(_, row)| row),
+                        _ => Ok(value),
+                    };
+                    // A row that does not read is not this check's to report.
+                    row.is_ok_and(|row| {
+                        brainwire_core::codec::row_has_temporal(row).unwrap_or(false)
+                    })
+                })
+        })
     }
 
     /// Whether this transaction stages a node or adjacency change.
@@ -1399,6 +1830,14 @@ impl<'db> Txn<'db> {
         {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
+        // Here, not where rows are encoded: this is the one place every row passes, a replicated
+        // batch included, and a transaction that never commits must not change the format.
+        if !db.has_temporal_format() && self.stages_temporals() {
+            db.ensure_temporal_format()?;
+        }
+        if self.vector_format {
+            db.ensure_vector_format()?;
+        }
         // The staged mutations go into the batch before the committer lock:
         // a full-text build batch sorts up to 262,144 postings, and writers
         // would wait on it. Under the lock only the request ledger (its own
@@ -1407,14 +1846,18 @@ impl<'db> Txn<'db> {
         let mut batch = rocksdb::WriteBatch::default();
         // Range deletions first, so a put of this batch inside a range survives.
         let idx = db.cf(Cf::Idx.name())?;
-        for (from, to) in &self.range_deletes {
-            batch.delete_range_cf(&idx, from, to);
+        for (cf, from, to) in &self.range_deletes {
+            batch.delete_range_cf(&db.cf(cf.name())?, from, to);
         }
+        let mut removed = 0;
         for ((cf, key), value) in &self.writes {
             let handle = db.cf(cf.name())?;
             match value {
                 Some(v) => batch.put_cf(&handle, key, v),
-                None => batch.delete_cf(&handle, key),
+                None => {
+                    removed += 1;
+                    batch.delete_cf(&handle, key);
+                }
             }
         }
         // In key order: the memtable inserts a sorted run much faster.
@@ -1425,7 +1868,9 @@ impl<'db> Txn<'db> {
         }
         let writes = !self.writes.is_empty() || fulltext_job;
         if writes || request.is_some() {
-            db.check_free_disk(batch.size_in_bytes())?;
+            let added = self.writes.len() - removed + self.postings.len();
+            let removes = !self.range_deletes.is_empty() || removed > added;
+            db.check_free_disk(batch.size_in_bytes(), removes)?;
         }
         // Outside the lock: one batched read of every staged node and adjacency key.
         let delta = if db.committer.counts_tracked() {
@@ -1476,6 +1921,7 @@ impl<'db> Txn<'db> {
             panic!("injected panic while recording the commit's history");
         }
         st.record_history(seq, &self.writes);
+        db.records.forget(seq, written_keys(&self.writes));
         st.assigned = seq;
         st.queue.push((seq, batch));
         st.release(self.registered, self.writer);
@@ -1484,6 +1930,8 @@ impl<'db> Txn<'db> {
             if st.seq >= seq {
                 #[cfg(test)]
                 assert_synced(db, &st, seq);
+                drop(st);
+                db.bulk_watch.note(&self.writes);
                 return Ok(seq);
             }
             if st.unknown_write {
@@ -1570,12 +2018,18 @@ impl<'db> Txn<'db> {
             db.fulltext.apply(&self.fulltext);
             // Explicit point/prefix dependencies include the sequence marker.
             st.record_history(seq, &self.writes);
+            db.records.forget(seq, written_keys(&self.writes));
+            db.bulk_watch.note(&self.writes);
         }
         let seq = st.seq;
         st.release(self.registered, self.writer);
         self.done = true;
         Ok(seq)
     }
+}
+
+fn written_keys(writes: &BTreeMap<Key, Option<Vec<u8>>>) -> impl Iterator<Item = (Cf, &[u8])> + '_ {
+    writes.keys().map(|(cf, key)| (*cf, key.as_slice()))
 }
 
 /// Keep this internal write outside `Txn::writes`: ordinary disjoint writers
@@ -2881,11 +3335,32 @@ mod group_commit_tests {
             tx.commit(),
             Err(TxnError::Store(StoreError::DiskFull { .. }))
         ));
+        assert!(db.low_disk().is_some());
         // Reads and empty commits need no space.
         let tx = db.begin();
         assert_eq!(tx.get(Cf::Meta, b"full").unwrap(), None);
         tx.commit().unwrap();
 
+        db.disk_reserve = reserve;
+        assert!(db.low_disk().is_none());
+        for key in [b"a", b"b"] {
+            let mut tx = db.begin();
+            tx.put(Cf::Meta, key.to_vec(), vec![2]);
+            tx.commit().unwrap();
+        }
+        // Between half the reserve and all of it only what removes more than it adds goes in.
+        let (free, _) = crate::db::volume_bytes(db.directory()).unwrap();
+        db.disk_reserve = free / 2 * 3;
+        let mut tx = db.begin();
+        tx.put(Cf::Meta, b"full".to_vec(), vec![1]);
+        tx.delete(Cf::Meta, b"a".to_vec());
+        assert!(matches!(
+            tx.commit(),
+            Err(TxnError::Store(StoreError::DiskFull { .. }))
+        ));
+        let mut tx = db.begin();
+        tx.delete(Cf::Meta, b"a".to_vec());
+        tx.commit().unwrap();
         db.disk_reserve = reserve;
         let mut tx = db.begin();
         tx.put(Cf::Meta, b"full".to_vec(), vec![2]);
@@ -3126,10 +3601,11 @@ mod group_commit_tests {
             let zero = scope.spawn(move || zero.commit());
             until(db, |st| st.writing);
             let publish = scope.spawn(move || {
-                db.committer.publish_external(db, |batch| {
-                    batch.put_cf(&db.cf("note")?, b"external", [9]);
-                    Ok(())
-                })
+                db.committer
+                    .publish_external(db, &Default::default(), |batch| {
+                        batch.put_cf(&db.cf("note")?, b"external", [9]);
+                        Ok(())
+                    })
             });
             until(db, |st| st.draining == 1);
             release.send(()).unwrap();
@@ -3155,7 +3631,7 @@ mod group_commit_tests {
         // The publish closure itself syncs the WAL, as a blocking flush might.
         let seq = db
             .committer
-            .publish_external(&db, |batch| {
+            .publish_external(&db, &Default::default(), |batch| {
                 let mut sync = rocksdb::WriteOptions::default();
                 sync.set_sync(true);
                 db.db.put_cf_opt(&note, b"early", [1], &sync)?;

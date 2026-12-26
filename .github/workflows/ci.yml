@@ -15,10 +15,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A dependency with a known vulnerability fails the build. One that does not reach this code
+  # is listed, with the reason, in .cargo/audit.toml.
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit
+
   verify:
     name: Tests, lint and Bolt acceptance
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # About 30 minutes with a warm cache; a first build of a branch adds 25.
+    timeout-minutes: 75
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
@@ -26,7 +40,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CXXFLAGS: -g0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
@@ -42,7 +56,7 @@ jobs:
 
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -81,12 +95,19 @@ jobs:
         if: always()
         run: df -h "$GITHUB_WORKSPACE"
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
       - name: Install Neo4j Bolt driver
         run: python -m pip install neo4j==5.28.4 duckdb==2.0.1
+
+      - name: Verify openCypher conformance against the recorded result
+        run: |
+          git init -q "$RUNNER_TEMP/openCypher"
+          git -C "$RUNNER_TEMP/openCypher" fetch -q --depth 1 https://github.com/opencypher/openCypher.git 677cbafabb8c3c5eed458fd3b1ec0daec8d67d23
+          git -C "$RUNNER_TEMP/openCypher" checkout -q FETCH_HEAD
+          python crates/server/tests/opencypher_tck.py --binary target/debug/brainwire --tck "$RUNNER_TEMP/openCypher/tck"
 
       - name: Install optional agent integration
         run: python -m pip install '.[mcp]'
@@ -137,6 +158,22 @@ jobs:
       - name: Verify native Bolt TLS and recovery
         run: python crates/server/tests/native_bolt_tls.py --binary target/debug/brainwire
 
+      # The official Neo4j drivers (JavaScript, Java, Go; majors 5 and 6) against the binary built
+      # above, with authentication on. Expected values live in tests/drivers/, so no Neo4j runs here.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Verify the official Neo4j drivers over Bolt
+        run: scripts/driver_compat.sh target/debug/brainwire
+
       - name: Verify semantic examples and graph visibility
         run: |
           python -m examples.semantic_metrics.acceptance --binary target/debug/brainwire
@@ -148,6 +185,11 @@ jobs:
 
       - name: Verify full-text index over Bolt
         run: python crates/server/tests/fulltext_bolt.py --binary target/debug/brainwire
+
+      - name: Verify vector index over Bolt against numpy
+        run: |
+          python -m pip install numpy
+          python crates/server/tests/vector_bolt.py --binary target/debug/brainwire
 
       - name: Verify native TLS Compose configuration
         run: python crates/server/tests/native_tls_compose_config.py
@@ -207,6 +249,9 @@ jobs:
       - name: Verify timeline pagination and ACL isolation
         run: python crates/server/tests/timeline_page.py --binary target/debug/brainwire
 
+      - name: Stored dates, times and durations
+        run: python crates/server/tests/stored_temporals.py --binary target/debug/brainwire
+
       - name: Verify quorum failover and identified-write recovery
         timeout-minutes: 10
         run: >-
@@ -240,7 +285,7 @@ jobs:
 
       - name: Upload volume upgrade receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: brainwire-volume-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/brainwire-volume-upgrade.json
@@ -249,7 +294,7 @@ jobs:
 
       - name: Save Rust build artifacts
         if: ${{ always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -274,8 +319,7 @@ jobs:
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:
-      - uses: actions/checkout@v6
-
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install RocksDB build prerequisites
         run: |
           sudo apt-get update
@@ -289,7 +333,7 @@ jobs:
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -301,7 +345,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-virtual-linked-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -369,7 +413,7 @@ jobs:
       # the long steps below still leaves a warm cache for the rerun.
       - name: Save Rust build artifacts
         if: ${{ !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -416,8 +460,7 @@ jobs:
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:
-      - uses: actions/checkout@v6
-
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install RocksDB build prerequisites
         run: |
           sudo apt-get update
@@ -431,7 +474,7 @@ jobs:
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -443,7 +486,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-virtual-linked-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -460,7 +503,7 @@ jobs:
           done
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
@@ -473,7 +516,7 @@ jobs:
 
       - name: Upload the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: virtual-warehouse-junit
           path: target/nextest/ci/junit.xml
@@ -486,9 +529,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -499,6 +541,13 @@ jobs:
 
       - name: Build the image
         run: docker build --build-arg CARGO_BUILD_JOBS=4 --tag brainwire:local .
+
+      # Fails only on what an update can fix.
+      - name: Scan the image for known vulnerabilities
+        run: >-
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+          anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+          docker:brainwire:local --only-fixed --fail-on high
 
       - name: Restart the StatefulSet on its retained volume
         run: python crates/server/tests/kubernetes_restart.py --image brainwire:local

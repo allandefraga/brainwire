@@ -4,7 +4,7 @@ import json
 import math
 import re
 
-from .client import identifier
+from .client import identifier, iso_text
 
 
 class ContextLimitError(ValueError):
@@ -142,6 +142,34 @@ def _options(properties, limit, max_bytes):
     return names
 
 
+def _plain(value):
+    """A Bolt value as JSON: dates as ISO text, bytes by their size."""
+    if isinstance(value, dict):
+        return {key: _plain(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(child) for child in value]
+    if isinstance(value, (bytes, bytearray)):
+        return f'<{len(value)} bytes>'
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return iso_text(value)
+
+
+_PLACES = '''YIELD node, score
+  WITH node, score ORDER BY score DESC, node.entity_id
+  WITH collect(node) AS found
+  UNWIND range(0, size(found) - 1) AS place
+  RETURN found[place] AS node, 1.0 / (61 + place) AS part'''
+_HYBRID = f'''CALL {{
+  CALL db.index.fulltext.queryNodes($index, $text, {{limit: $depth}}) {_PLACES}
+  UNION ALL
+  CALL db.index.vector.queryNodes($vectorIndex, $depth, $vector) {_PLACES}
+}}
+WITH node, sum(part) AS score ORDER BY score DESC, node.entity_id LIMIT $limit
+RETURN labels(node)[0] AS label, node.entity_id AS entity_id, score,
+       properties(node) AS properties'''
+
+
 class ContextClient:
     """Retrieve explicit records and one-hop evidence from one named graph.
 
@@ -163,7 +191,8 @@ class ContextClient:
                 if len(result['records']) >= limit:
                     raise ContextLimitError('context returned more than limit records')
                 record = {'label': label, 'entity_id': row['entity_id'],
-                          'properties': {name: row[f'p{index}'] for index, name in enumerate(names)}}
+                          'properties': {name: iso_text(row[f'p{index}'])
+                                         for index, name in enumerate(names)}}
                 if _oversized_string([record['entity_id'], *record['properties'].values()],
                                      max_bytes - size):
                     raise ContextLimitError(
@@ -238,7 +267,7 @@ class ContextClient:
             for row in rows:
                 if len(result['records']) >= limit:
                     raise ContextLimitError('context returned more than limit records')
-                values = {name: row[f'p{index}'] for index, name in enumerate(requested)}
+                values = {name: iso_text(row[f'p{index}']) for index, name in enumerate(requested)}
                 identity = _entity(row['entity_id'])
                 if identity in seen:
                     raise ValueError('evidence record identities must be unique')
@@ -310,6 +339,80 @@ class ContextClient:
                  f'RETURN {self._projection(names)} LIMIT $limit')
         return self._read(query, {'ids': ids, 'text': text, 'limit': limit}, label,
                           names, limit, max_bytes, search=search)
+
+    def schema(self, *, label=None, max_bytes=65536):
+        """What the graph holds: types, properties, descriptions, relationships and indexes.
+
+        With ``label``, only that type, the relationships that touch it and ``found_properties``,
+        what its first 100 visible records carry beyond the declared ones. A schema past
+        ``max_bytes`` comes as the list of labels, to be asked for one at a time.
+        """
+        _options((), 1, max_bytes)
+        if label is not None:
+            label = identifier(label)
+        schema = self.graph.schema()
+        nodes = [n for n in schema['nodes'] if label in (None, n['label'])]
+        relationships = [r for r in schema['relationships']
+                         if label is None or label in (r['source'], r['target'])]
+        with self.graph.stream_cypher(
+                'SHOW FULLTEXT INDEXES YIELD name, labelsOrTypes, properties '
+                'RETURN name, labelsOrTypes, properties') as rows:
+            indexes = [row for row in rows if label is None or label in row['labelsOrTypes']]
+        result = {'graph': self.graph.database, 'nodes': nodes, 'relationships': relationships,
+                  'fulltext_indexes': indexes}
+        if label is not None and nodes:
+            with self.graph.stream_cypher(
+                    f'MATCH (n:{label}) WITH n LIMIT 100 UNWIND keys(n) AS name '
+                    'RETURN DISTINCT name ORDER BY name') as rows:
+                result['found_properties'] = [row['name'] for row in rows]
+        try:
+            _check_json_size(result, max_bytes, 'schema exceeds max_bytes')
+        except ContextLimitError:
+            if label is not None:
+                raise
+            result = {'graph': self.graph.database, 'labels': [n['label'] for n in nodes],
+                      'note': 'the schema is large: ask again with one label'}
+            _check_json_size(result, max_bytes, 'schema exceeds max_bytes')
+        return result
+
+    def search(self, index, text, *, vector_index=None, vector=None, limit=20, max_bytes=65536):
+        """Ranked full-text search: label, entity_id, score and properties of the best matches.
+
+        With ``vector_index`` and the ``vector`` of the same question, matches by words and by
+        meaning are ranked together, each place counting ``1 / (60 + place)``.
+        """
+        _options((), limit, max_bytes)
+        if not isinstance(index, str) or not index or len(index) > 256:
+            raise ValueError('index must be the name of a full-text index')
+        if not isinstance(text, str) or not text.strip() or len(text.encode('utf-8')) > 4096:
+            raise ValueError('text must be a nonblank string of at most 4096 UTF-8 bytes')
+        if (vector_index is None) != (vector is None):
+            raise ValueError('vector_index and vector go together')
+        if vector is not None:
+            return self.query(_HYBRID, {
+                'index': index, 'text': text, 'vectorIndex': vector_index, 'vector': vector,
+                'depth': max(50, limit), 'limit': limit}, limit=limit, max_bytes=max_bytes)
+        return self.query(
+            'CALL db.index.fulltext.queryNodes($index, $text, {limit: $limit}) YIELD node, score '
+            'RETURN labels(node)[0] AS label, node.entity_id AS entity_id, score, '
+            'properties(node) AS properties',
+            {'index': index, 'text': text, 'limit': limit}, limit=limit, max_bytes=max_bytes)
+
+    def query(self, query, parameters=None, *, limit=20, max_bytes=65536):
+        """Run one read-only Cypher statement; ``truncated`` says that rows were left out."""
+        _options((), limit, max_bytes)
+        result = {'graph': self.graph.database, 'truncated': False, 'rows': []}
+        size = len(json.dumps(result, ensure_ascii=False).encode('utf-8'))
+        with self.graph.stream_cypher(query, parameters, fetch_size=min(limit + 1, 100)) as rows:
+            for row in rows:
+                row = _plain(row)
+                if len(result['rows']) == limit:
+                    result['truncated'] = True
+                    break
+                size += 2 + _check_json_size(row, max(max_bytes - size - 2, 0),
+                    'the result exceeds max_bytes; return fewer or smaller values')
+                result['rows'].append(row)
+        return result
 
     def neighbors(self, source_label, source_id, relationship, target_label, *,
                   properties=(), limit=20, max_bytes=65536):

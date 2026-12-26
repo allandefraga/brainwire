@@ -5,6 +5,7 @@ use brainwire_bolt::auth::{AccessContext, GraphAccess, Principal};
 use brainwire_bolt::session::{EngineError, QueryEngine};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::schema::GraphMapping;
+use brainwire_store::txn::Cf;
 
 const MAPPING: &str = r#"{"version":"1",
   "nodes":[{"label":"Person","properties":["name","age"],"indexed_fields":["name"]},
@@ -794,4 +795,283 @@ fn a_keyless_pair_sent_twice_without_the_flag_is_refused() {
         refused.message
     );
     assert!(ok(&mut admin, "default", VISITS, &[]).is_empty());
+}
+
+/// Several connections feed one session with the least budget there is, far under its rows. A client that calls
+/// `db.bulk.begin` without YIELD learns that no size is too big for it.
+#[test]
+fn several_connections_feed_one_session_of_any_size() {
+    const PEOPLE: i64 = 4000;
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    admin.begin(Some("default")).unwrap();
+    let begun = admin
+        .run(
+            Some("default"),
+            "CALL db.bulk.begin(['Person', 'City'], ['LIVES_IN', 'VISITED'], 1)",
+            &map(&[]),
+        )
+        .unwrap();
+    admin.commit().unwrap();
+    assert_eq!(begun.fields, ["session", "boundedMemory"]);
+    let (PackValue::String(session), PackValue::Bool(true)) =
+        (&begun.rows[0][0], &begun.rows[0][1])
+    else {
+        panic!("{:?}", begun.rows)
+    };
+    let each = |work: &(dyn Fn(&mut DbEngine, i64) + Sync)| {
+        std::thread::scope(|threads| {
+            for thread in 0..4 {
+                let fx = &fx;
+                threads.spawn(move || {
+                    let mut e = engine(fx);
+                    (thread * 100..PEOPLE)
+                        .step_by(400)
+                        .for_each(|from| work(&mut e, from));
+                });
+            }
+        });
+    };
+    each(&|e, from| {
+        let rows = (from..from + 100).map(|i| person(&format!("p{i}"), "x", i, None));
+        nodes(e, "default", session, "Person", rows.collect());
+        let city = map(&[("key", s(&format!("c{from}")))]);
+        nodes(e, "default", session, "City", vec![city]);
+    });
+    each(&|e, from| {
+        for rel in ["LIVES_IN", "VISITED"] {
+            let rows = (from..from + 100)
+                // The last one of each call has no city.
+                .map(|i| {
+                    let city = if i % 100 == 99 { -1 } else { i / 100 * 100 };
+                    edge(&format!("e{i}"), &format!("p{i}"), &format!("c{city}"), i)
+                })
+                .collect();
+            let told = ok(
+                e,
+                "default",
+                "CALL db.bulk.edges($session, $rel, 'Person', 'City', $rows) YIELD accepted, missing, missingIndex",
+                &[("session", s(session)), ("rel", s(rel)), ("rows", list(rows))],
+            );
+            let missing = list(vec![PackValue::Int(99)]);
+            assert_eq!(told[0], [PackValue::Int(99), PackValue::Int(1), missing]);
+        }
+    });
+    let status = ok(
+        &mut admin,
+        "default",
+        "CALL db.bulk.status() YIELD rows, heldBytes, scratchBytes",
+        &[],
+    );
+    let [PackValue::Int(rows), PackValue::Int(held), PackValue::Int(scratch)] = status[0][..]
+    else {
+        panic!("{status:?}")
+    };
+    let edges = 2 * (PEOPLE - PEOPLE / 100);
+    assert_eq!(rows, PEOPLE + PEOPLE / 100 + edges);
+    assert!(held <= 1 << 20 && scratch > 0, "{held} {scratch}");
+    publish(&mut admin, "default", session).unwrap();
+    let found = ok(
+        &mut admin,
+        "default",
+        "MATCH (p:Person)-[e]->(c:City) WHERE e.since = p.age RETURN count(e)",
+        &[],
+    );
+    assert_eq!(found, [[PackValue::Int(edges)]]);
+}
+
+/// Person p1 and City c1, and the LIVES_IN row `key` between them.
+fn one_edge(e: &mut DbEngine, db: &str, session: &str, key: &str, repeated: bool) -> bool {
+    let mut row = edge(key, "p1", "c1", 1);
+    if let PackValue::Map(m) = &mut row {
+        m.push(("repeated".into(), PackValue::Bool(repeated)));
+    }
+    let sent = q(
+        e,
+        db,
+        "CALL db.bulk.edges($session, 'LIVES_IN', 'Person', 'City', $rows) YIELD accepted",
+        &[("session", s(session)), ("rows", list(vec![row]))],
+    );
+    sent.is_ok()
+}
+
+const ENDS: &str = "CREATE (:Person {entity_id: 'p1'}), (:City {entity_id: 'c1'})";
+
+/// What takes the name of a dropped database never gets the rows meant for the old one.
+#[test]
+fn dropping_the_database_ends_its_session() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    ok(&mut admin, "twin", ENDS, &[]);
+    let other = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    let session = begin(&mut admin, "twin", &[], &["LIVES_IN"]).unwrap();
+    assert!(one_edge(&mut admin, "twin", &session, "k1", false));
+    assert!(fx.dbs.drop_online("twin").unwrap());
+    assert!(fx.dbs.create_online("twin").unwrap());
+    let mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
+    fx.dbs
+        .get("twin")
+        .unwrap()
+        .apply_ontology(&mapping)
+        .unwrap();
+    one_edge(&mut admin, "twin", &session, "k1", true);
+    let refused = publish(&mut admin, "twin", &session).unwrap_err();
+    assert!(refused.message.contains("ended"), "{}", refused.message);
+    brainwire_store::graph::check_invariants(&fx.dbs.get("twin").unwrap()).unwrap();
+    // The new database takes a session of its own, and the other one still has its own.
+    begin(&mut admin, "twin", &["Person"], &[]).unwrap();
+    publish(&mut admin, "default", &other).unwrap();
+}
+
+/// The wait for the database counts as use: the retry the message asks for must be possible.
+#[test]
+fn a_session_kept_for_a_retry_does_not_expire_at_the_next_sweep() {
+    let fx = fixture(|c| c.housekeeping.bulk_publish_drain_timeout_secs = 1);
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    let mut held = engine(&fx);
+    held.begin(Some("default")).unwrap();
+    assert!(publish(&mut admin, "default", &session).is_err());
+    assert_eq!(fx.dbs.bulk().expire(Duration::from_millis(900)), 0);
+    held.abort().unwrap();
+    publish(&mut admin, "default", &session).unwrap();
+}
+
+#[test]
+fn a_panic_while_finishing_ends_the_session() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    fx.dbs.bulk().fail.store(1, Ordering::SeqCst);
+    let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        publish(&mut engine(&fx), "default", &session).map(drop)
+    }));
+    assert!(ok(&mut admin, "default", "CALL db.bulk.status()", &[]).is_empty());
+    assert!(sent.unwrap().unwrap_err().message.contains("panicked"));
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    publish(&mut admin, "default", &session).unwrap();
+}
+
+/// The store may ask to be opened again after a publish that landed: the rows are there, and
+/// so is the database.
+#[test]
+fn a_publish_that_landed_leaves_a_database_that_takes_writes() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    let row = person("p1", "Ann", 1, None);
+    nodes(&mut admin, "default", &session, "Person", vec![row]);
+    fx.dbs.bulk().fail.store(2, Ordering::SeqCst);
+    publish(&mut admin, "default", &session).unwrap();
+    assert_eq!(fx.dbs.bulk().fail.load(Ordering::SeqCst), 0);
+    ok(
+        &mut admin,
+        "default",
+        "CREATE (:Person {entity_id: 'p2'})",
+        &[],
+    );
+    assert_eq!(ok(&mut admin, "default", PEOPLE, &[]).len(), 2);
+}
+
+/// What docs/online-bulk-load.md tells an operator to run against two relationships of one
+/// merge key, which versions up to 0.45 could write.
+#[test]
+fn the_documented_repair_leaves_one_relationship_per_merge_key() {
+    let doc = include_str!("../../../docs/online-bulk-load.md");
+    let repair = doc
+        .split("```cypher\n")
+        .find(|q| q.contains("AS extra"))
+        .unwrap();
+    let repair = repair.split("```").next().unwrap();
+    let repair = repair
+        .replace("PAID", "LIVES_IN")
+        .replace("payment_key", "edge_key");
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    ok(&mut admin, "default", ENDS, &[]);
+    for key in ["k1", "k2"] {
+        let merge = "MATCH (p:Person), (c:City) MERGE (p)-[:LIVES_IN {edge_key: $k}]->(c)";
+        ok(&mut admin, "default", merge, &[("k", s(key))]);
+    }
+    // k1 once more under another id, as such a load wrote it.
+    let db = fx.dbs.get("default").unwrap();
+    let mut txn = db.begin();
+    let person = db
+        .catalog()
+        .unwrap()
+        .unwrap()
+        .node_type("Person")
+        .unwrap()
+        .id;
+    let p1 = brainwire_store::graph::find_typed_entity_id(&txn, "p1", person)
+        .unwrap()
+        .unwrap();
+    let edge = brainwire_store::graph::out_edges(&txn, p1).unwrap()[0];
+    let key = |a: u64, b: u64, id: u64| {
+        let (a, ty) = (a.to_be_bytes(), edge.edge_type.0.to_be_bytes());
+        [&a[..], &ty, &b.to_be_bytes(), &id.to_be_bytes()].concat()
+    };
+    let (src, dst, id) = (p1.0, edge.other.0, edge.id.0);
+    let row = txn.get(Cf::Out, &key(src, dst, id)).unwrap().unwrap();
+    txn.put(Cf::Out, key(src, dst, id + 1000), row.to_vec());
+    txn.put(Cf::In, key(dst, src, id + 1000), Vec::new());
+    txn.commit().unwrap();
+    drop(db);
+    let again = "MATCH (p:Person), (c:City) MERGE (p)-[:LIVES_IN {edge_key: 'k1'}]->(c)";
+    let twice = q(&mut admin, "default", again, &[]).unwrap_err().message;
+    assert!(
+        twice.contains("matches multiple stored relationships"),
+        "{twice}"
+    );
+    assert_eq!(ok(&mut admin, "default", LIVES, &[]).len(), 3);
+    for _ in 0..2 {
+        for statement in repair.split(';').filter(|q| !q.trim().is_empty()) {
+            ok(&mut admin, "default", statement, &[]);
+        }
+        assert_eq!(ok(&mut admin, "default", LIVES, &[]).len(), 2);
+    }
+    ok(&mut admin, "default", again, &[]);
+}
+
+/// A load decides who sees its rows, for a reader that already asked too: a key sent again without
+/// an `acl` keeps the one it had, and the same key loaded again for other readers is theirs only.
+#[test]
+fn a_loaded_node_keeps_its_permission_and_a_second_load_replaces_it() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let mut ann = reader(&fx, "default", "ann");
+    let mut bo = reader(&fx, "default", "bo");
+    let count = "MATCH (p:Person) RETURN count(p)";
+    let mut sees = || {
+        [&mut ann, &mut bo].map(|e| match ok(e, "default", count, &[])[0][0] {
+            PackValue::Int(n) => n,
+            ref other => panic!("{other:?}"),
+        })
+    };
+    for (who, expected) in [("ann", [2, 0]), ("bo", [0, 2])] {
+        assert_eq!(sees(), [0, 0]);
+        let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+        let repeated = |row| match row {
+            PackValue::Map(mut m) => {
+                m.push(("repeated".into(), PackValue::Bool(true)));
+                PackValue::Map(m)
+            }
+            other => other,
+        };
+        let rows = vec![
+            repeated(person("p1", "Ann", 1, Some(who))),
+            repeated(person("p1", "Anna", 2, None)),
+            person("p2", "Bo", 3, Some(who)),
+        ];
+        nodes(&mut admin, "default", &session, "Person", rows);
+        assert_eq!(sees(), [0, 0]);
+        publish(&mut admin, "default", &session).unwrap();
+        assert_eq!(sees(), expected, "{who}");
+        ok(
+            &mut admin,
+            "default",
+            "MATCH (p:Person) DETACH DELETE p",
+            &[],
+        );
+    }
 }

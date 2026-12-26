@@ -185,6 +185,8 @@ pub enum TranslateError {
     Unsupported { construct: &'static str },
     #[error("{0}")]
     Semantic(String),
+    #[error("missing parameter ${0}")]
+    MissingParameter(String),
 }
 
 type Res<T> = Result<T, TranslateError>;
@@ -424,6 +426,7 @@ impl Tx {
             Value::Float(_) => ScalarKind::Float,
             Value::Str(_) => ScalarKind::String,
             Value::List(_) | Value::Map(_) => return unsup("list or map value"),
+            Value::Bytes(_) => return unsup("bytes value"),
             Value::Temporal(_) => return unsup("temporal value"),
         };
         Ok(Tx {
@@ -1899,14 +1902,18 @@ impl<'a> Cx<'a> {
             .collect();
         let mut filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
         // H2: relationships from a table the reader may not read are none.
-        if let (true, Some(sources), Some(v)) =
-            (self.acl_on(), &e.sources, self.opts.visibility.as_ref())
-        {
-            if !v.reads_tables(sources) {
-                filter = Some(SqlExpr::Bool(false));
-            }
+        if self.edge_blocked(e) {
+            filter = Some(SqlExpr::Bool(false));
         }
         self.source_ref(&e.table, cached, alias, filter)
+    }
+
+    /// The reader may read none of the tables the relationship declares.
+    fn edge_blocked(&self, e: &EdgeTable) -> bool {
+        match (self.acl_on(), &e.sources, &self.opts.visibility) {
+            (true, Some(sources), Some(v)) => !v.reads_tables(sources),
+            _ => false,
+        }
     }
 
     /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
@@ -1979,7 +1986,23 @@ impl<'a> Cx<'a> {
             }
             if self.label_visible(v).is_none() {
                 let args = self.visible_args(v, &|n| vcol(&alias, carried.as_ref(), n));
-                parts.push(call("bw_visible", args));
+                // The absent node of an `OPTIONAL MATCH` hides nothing, and `n.x IS NULL` holds on
+                // it: a row whose key and ACL columns are all NULL.
+                let absent = carried.is_some().then(|| {
+                    let key = vcol(&alias, carried.as_ref(), &v.key[0]);
+                    let columns = args
+                        .iter()
+                        .filter(|a| matches!(a, SqlExpr::Column(..)))
+                        .cloned();
+                    let nulls = std::iter::once(key).chain(columns);
+                    let nulls = nulls.map(|c| SqlExpr::IsNull(bx(c), false)).collect();
+                    fold(BinOp::And, true, nulls)
+                });
+                let visible = call("bw_visible", args);
+                parts.push(match absent {
+                    Some(absent) => bin(BinOp::Or, visible, absent),
+                    None => visible,
+                });
             }
         }
         (!parts.is_empty()).then(|| fold(BinOp::And, true, parts))
@@ -2458,6 +2481,7 @@ impl<'a> Cx<'a> {
                     && near_norm.is_none()
                     // A label the reader cannot see is an empty stand-in of the node's columns.
                     && self.label_visible(nodes[i]) != Some(false)
+                    && !self.edge_blocked(e)
                     && (self.opts.cache.is_none() || self.opts.uncached.contains(&e.table))
                     // A warehouse reads the self-join as one grouped statement (`pushdown`);
                     // a single scan of the row would fetch every row to aggregate locally.
@@ -2836,7 +2860,7 @@ impl<'a> Cx<'a> {
         if plain {
             return Tx::boolean(bin(o, l, r));
         }
-        // NaN equals nothing, itself included, and orders against nothing: null, as in the
+        // NaN equals nothing, itself included, and orders against no number: false, as in the
         // stored engine (DuckDB takes it as equal to itself and above every number). A null
         // operand still gives null. The comparison stays a conjunct a source can still use.
         let isnan = |x: &SqlExpr| call("isnan", vec![x.clone()]);
@@ -2871,11 +2895,18 @@ impl<'a> Cx<'a> {
                 true,
                 std::iter::once(bin(o, l, r)).chain(not_nans).collect(),
             ),
-            _ => SqlExpr::Case {
-                operand: None,
-                whens: vec![(any_nan, SqlExpr::Null)],
-                else_: Some(bx(bin(o, l, r))),
-            },
+            _ => {
+                let known = [
+                    any_nan,
+                    SqlExpr::IsNull(bx(l.clone()), true),
+                    SqlExpr::IsNull(bx(r.clone()), true),
+                ];
+                SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(fold(BinOp::And, true, known.into()), SqlExpr::Bool(false))],
+                    else_: Some(bx(bin(o, l, r))),
+                }
+            }
         })
     }
 
@@ -4201,7 +4232,7 @@ impl<'a> Cx<'a> {
             Expr::Param(p) => match self.params.get(p) {
                 Some(Value::List(vs)) => vs.iter().map(Tx::val).collect(),
                 Some(_) => semantic(format!("parameter ${p} must be a list")),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             _ => unsup("IN over a non-literal list"),
         }
@@ -4212,7 +4243,7 @@ impl<'a> Cx<'a> {
             Expr::Literal(v) => self.value(v),
             Expr::Param(p) => match self.params.get(p) {
                 Some(v) => self.value(v),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             Expr::Var(v) if self.consts.iter().any(|(n, ..)| n == v) => {
                 let (_, e, ty) = self.consts.iter().rev().find(|(n, ..)| n == v).unwrap();

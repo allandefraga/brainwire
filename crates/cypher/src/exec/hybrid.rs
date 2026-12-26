@@ -677,10 +677,10 @@ pub(super) fn rel_out(
     let start_element = node_element(ctx, rel.source)?;
     let end_element = node_element(ctx, rel.target)?;
     with_rel(ctx, rel, |r| RelationshipOut {
-        id: rel.legacy_id(),
+        id: super::graph::shown_rel(ctx, rel),
         element_id: r.element_id.clone(),
-        start: r.start,
-        end: r.end,
+        start: super::graph::shown_id(ctx, r.start),
+        end: super::graph::shown_id(ctx, r.end),
         start_element_id: Some(start_element),
         end_element_id: Some(end_element),
         rel_type: r.rel_type.clone(),
@@ -692,7 +692,7 @@ fn node_element(ctx: &Context<'_, '_>, id: NodeId) -> Result<String, ExecError> 
     if is_virtual(id) {
         element_id(ctx, id)
     } else {
-        Ok(id.element_id())
+        Ok(super::graph::shown_id(ctx, id).element_id())
     }
 }
 
@@ -993,7 +993,10 @@ fn convert(
                 };
                 if end.is_some_and(|b| b.key.is_some()) {
                     let node = if *stored_is_source { start } else { finish };
-                    r.element_id = format!("{}@{}", r.element_id, node.element_id());
+                    r.element_id = {
+                        let node = super::graph::shown_id(ctx, node);
+                        format!("{}@{}", r.element_id, node.element_id())
+                    };
                 }
             }
             if let Some(p) = run.public.get(&r.rel_type) {
@@ -1139,7 +1142,9 @@ fn probe(ctx: &Context<'_, '_>, b: &Boundary, key: &str) -> Result<Vec<NodeId>, 
     if ctx.visibility.is_some() {
         let mut visible = Vec::with_capacity(ids.len());
         for id in ids {
-            if graph::visible(ctx, id)? {
+            if graph::visible(ctx, id)?
+                && !graph::node_property_hidden(ctx, id, b.key.as_deref().unwrap_or("entity_id"))?
+            {
                 visible.push(id);
             }
         }
@@ -1163,7 +1168,7 @@ fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<St
         Value::Str(k) => Some(k),
         Value::Int(n) => Some(n.to_string()),
         Value::Null => None,
-        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) | Value::Temporal(_) => {
+        Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) | Value::Temporal(_) => {
             return Err(ExecError::Semantic(format!(
                 "a link matches {}.{property}, which must be a string or an integer on every node; a node holds another type",
                 b.label
@@ -1866,12 +1871,15 @@ fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
     }
 }
 
-/// The patterns that the subqueries among `query`'s clauses match, and with `own` its `MATCH`es
-/// too: like a pattern predicate, a subquery reads the stored graph only.
+/// The patterns that the subqueries among `query`'s clauses read or write, and with `own` its
+/// own too: like a pattern predicate, a subquery reads the stored graph only.
 fn subquery_patterns<'a>(query: &'a Query, own: bool, out: &mut Vec<&'a Pattern>) {
     for c in query.all_clauses() {
         match c {
-            Clause::Match { patterns, .. } if own => out.extend(patterns),
+            Clause::Match { patterns, .. } | Clause::Create(patterns) if own => {
+                out.extend(patterns)
+            }
+            Clause::Merge { pattern, .. } if own => out.push(pattern),
             Clause::Subquery { query, .. } => subquery_patterns(query, true, out),
             _ => {}
         }
@@ -2049,16 +2057,7 @@ pub(super) fn expand_shared(run: &Run, query: &Query) -> Option<Query> {
             .iter()
             .chain(query.unions.iter().flat_map(|(_, c)| c))
     };
-    let writes = parts().any(|c| {
-        matches!(
-            c,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        )
-    });
+    let writes = query.deep_clauses().iter().any(|c| c.writes());
     let names = |p: &Pattern| {
         p.hops
             .iter()
@@ -4414,15 +4413,8 @@ pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Resul
         .iter()
         .chain(query.unions.iter().flat_map(|(_, c)| c))
         .collect();
-    let writes = clauses.iter().any(|c| {
-        matches!(
-            c,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        ) || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
+    let writes = query.deep_clauses().iter().any(|c| {
+        c.writes() || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
     });
     if !writes || !touches(run, catalog, query) {
         return Ok(());
@@ -4819,6 +4811,7 @@ fn access_detail(a: &Access) -> String {
         Access::EntityRange { .. } => "EntityRange".into(),
         Access::IndexEq(field, _) => format!("IndexEq({field})"),
         Access::IndexIn(field, _) => format!("IndexIn({field})"),
+        Access::IndexHas(field, _) => format!("IndexHas({field})"),
         Access::IndexRange { field, .. } => format!("IndexRange({field})"),
         Access::IndexPrefix(field, _) => format!("IndexPrefix({field})"),
         Access::NodeId(_) => "NodeId".into(),

@@ -6,6 +6,7 @@ mod bulk_session;
 mod client_auth;
 mod cluster;
 mod config;
+mod credentials;
 mod cypher;
 mod databases;
 mod disk_reserve;
@@ -14,6 +15,7 @@ mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]
 mod materialize;
 mod memory_pressure;
+mod metrics;
 mod probe;
 mod process_memory;
 mod remote;
@@ -66,6 +68,10 @@ enum Commands {
         /// Allow unauthenticated non-loopback serving on isolated development networks only.
         #[arg(long)]
         allow_unauthenticated_remote: bool,
+        /// Do not start when the data directory has no default graph, instead of creating an
+        /// empty one: for a server that already holds data.
+        #[arg(long, conflicts_with = "cluster_config")]
+        refuse_empty: bool,
     },
     /// Administer an authenticated private consensus endpoint.
     Cluster {
@@ -180,6 +186,8 @@ enum AuthCommands {
     Init {
         #[arg(long)]
         directory: PathBuf,
+        /// The graph to grant, or `prefix*` for every graph whose name begins so, also those
+        /// made later. With a prefix the health login reads the graph `default` alone.
         #[arg(long, default_value = "default")]
         graph: String,
     },
@@ -434,6 +442,9 @@ enum DbCommands {
     ApplyOntology {
         name: String,
         file: PathBuf,
+        /// Check the ontology and list what it would change, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -446,12 +457,40 @@ enum DbCommands {
 /// Address space only; a thread occupies what it touches.
 const THREAD_STACK_BYTES: &str = "67108864";
 
+/// Asks for every open file the system lets this process have. Each graph keeps about 17 open and
+/// a large one many more, and services often start with 1,024 allowed.
+fn raise_open_files() -> u64 {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.unwrap_or(1 << 20);
+    // macOS says "unlimited" and then refuses more than its own maximum.
+    for current in [wanted, 65_536, 10_240] {
+        let raised = Rlimit {
+            current: Some(current),
+            maximum: limit.maximum,
+        };
+        if limit.current.is_none_or(|now| now >= current)
+            || setrlimit(Resource::Nofile, raised).is_ok()
+        {
+            break;
+        }
+    }
+    getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
+}
+
 fn main() {
     // Before the first thread starts: the standard library reads it once.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES);
     }
+    let open_files = raise_open_files();
     let cli = Cli::parse();
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect();
+    for warning in config::unknown_settings(names.iter().map(String::as_str)) {
+        eprintln!("warning: {warning}");
+    }
 
     let result = match cli.command {
         Commands::Auth {
@@ -466,11 +505,18 @@ fn main() {
             config,
             cluster_config,
             allow_unauthenticated_remote,
-        } => serve::run(
-            config.as_deref(),
-            cluster_config.as_deref(),
-            allow_unauthenticated_remote,
-        ),
+            refuse_empty,
+        } => {
+            if open_files < 65_536 {
+                eprintln!("warning: this process may keep {open_files} files open, enough for about {} graphs; raise the limit (ulimit -n, LimitNOFILE, --ulimit nofile)", open_files / 20);
+            }
+            serve::run(
+                config.as_deref(),
+                cluster_config.as_deref(),
+                allow_unauthenticated_remote,
+                refuse_empty,
+            )
+        }
         Commands::Cluster {
             cluster_config,
             command,
@@ -681,9 +727,12 @@ fn main() {
                 ontology,
                 config,
             } => admin::create(&name, ontology.as_deref(), config.as_deref()),
-            DbCommands::ApplyOntology { name, file, config } => {
-                admin::apply_ontology(&name, &file, config.as_deref())
-            }
+            DbCommands::ApplyOntology {
+                name,
+                file,
+                dry_run,
+                config,
+            } => admin::apply_ontology(&name, &file, dry_run, config.as_deref()),
         },
         Commands::Config { command } => match command {
             ConfigCommands::Init { path, force } => run_config_init(&path, force),

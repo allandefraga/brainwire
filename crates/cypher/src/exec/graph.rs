@@ -2,6 +2,7 @@
 //! single-property reads, full property maps and output conversion.
 use super::val::Val;
 use super::*;
+use brainwire_core::ids::IdKey;
 use brainwire_store::graph::*;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -114,7 +115,8 @@ fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) ->
     // the whole call it wraps and restores the previous entry when that call
     // ends (also on unwind), so a set entry points at a live value. The value
     // is unmodified because it is a RocksDB iterator's current value (not
-    // advanced inside the binding), a pinned point read, or a borrow of
+    // advanced inside the binding), a pinned point read, the copy the store
+    // keeps in memory (shared, never changed), or a borrow of
     // `Txn`'s write overlay, and the binding only holds `&Txn`: `Txn` must
     // stay free of interior mutability (compile-time check above), every
     // write taking `&mut Txn`. The pointer never crosses threads: it lives in
@@ -179,7 +181,7 @@ fn page_verdict(
     let Some(verdicts) = ctx.cache.map(|cache| &cache.4) else {
         return Ok(None);
     };
-    if policy.knowledge_grants.is_some() || id.partition() != 0 {
+    if id.partition() != 0 {
         return Ok(None);
     }
     if verdicts.types.get().is_none()
@@ -202,7 +204,8 @@ fn page_verdict(
                 std::mem::size_of::<Page>()
                     + std::mem::size_of::<[u64; VISIBLE_PAGE as usize / 64]>(),
             );
-            let admitted = ctx.budget.try_retain_cache(bytes, 0)?;
+            // As many as the label has ids, hidden nodes included.
+            let admitted = ctx.budget.set_aside(bytes);
             ty.get_or_init(|| {
                 admitted.then(|| Pages {
                     list: (0..count).map(|_| Page::default()).collect(),
@@ -225,11 +228,16 @@ fn page_verdict(
             if !scan && page.judged.fetch_add(1, Ordering::Relaxed) < PAGE_AFTER {
                 return Ok(None);
             }
-            let filled =
-                visible_page::<ExecError>(ctx.txn, NodeId(id.0 - at as u64), policy, |bytes| {
+            let filled = visible_page::<ExecError>(
+                ctx.txn,
+                ctx.catalog,
+                NodeId(id.0 - at as u64),
+                policy,
+                |bytes| {
                     let _scope = ctx.budget.scope();
                     ctx.budget.charge(bytes)
-                });
+                },
+            );
             let filled = match filled {
                 Ok(Some(filled)) => Some(Box::new(filled)),
                 Ok(None) => {
@@ -322,21 +330,6 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
     }
 }
 
-/// `visible` for a node a full-text posting names: it exists in this view.
-pub(super) fn indexed_visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
-    let _scope = ctx.budget.scope();
-    match ctx.visibility {
-        None => Ok(true),
-        Some(policy) => existing_node_visible_with_control::<ExecError>(
-            ctx.txn,
-            ctx.catalog,
-            id,
-            policy,
-            |bytes| ctx.budget.charge(bytes),
-        ),
-    }
-}
-
 pub(super) fn node_type<'a>(
     ctx: &'a Context<'_, '_>,
     id: NodeId,
@@ -422,6 +415,60 @@ fn node_record(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeRecord, ExecErro
         .ok_or(GraphError::NodeNotFound(id))?)
 }
 
+/// The key of the ids this reader is shown, `None` when it is shown the stored ones. A stored id
+/// is a sequence number: to a reader who does not see every node, the gaps would tell how many
+/// it is not shown. Everything that leaves the engine with an id goes through [`shown_id`] or
+/// [`shown_rel`], and what comes back through [`stored_id`].
+pub(super) fn id_key(ctx: &Context<'_, '_>) -> Option<IdKey> {
+    let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+    restricted.then(|| ctx.txn.database().id_key())
+}
+
+pub(super) fn shown_id(ctx: &Context<'_, '_>, id: NodeId) -> NodeId {
+    match id_key(ctx) {
+        // The id of a virtual node counts the ones its query bound, which the reader saw.
+        Some(key) if !super::hybrid::is_virtual(id) => NodeId(key.seal(id.0)),
+        _ => id,
+    }
+}
+
+/// The node behind an id the reader sent.
+pub(super) fn stored_id(ctx: &Context<'_, '_>, id: NodeId) -> NodeId {
+    match id_key(ctx) {
+        Some(key) => NodeId(key.open(id.0)),
+        None => id,
+    }
+}
+
+/// The parts of a stored relationship's id as `key` shows them: source, type, target, id.
+fn sealed_rel(ctx: &Context<'_, '_>, key: IdKey, rel: &Relationship) -> [u64; 4] {
+    let (source, target) = (shown_id(ctx, rel.source).0, shown_id(ctx, rel.target).0);
+    let (ty, id) = (key.seal(u64::from(rel.edge_type.0)), key.seal(rel.id.0));
+    [source, ty, target, id]
+}
+
+/// `id()` of a relationship.
+pub(super) fn shown_rel(ctx: &Context<'_, '_>, rel: &Relationship) -> i64 {
+    id_key(ctx).map_or_else(
+        || rel.legacy_id(),
+        |key| {
+            let [source, ty, target, id] = sealed_rel(ctx, key, rel);
+            fnv(source, &ty.to_be_bytes(), target, id)
+        },
+    )
+}
+
+/// `elementId()` of a stored relationship.
+pub(super) fn shown_rel_element(ctx: &Context<'_, '_>, rel: &Relationship) -> String {
+    id_key(ctx).map_or_else(
+        || rel.element_id(),
+        |key| {
+            let [source, ty, target, id] = sealed_rel(ctx, key, rel);
+            format!("e:{source}:{ty}:{target}:{id}")
+        },
+    )
+}
+
 pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, ExecError> {
     if super::hybrid::is_virtual(id) {
         return super::hybrid::node_out(ctx, id);
@@ -452,16 +499,62 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
         }
     }
     props.extend(record.row.extra);
+    hide_properties(ctx, &mut props, || {
+        node_tables(ctx.txn, id, &mut |bytes| ctx.budget.charge(bytes))
+    })?;
     props.retain(|name, _| !acl_property(name));
     if let Some(shown) = shown_entity_id(record.entity_id) {
         props.insert("entity_id".into(), Value::Str(shown));
     }
     Ok(NodeOut {
-        id,
+        id: shown_id(ctx, id),
         label: ty.label.clone(),
         props,
         element_id: None,
     })
+}
+
+/// Take out of an element's property map what the reader's property scope hides.
+fn hide_properties<T: std::borrow::Borrow<brainwire_core::acl::ElementTables>>(
+    ctx: &Context<'_, '_>,
+    props: &mut BTreeMap<String, Value>,
+    tables: impl FnOnce() -> Result<T, ExecError>,
+) -> Result<(), ExecError> {
+    let Some(policy) = ctx.visibility.filter(|p| p.property_rules().is_some()) else {
+        return Ok(());
+    };
+    let _scope = ctx.budget.scope();
+    let tables = tables()?;
+    let mut hidden = Vec::new();
+    for name in props.keys() {
+        let writer = |by: &str| Ok(props.get(by).cloned());
+        if property_hidden(policy, name, || Ok::<_, ExecError>(tables.borrow()), writer)? {
+            hidden.push(name.clone());
+        }
+    }
+    for name in hidden {
+        props.remove(&name);
+    }
+    Ok(())
+}
+
+/// Does the reader's property scope hide `name` of stored node `id`? Whoever reads a stored
+/// value or an index entry of a property on another path than this module's asks first.
+pub(super) fn node_property_hidden(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    name: &str,
+) -> Result<bool, ExecError> {
+    let Some(policy) = ctx.visibility.filter(|p| p.property_rules().is_some()) else {
+        return Ok(false);
+    };
+    let _scope = ctx.budget.scope();
+    property_hidden(
+        policy,
+        name,
+        || node_tables(ctx.txn, id, &mut |bytes| ctx.budget.charge(bytes)),
+        |writer| stored_node_property(ctx, id, writer).map(Some),
+    )
 }
 
 /// One property, decoded on its own. Reserved `acl_*` names read as null.
@@ -502,6 +595,9 @@ fn shown_entity_id(key: String) -> Option<String> {
 }
 
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
+    if node_property_hidden(ctx, id, name)? {
+        return Ok(Value::Null);
+    }
     let value = stored_node_property(ctx, id, name)?;
     Ok(match value {
         Value::Str(key) if name == "entity_id" && !super::hybrid::is_virtual(id) => {
@@ -609,6 +705,14 @@ pub(super) fn edge_visible(ctx: &Context<'_, '_>, edge: &Relationship) -> Result
     })
 }
 
+/// What the same query deleted has nothing left to read.
+pub(super) fn deleted(what: &str) -> ExecError {
+    ExecError::statement(
+        "Neo.ClientError.Statement.EntityNotFound",
+        format!("this query deleted the {what}: read what you need in a WITH before the DELETE"),
+    )
+}
+
 pub(super) fn edge_property(
     ctx: &Context<'_, '_>,
     edge: &Relationship,
@@ -624,17 +728,33 @@ pub(super) fn edge_property(
     }
     let value = {
         let _scope = ctx.budget.scope();
-        let column = ctx
+        let ty = ctx
             .catalog
             .edge_types
             .iter()
-            .find(|t| t.id == edge.edge_type)
-            .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
-            .map(|column| column.id);
+            .find(|t| t.id == edge.edge_type);
         with_edge_row(ctx, edge, |bytes| {
-            bytes.map_or(Ok(Value::Null), |bytes| {
-                decode_edge_field_with_control(bytes, column, name, |b| ctx.budget.charge(b))
-            })
+            let bytes = bytes.ok_or_else(|| deleted("relationship"))?;
+            let charge = |b| ctx.budget.charge(b);
+            let read = |name: &str| {
+                let column = ty
+                    .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
+                    .map(|column| column.id);
+                decode_edge_field_with_control(bytes, column, name, charge)
+            };
+            let hidden = match ctx.visibility {
+                None => false,
+                Some(policy) => property_hidden(
+                    policy,
+                    name,
+                    || edge_bytes_tables(ctx.catalog, edge.edge_type, bytes, charge),
+                    |writer| read(writer).map(Some),
+                )?,
+            };
+            if hidden {
+                return Ok(Value::Null);
+            }
+            read(name)
         })?
     };
     ctx.budget
@@ -656,6 +776,10 @@ pub(super) fn edge_props(
         return Ok(BTreeMap::new());
     };
     ctx.budget.charge(row.extra.len().saturating_mul(128))?;
+    let tables = ctx
+        .visibility
+        .filter(|p| p.property_rules().is_some())
+        .map(|_| edge_tables(Some(ctx.catalog), edge.edge_type, &row));
     let mut props = BTreeMap::new();
     if let Some(ty) = ctx
         .catalog
@@ -682,6 +806,9 @@ pub(super) fn edge_props(
         }
     }
     props.extend(row.extra);
+    if let Some(tables) = tables {
+        hide_properties(ctx, &mut props, || Ok(tables))?;
+    }
     props.retain(|name, _| !acl_property(name));
     Ok(props)
 }
@@ -697,10 +824,10 @@ pub(super) fn rel_out(
     ctx.budget
         .charge(type_of(ctx, rel)?.len().saturating_add(128))?;
     Ok(RelationshipOut {
-        id: rel.legacy_id(),
-        element_id: rel.element_id(),
-        start: rel.source,
-        end: rel.target,
+        id: shown_rel(ctx, rel),
+        element_id: shown_rel_element(ctx, rel),
+        start: shown_id(ctx, rel.source),
+        end: shown_id(ctx, rel.target),
         start_element_id: None,
         end_element_id: None,
         rel_type: type_of(ctx, rel)?.to_string(),

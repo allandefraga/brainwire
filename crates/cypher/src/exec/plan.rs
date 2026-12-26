@@ -3,6 +3,7 @@
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
 use super::subquery::{clause_vars, Place, SubPlan};
+use super::val::Val;
 use super::*;
 use crate::ast::{Shortest, SubqueryKind};
 use std::collections::HashMap;
@@ -12,6 +13,10 @@ fn semantic(s: impl Into<String>) -> ExecError {
 }
 fn unsupported(s: impl Into<String>) -> ExecError {
     ExecError::Unsupported(s.into())
+}
+
+fn has_param(e: &Expr) -> bool {
+    matches!(e, Expr::Param(_)) || e.children().iter().any(|child| has_param(child))
 }
 
 /// One slot per variable name; rows are `Vec<Val>` indexed by slot.
@@ -47,6 +52,8 @@ pub(super) enum Kind {
     /// A variable-length relationship variable: a list of relationships.
     RelList,
     Path,
+    /// A literal or a map: never a node, a relationship or a path.
+    Value,
     Any,
 }
 
@@ -70,6 +77,8 @@ pub(super) enum Op {
     Unwind {
         expr: Expr,
         slot: usize,
+        /// Slots that only `expr` still reads: emptied, so its list is not copied into every row.
+        spent: Vec<usize>,
     },
     Call {
         name: String,
@@ -104,7 +113,15 @@ impl Op {
         matches!(
             self,
             Op::Create(_) | Op::Merge { .. } | Op::Set(_) | Op::Delete { .. }
-        ) || matches!(self, Op::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == ASSERT_NODE_STATE)
+        ) || matches!(self, Op::Subquery(plan) if plan.writes() || plan.batches.is_some())
+            || matches!(self, Op::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == ASSERT_NODE_STATE)
+    }
+    /// `CALL { ... } IN TRANSACTIONS`.
+    pub fn batched(&self) -> Option<&SubPlan> {
+        match self {
+            Op::Subquery(plan) if plan.batches.is_some() => Some(plan),
+            _ => None,
+        }
     }
     /// Operators that need all of their input rows before producing output.
     pub fn blocking(&self) -> bool {
@@ -189,6 +206,8 @@ pub(super) enum Access {
     },
     IndexEq(String, Expr),
     IndexIn(String, Expr),
+    /// `value IN n.field`: the nodes whose list holds the value.
+    IndexHas(String, Expr),
     IndexRange {
         field: String,
         lower: Option<(Expr, bool)>,
@@ -210,6 +229,7 @@ impl Access {
             Access::IndexIn(..) => 4,
             Access::EntityRange { .. } => 5,
             Access::IndexPrefix(..) | Access::IndexRange { .. } => 6,
+            Access::IndexHas(..) => 7,
             Access::IdRange(_) | Access::Scan => 10,
         }
     }
@@ -232,6 +252,9 @@ pub(super) struct Expand {
     pub reversed: bool,
     /// Relationship slots bound earlier in this clause (relationship uniqueness).
     pub distinct_from: Vec<usize>,
+    /// Nothing reads what this last step binds, only how many there are: a row stands for all
+    /// the matches from one node and holds their number in `to`'s slot.
+    pub counted: bool,
 }
 
 pub(super) struct ProjectPlan {
@@ -301,6 +324,8 @@ pub(super) struct WriteNode {
     pub bound: bool,
     pub label: Option<String>,
     pub props: Vec<(String, Expr)>,
+    /// MERGE without an `entity_id`: how to find the nodes that already have these properties.
+    pub find: Option<MatchPlan>,
 }
 
 pub(super) struct WriteRel {
@@ -324,9 +349,11 @@ pub(super) enum SetPlan {
         slot: usize,
         value: Expr,
     },
+    /// The label of a node is fixed: only what leaves it as it is passes.
     Labels {
         slot: usize,
         labels: Vec<String>,
+        remove: bool,
     },
 }
 
@@ -474,6 +501,76 @@ fn local_vars(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// What `e` is, when it is a variable that holds a piece of the graph.
+fn graph_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<(String, &'static str)> {
+    match e {
+        Expr::Var(name) if !locals.contains(name) => match scope.get(name)? {
+            Kind::Node => Some((name.clone(), "node")),
+            Kind::Rel => Some((name.clone(), "relationship")),
+            Kind::RelList => Some((name.clone(), "list of relationships")),
+            Kind::Path => Some((name.clone(), "path")),
+            Kind::Value | Kind::Any => None,
+        },
+        _ => None,
+    }
+}
+
+/// Why `e` can never be true or false.
+fn not_a_condition(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
+    let (name, what) = graph_kind(e, scope, locals)?;
+    Some(format!(
+        "{name} is a {what}, not a condition: write {name} IS NOT NULL"
+    ))
+}
+
+/// Why an expression can never have a value: a property of a path, the `type()` of a node, a
+/// node as a condition, or the `size()` of a pattern.
+fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
+    let kind = |e: &Expr| graph_kind(e, scope, locals);
+    match e {
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
+            let why = |e| not_a_condition(e, scope, locals);
+            if let Some(why) = why(a).or_else(|| why(b)) {
+                return Some(why);
+            }
+        }
+        Expr::Not(a) => {
+            if let Some(why) = not_a_condition(a, scope, locals) {
+                return Some(why);
+            }
+        }
+        Expr::Prop(base, _) => {
+            if let Some((name, what @ ("path" | "list of relationships"))) = kind(base) {
+                return Some(format!("{name} is a {what}, which has no properties"));
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            let takes = match name.as_str() {
+                "type" | "startnode" | "endnode" => "relationship",
+                "labels" => "node",
+                "length" | "nodes" | "relationships" => "path",
+                "size" | "head" | "last" | "tail" => "list",
+                _ => "",
+            };
+            if matches!(args.first(), Some(Expr::Exists(..))) && !takes.is_empty() {
+                return Some(format!(
+                    "{name}() takes a {takes}, and a pattern is true or false: write \
+                     COUNT {{ pattern }} for how many, or [pattern | value] for a list"
+                ));
+            }
+            if let Some((var, what)) = args.first().and_then(kind) {
+                if !takes.is_empty() && !what.starts_with(takes) {
+                    return Some(format!("{name}() takes a {takes}, and {var} is a {what}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    e.children()
+        .iter()
+        .find_map(|child| wrong_kind(child, scope, locals))
+}
+
 fn conjuncts(expr: Expr, out: &mut Vec<Expr>) {
     match expr {
         Expr::And(a, b) => {
@@ -585,6 +682,9 @@ impl Planner<'_, '_, '_> {
                 self.vars.free.extend(at.map(|at| (at, name)));
             }
         }
+        if let Some(why) = wrong_kind(e, scope, &locals) {
+            return Err(semantic(why));
+        }
         if !aggregates && e.has_aggregate() {
             return Err(unsupported(
                 "aggregates are only supported in WITH and RETURN items",
@@ -606,12 +706,36 @@ impl Planner<'_, '_, '_> {
         free_vars(e, &mut free);
         let mut locals = vec![];
         local_vars(e, &mut locals);
-        if free.is_empty() && locals.is_empty() && !e.has_aggregate() && !e.reads_graph() {
-            let value = eval::eval(e, &[], self.ctx)?;
-            if boolean {
-                eval::boolean(value)?;
-            }
-            return Ok(());
+        // A predicate over a constant list is cheap to judge here; other expressions with
+        // names of their own can build large lists, and wait for their row.
+        let constant = locals.is_empty() || matches!(e, Expr::Quantifier { .. });
+        if free.is_empty() && constant && !e.has_aggregate() && !e.reads_graph() {
+            let ctx = Context {
+                vars: &self.vars,
+                ..*self.ctx
+            };
+            // The arguments of a range() decide whether it is right; its numbers may be many.
+            let value = match e {
+                Expr::Call { name, args, .. } if name == "range" && !boolean => {
+                    eval::range(args, &[], &ctx).map(|_| super::val::Val::Null)
+                }
+                e => eval::eval(e, &[], &ctx),
+            };
+            let checked = value.and_then(|value| {
+                if boolean {
+                    eval::boolean(value).map(drop)
+                } else {
+                    Ok(())
+                }
+            });
+            // The text alone is wrong, unless a parameter brought the value.
+            return checked.map_err(|error| match error {
+                ExecError::Statement {
+                    code: TYPE,
+                    message,
+                } if !has_param(e) => semantic(message),
+                error => error,
+            });
         }
         let operands_boolean = matches!(
             e,
@@ -633,6 +757,9 @@ impl Planner<'_, '_, '_> {
 
     pub(super) fn predicate(&mut self, e: &Expr, scope: &Scope) -> Result<(), ExecError> {
         self.expr(e, scope, false)?;
+        if let Some(why) = not_a_condition(e, scope, &[]) {
+            return Err(semantic(why));
+        }
         self.check_constants(e, true)
     }
 
@@ -710,9 +837,26 @@ impl Planner<'_, '_, '_> {
                     }
                     let slot = self.vars.add(var);
                     scope.insert(var.clone(), Kind::Any);
+                    let after = &clauses[index + 1..];
+                    let mut spent = BTreeSet::new();
+                    // `*` reads what it does not name.
+                    let unnamed =
+                        crate::ast::deep(after.iter())
+                            .iter()
+                            .any(|clause| match clause {
+                                Clause::With(p) | Clause::Return(p) => p.star,
+                                _ => false,
+                            });
+                    if !unnamed {
+                        free_vars(expr, &mut spent);
+                        let mut read = BTreeSet::new();
+                        clause_vars(after, &mut read);
+                        spent.retain(|name| scope.contains_key(name) && !read.contains(name));
+                    }
                     ops.push(Op::Unwind {
                         expr: expr.clone(),
                         slot,
+                        spent: spent.iter().map(|name| self.vars.add(name)).collect(),
                     });
                 }
                 Clause::Call {
@@ -721,8 +865,8 @@ impl Planner<'_, '_, '_> {
                     yields,
                     where_,
                 } => {
-                    // FalkorDB-style procedures take bound variables and may follow a MATCH.
-                    let falkor = crate::procnames::is_falkor(name);
+                    // These take bound variables and may follow a MATCH.
+                    let falkor = crate::procnames::takes_rows(name);
                     for argument in args {
                         if argument.reads_graph() {
                             return Err(unsupported(
@@ -747,33 +891,31 @@ impl Planner<'_, '_, '_> {
                             "{name} must be the first clause of its query"
                         )));
                     }
+                    // What a search or an algorithm finds may be written, unless it may be virtual.
+                    let finds = falkor || name.starts_with("graph.") || name == "knowledge.rank";
                     if !introspection
-                        && clauses.iter().any(|c| {
-                            !matches!(
-                                c,
-                                Clause::Call { .. }
-                                    | Clause::Return(_)
-                                    | Clause::With(_)
-                                    | Clause::Match { .. }
-                                    | Clause::Unwind { .. }
-                            )
-                        })
+                        && (!finds || self.ctx.hybrid.is_some())
+                        && deep(clauses.iter()).iter().any(|c| c.writes())
                     {
                         return Err(unsupported(format!(
                             "{name} cannot share a query with writes"
                         )));
                     }
-                    if call_only && !yields.is_empty() {
+                    // `SHOW` parses to these two, with a `YIELD` of its own.
+                    let shown = name == "db.showIndexes" || name == "db.showConstraints";
+                    if call_only && !yields.is_empty() && !shown {
                         return Err(semantic(format!("CALL {name} YIELD needs a RETURN")));
                     }
                     let mut yields = yields.clone();
                     if yields.is_empty() && !is_admin_call(name) {
-                        if !call_only {
+                        let fields = procedures::fields(name)?;
+                        // A procedure without output has nothing to name.
+                        if !call_only && !fields.is_empty() {
                             return Err(semantic(format!(
                                 "CALL {name} needs YIELD inside a larger query"
                             )));
                         }
-                        yields = procedures::fields(name)?
+                        yields = fields
                             .iter()
                             .map(|f| YieldItem {
                                 field: f.to_string(),
@@ -788,7 +930,8 @@ impl Planner<'_, '_, '_> {
                             )));
                         }
                     } else {
-                        procedures::validate(name, args, &yields, self.ctx)?;
+                        procedures::validate(name, args, &yields, self.ctx)
+                            .map_err(ExecError::at_procedure)?;
                     }
                     let mut slots = vec![];
                     for item in &yields {
@@ -817,9 +960,13 @@ impl Planner<'_, '_, '_> {
                     ops.push(Op::Call {
                         name: name.clone(),
                         args: args.clone(),
+                        // One without output passes each row on; on its own it answers no rows.
+                        where_: match call_only && yields.is_empty() {
+                            true => Some(Expr::Literal(Value::Bool(false))),
+                            false => where_.clone(),
+                        },
                         yields,
                         slots,
-                        where_: where_.clone(),
                     });
                 }
                 Clause::With(projection) => {
@@ -877,9 +1024,26 @@ impl Planner<'_, '_, '_> {
                         })));
                     }
                 }
-                Clause::Subquery { imports, query } => {
-                    let op = self.call_subquery(imports, query, &mut scope)?;
-                    ops.push(op);
+                Clause::Subquery {
+                    imports,
+                    query,
+                    batches,
+                } => {
+                    let mut plan = self.call_subquery(imports, query, &mut scope)?;
+                    if let Some(batches) = batches {
+                        if !matches!(place, Place::Single) {
+                            return Err(semantic(
+                                "CALL { } IN TRANSACTIONS cannot be in a UNION or another subquery",
+                            ));
+                        }
+                        if ops.iter().any(|op| op.is_write() && op.batched().is_none()) {
+                            return Err(semantic(
+                                "CALL { } IN TRANSACTIONS cannot follow a write in the same query",
+                            ));
+                        }
+                        plan.batches = Some(self.batches(batches, &mut scope)?);
+                    }
+                    ops.push(Op::Subquery(Box::new(plan)));
                 }
                 Clause::Return(projection) => {
                     if !last {
@@ -912,16 +1076,12 @@ impl Planner<'_, '_, '_> {
                     });
                 }
                 Clause::Set(items) | Clause::Remove(items) => {
-                    // REMOVE shares SET's label item, which accepts the node's own label as a
-                    // no-op; for REMOVE that would report a removal that never happens.
-                    if matches!(clause, Clause::Remove(_))
-                        && items.iter().any(|i| matches!(i, SetItem::Labels { .. }))
-                    {
-                        return Err(ExecError::Unsupported(
-                            "a node's label is fixed when it is created".into(),
-                        ));
+                    let mut items = self.set_items(items, &scope)?;
+                    for item in &mut items {
+                        if let SetPlan::Labels { remove, .. } = item {
+                            *remove = matches!(clause, Clause::Remove(_));
+                        }
                     }
-                    let items = self.set_items(items, &scope)?;
                     if !fuse_set_into_merge(&mut ops, &items, &self.vars) {
                         ops.push(Op::Set(items));
                     }
@@ -929,6 +1089,25 @@ impl Planner<'_, '_, '_> {
                 Clause::Delete { detach, targets } => {
                     for target in targets {
                         self.expr(target, &scope, false)?;
+                        if matches!(
+                            target,
+                            Expr::HasLabels(..)
+                                | Expr::Arith(..)
+                                | Expr::Neg(_)
+                                | Expr::Not(_)
+                                | Expr::And(..)
+                                | Expr::Or(..)
+                                | Expr::Xor(..)
+                                | Expr::Cmp(..)
+                                | Expr::Chain(..)
+                                | Expr::IsNull(..)
+                                | Expr::In(..)
+                                | Expr::Text(..)
+                        ) {
+                            return Err(semantic(
+                                "DELETE takes nodes, relationships and paths, not a computed value",
+                            ));
+                        }
                     }
                     ops.push(Op::Delete {
                         detach: *detach,
@@ -938,11 +1117,12 @@ impl Planner<'_, '_, '_> {
             }
         }
         self.presort(&mut ops);
+        self.count_last_hop(&mut ops);
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
         let writes = ops.iter().any(Op::is_write);
         match place {
-            Place::Subquery { returns: true, .. } if !returns => {
-                return Err(semantic("this subquery must end with RETURN"));
+            Place::Subquery { returns: true, .. } if !returns && !writes => {
+                return Err(semantic("this subquery must end with RETURN or a write"));
             }
             Place::Subquery { .. } => {
                 return Ok(Part {
@@ -968,6 +1148,85 @@ impl Planner<'_, '_, '_> {
         })
     }
 
+    /// `MATCH (a)-->(b)-->(c) RETURN a.x, count(*)`: no row is built for a `c` that is only
+    /// counted.
+    fn count_last_hop(&self, ops: &mut [Op]) {
+        if self.ctx.catalog.virtual_source.is_some() {
+            return;
+        }
+        for at in 1..ops.len() {
+            let (before, after) = ops.split_at_mut(at);
+            let (Some(Op::Match(matched)), Op::Project(projection)) =
+                (before.last_mut(), &mut after[0])
+            else {
+                continue;
+            };
+            let (false, Some(step), Some(agg)) = (
+                matched.optional,
+                matched.steps.last_mut(),
+                projection.aggregate.as_mut(),
+            ) else {
+                continue;
+            };
+            let StepKind::Expand(expand) = &mut step.kind else {
+                continue;
+            };
+            let bound = |name: &str| {
+                self.vars
+                    .slot(name)
+                    .is_some_and(|slot| slot == expand.rel || slot == expand.to.slot)
+            };
+            let reads = |&key: &usize| {
+                let mut names = BTreeSet::new();
+                free_vars(&projection.items[key].0, &mut names);
+                names.iter().any(|name| bound(name))
+            };
+            let counts = |spec: &AggSpec| {
+                spec.func == "count"
+                    && !spec.distinct
+                    && spec.partial.is_none()
+                    && match &spec.arg {
+                        None => true,
+                        Some(Expr::Var(name)) => bound(name),
+                        Some(_) => false,
+                    }
+            };
+            if !step.filters.is_empty()
+                || expand.rel_bound
+                || expand.to.bound
+                || !agg.aggs.iter().all(counts)
+                || agg.keys.iter().any(reads)
+            {
+                continue;
+            }
+            expand.counted = true;
+            for spec in &mut agg.aggs {
+                spec.arg = Some(Expr::Var(self.slot_name(expand.to.slot)));
+                spec.partial = Some(Partial::Count);
+            }
+        }
+    }
+
+    /// Whether the label read in order fills the page of `projection` before the index of
+    /// `anchor` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads
+    /// about `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
+    /// Only for a list, which had no index before: a value or a range is often a run of ids
+    /// (the newest rows), and the walk passes the nodes of every other label too.
+    fn page_before_index(&self, anchor: &NodeStep, projection: &ProjectPlan) -> bool {
+        let rows = |e: &Option<Expr>| match e.as_ref().map(|e| eval::eval(e, &[], self.ctx)) {
+            None => Some(0),
+            Some(Ok(Val::Int(rows))) => u64::try_from(rows).ok(),
+            Some(_) => None, // raised where the page is cut
+        };
+        let (Some(skip), Some(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
+            return false;
+        };
+        let page = skip.saturating_add(limit);
+        let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
+        matches!(anchor.access, Access::IndexHas(..))
+            && run::wide_lookup(self.ctx, anchor, page, most).unwrap_or(false)
+    }
+
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
     /// the primary key in entity id order and stop after `k` rows, so cursor
     /// pagination costs one page instead of one label scan. `ORDER BY id(n)` does the same in
@@ -990,10 +1249,7 @@ impl Planner<'_, '_, '_> {
         let StepKind::Anchor(anchor) = kind else {
             return;
         };
-        if anchor.bound
-            || anchor.labels.len() != 1
-            || !matches!(anchor.access, Access::Scan | Access::EntityRange { .. })
-        {
+        if anchor.bound || anchor.labels.len() != 1 {
             return;
         }
         let is_entity = |e: &Expr| {
@@ -1009,7 +1265,13 @@ impl Planner<'_, '_, '_> {
             is_key(order)
                 || matches!(order, Expr::Var(name) if projection.items.iter().any(|(e, slot)| Some(*slot) == self.vars.slot(name) && is_key(e)))
         };
-        if sorted_by(&is_id) && matches!(anchor.access, Access::Scan) {
+        // The ids a restricted reader is shown are not in storage order.
+        let by_id = graph::id_key(self.ctx).is_none() && sorted_by(&is_id);
+        let by_entity = sorted_by(&is_entity);
+        if (by_id || by_entity) && self.page_before_index(anchor, projection) {
+            anchor.access = Access::Scan;
+        }
+        if by_id && matches!(anchor.access, Access::Scan) {
             // The filter stays, so the bound only says where to start.
             let lower = filters.iter().find_map(|filter| {
                 let Expr::Cmp(a, op, b) = filter else {
@@ -1028,7 +1290,7 @@ impl Planner<'_, '_, '_> {
             projection.presorted = true;
             return;
         }
-        if !sorted_by(&is_entity) {
+        if !by_entity || !matches!(anchor.access, Access::Scan | Access::EntityRange { .. }) {
             return;
         }
         if matches!(anchor.access, Access::Scan) {
@@ -1084,6 +1346,7 @@ impl Planner<'_, '_, '_> {
                     SetPlan::Labels {
                         slot: 0,
                         labels: labels.clone(),
+                        remove: false,
                     },
                 ),
             };
@@ -1100,7 +1363,11 @@ impl Planner<'_, '_, '_> {
                 SetPlan::Prop { prop, value, .. } => SetPlan::Prop { slot, prop, value },
                 SetPlan::Replace { value, .. } => SetPlan::Replace { slot, value },
                 SetPlan::Merge { value, .. } => SetPlan::Merge { slot, value },
-                SetPlan::Labels { labels, .. } => SetPlan::Labels { slot, labels },
+                SetPlan::Labels { labels, remove, .. } => SetPlan::Labels {
+                    slot,
+                    labels,
+                    remove,
+                },
             });
         }
         Ok(out)
@@ -1123,7 +1390,7 @@ impl Planner<'_, '_, '_> {
          -> Result<WriteNode, ExecError> {
             let bound = pat.var.as_ref().is_some_and(|v| scope.contains_key(v));
             if bound {
-                if !pat.labels.is_empty() || !pat.props.is_empty() {
+                if !pat.labels.is_empty() || pat.map {
                     if pattern.hops.is_empty() {
                         return Err(unsupported(
                             "node writes cannot rebind an existing variable",
@@ -1134,6 +1401,9 @@ impl Planner<'_, '_, '_> {
                     ));
                 }
                 let var = pat.var.as_ref().expect("bound var");
+                if pattern.hops.is_empty() {
+                    return Err(semantic(format!("variable {var} is already bound")));
+                }
                 if scope.get(var) != Some(&Kind::Node) && scope.get(var) != Some(&Kind::Any) {
                     return Err(semantic(format!("{var} is not a bound node")));
                 }
@@ -1156,10 +1426,27 @@ impl Planner<'_, '_, '_> {
                 Some(var) => planner.vars.add(var),
                 None => planner.hidden("n"),
             };
+            let find =
+                if !create && !bound && !pat.props.iter().any(|(name, _)| name == "entity_id") {
+                    let start = NodePat {
+                        var: Some(planner.slot_name(slot)),
+                        ..pat.clone()
+                    };
+                    let pattern = Pattern {
+                        path: None,
+                        shortest: None,
+                        start,
+                        hops: vec![],
+                    };
+                    Some(planner.match_clause(false, &[pattern], None, &mut scope.clone())?)
+                } else {
+                    None
+                };
             if let Some(var) = &pat.var {
                 scope.insert(var.clone(), Kind::Node);
             }
             Ok(WriteNode {
+                find,
                 slot,
                 bound,
                 label: pat.labels.first().cloned(),
@@ -1203,6 +1490,13 @@ impl Planner<'_, '_, '_> {
                 props: rel.props.clone(),
             });
         }
+        if let Some(name) = pattern
+            .path
+            .as_ref()
+            .filter(|name| scope.contains_key(*name))
+        {
+            return Err(semantic(format!("variable {name} is already bound")));
+        }
         let path = pattern.path.as_ref().map(|name| {
             scope.insert(name.clone(), Kind::Path);
             self.vars.add(name)
@@ -1223,7 +1517,7 @@ impl Planner<'_, '_, '_> {
                 .keys()
                 .filter(|k| !k.starts_with(' ') && !self.outer.contains_key(*k))
                 .collect();
-            if visible.is_empty() && self.outer.is_empty() {
+            if is_return && visible.is_empty() && self.outer.is_empty() {
                 return Err(semantic("RETURN * needs variables in scope"));
             }
             for name in visible {
@@ -1260,6 +1554,9 @@ impl Planner<'_, '_, '_> {
         for item in &items {
             let kind = match &item.expr {
                 Expr::Var(v) => scope.get(v).copied().unwrap_or(Kind::Any),
+                Expr::Literal(Value::Null) => Kind::Any,
+                Expr::Literal(_) | Expr::Map(_) => Kind::Value,
+                Expr::List(_) if !item.expr.has_aggregate() => Kind::Value,
                 _ => Kind::Any,
             };
             let slot = self.vars.add(item.name());
@@ -1288,6 +1585,17 @@ impl Planner<'_, '_, '_> {
             }
             aggregate = Some(AggPlan { keys, aggs });
         }
+        // Past an aggregate or DISTINCT only the columns are left. An expression may still spell
+        // out what a column holds: `WITH a.name AS name, count(*) AS n ORDER BY a.name + 'x'`.
+        let columns_for = |expr: &Expr| {
+            (aggregating || projection.distinct).then(|| {
+                let grouping = Grouping {
+                    projected: true,
+                    ..Grouping::new(&items, scope)
+                };
+                name_columns(expr.clone(), &grouping)
+            })
+        };
         let mut order = vec![];
         for sort in &projection.order {
             // An ORDER BY expression equal to an item sorts by that column.
@@ -1302,13 +1610,19 @@ impl Planner<'_, '_, '_> {
                             "ORDER BY can only use an aggregate when RETURN or WITH has one",
                         ));
                     };
-                    let grouping = Grouping::new(&items, scope);
+                    let grouping = Grouping {
+                        projected: true,
+                        ..Grouping::new(&items, scope)
+                    };
                     self.extract_aggregates(sort.expr.clone(), &mut agg.aggs, &grouping)?
                 }
-                None => {
-                    self.expr(&sort.expr, &order_scope, false)?;
-                    sort.expr.clone()
-                }
+                None => match self.expr(&sort.expr, &order_scope, false) {
+                    Ok(()) => sort.expr.clone(),
+                    Err(e) => match columns_for(&sort.expr).transpose()? {
+                        Some(named) if self.expr(&named, &order_scope, false).is_ok() => named,
+                        _ => return Err(e),
+                    },
+                },
             };
             if aggregating {
                 let mut free = BTreeSet::new();
@@ -1326,11 +1640,19 @@ impl Planner<'_, '_, '_> {
         }
         let skip = self.row_count(projection.skip.as_ref(), "SKIP")?;
         let limit = self.row_count(projection.limit.as_ref(), "LIMIT")?;
+        let mut where_ = projection.where_.clone();
         if let Some(predicate) = &projection.where_ {
             for (k, v) in &self.outer {
                 order_scope.entry(k.clone()).or_insert(*v);
             }
-            self.predicate(predicate, &order_scope)?;
+            if let Err(e) = self.predicate(predicate, &order_scope) {
+                match columns_for(predicate).transpose()? {
+                    Some(named) if self.predicate(&named, &order_scope).is_ok() => {
+                        where_ = Some(named)
+                    }
+                    _ => return Err(e),
+                }
+            }
         }
         let columns: Vec<String> = items.iter().map(|i| i.name().to_string()).collect();
         let outputs = plan_items.iter().map(|(_, slot)| *slot).collect();
@@ -1349,7 +1671,7 @@ impl Planner<'_, '_, '_> {
                 order,
                 skip,
                 limit,
-                where_: projection.where_.clone(),
+                where_,
                 presorted: false,
             },
             next,
@@ -1359,14 +1681,14 @@ impl Planner<'_, '_, '_> {
     }
 
     /// SKIP or LIMIT, computed here once: it may use constants, parameters and functions of
-    /// them, never a row, an aggregate, chance or the graph.
+    /// them, never a row, an aggregate or the graph.
     fn row_count(&mut self, e: Option<&Expr>, what: &str) -> Result<Option<Expr>, ExecError> {
         let Some(e) = e else {
             return Ok(None);
         };
         if !row_independent(e) {
             return Err(semantic(format!(
-                "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, random value, pattern or subquery"
+                "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, pattern or subquery"
             )));
         }
         self.expr(e, &Scope::new(), false)?;
@@ -1424,6 +1746,14 @@ impl Planner<'_, '_, '_> {
                 }
                 let fraction = if percentile {
                     let p = args.pop().expect("checked arity");
+                    let mut read = BTreeSet::new();
+                    free_vars(&p, &mut read);
+                    if !read.is_empty() {
+                        return Err(ExecError::statement(
+                            super::ARGUMENT,
+                            format!("the second argument of {name} is one number between 0.0 and 1.0 for the whole group"),
+                        ));
+                    }
                     self.expr(&p, &Scope::new(), false)?;
                     Some(p)
                 } else {
@@ -1432,6 +1762,11 @@ impl Planner<'_, '_, '_> {
                 let arg = args.remove(0);
                 if arg.has_aggregate() {
                     return Err(semantic("aggregates cannot be nested"));
+                }
+                if arg.any(&|e| matches!(e, Expr::Call { name, .. } if name == "rand")) {
+                    return Err(semantic(format!(
+                        "rand() cannot be used inside {name}(): compute it in a WITH first"
+                    )));
                 }
                 self.expr(&arg, scope, false)?;
                 let slot = self.hidden("agg");
@@ -1576,12 +1911,15 @@ impl Planner<'_, '_, '_> {
         scope: &mut Scope,
     ) -> Result<MatchPlan, ExecError> {
         let before = scope.clone();
+        let mut rels = BTreeSet::new();
         // Bind every pattern variable into the scope first, checking kinds.
         for pattern in patterns {
             let declare =
                 |name: &Option<String>, kind: Kind, scope: &mut Scope| -> Result<(), ExecError> {
                     if let Some(name) = name {
                         match scope.get(name) {
+                            // A list of relationships may be bound to `[r*]`.
+                            Some(Kind::Value) if kind == Kind::RelList => {}
                             Some(existing) if *existing != kind && *existing != Kind::Any => {
                                 return Err(semantic(format!(
                                     "{name} is already bound as a different kind"
@@ -1603,10 +1941,16 @@ impl Planner<'_, '_, '_> {
                     Kind::Rel
                 };
                 declare(&rel.var, kind, scope)?;
+                // One MATCH never uses a relationship twice: such a pattern has no rows, ever.
+                if let Some(name) = rel.var.as_ref().filter(|name| !rels.insert(*name)) {
+                    return Err(semantic(format!(
+                        "relationship variable {name} is used twice in one MATCH"
+                    )));
+                }
                 declare(&node.var, Kind::Node, scope)?;
             }
             if let Some(path) = &pattern.path {
-                if before.contains_key(path) {
+                if scope.contains_key(path) {
                     return Err(semantic(format!("variable {path} is already bound")));
                 }
                 scope.insert(path.clone(), Kind::Path);
@@ -1810,10 +2154,12 @@ impl Planner<'_, '_, '_> {
             };
             let node = chain[target];
             let to_bound = is_bound(node, bound);
+            // An end the row already names by its id is looked for among the relationships.
+            let to_access = match self.access(node, bound, before, conjunct_list) {
+                named @ Access::EntityEq(_) if !to_bound => named,
+                _ => Access::Bound,
+            };
             let rel_bound = rel.var.as_ref().is_some_and(|v| before.contains_key(v));
-            if rel_bound && rel.length.is_some() {
-                return Err(unsupported("a bound variable-length relationship"));
-            }
             steps.push(Step {
                 kind: StepKind::Expand(Expand {
                     from,
@@ -1827,13 +2173,14 @@ impl Planner<'_, '_, '_> {
                         bound: to_bound,
                         labels: node.labels.clone(),
                         props: node.props.clone(),
-                        access: Access::Bound,
+                        access: to_access,
                         prefetch: RowHint::default(),
                     },
                     rel_props: rel.props.clone(),
                     length: rel.length,
                     reversed,
                     distinct_from: clause_rels.clone(),
+                    counted: false,
                 }),
                 filters: vec![],
             });
@@ -1982,6 +2329,13 @@ impl Planner<'_, '_, '_> {
                             }
                         }
                     }
+                    Expr::In(value, list) if usable(value) => {
+                        if let Some(field) = is_prop(list).filter(|field| {
+                            indexed(field) && ty.is_some_and(|ty| ty.index_extended(field))
+                        }) {
+                            consider(Access::IndexHas(field, (**value).clone()), &mut best);
+                        }
+                    }
                     Expr::Text(a, TextOp::StartsWith, prefix) if usable(prefix) => {
                         if let Some(field) = is_prop(a) {
                             if field == "entity_id" && ty.is_some() {
@@ -2110,7 +2464,15 @@ pub(super) fn step_binds(step: &Step) -> Vec<usize> {
 pub(super) fn row_independent(e: &Expr) -> bool {
     let mut free = BTreeSet::new();
     free_vars(e, &mut free);
-    free.is_empty() && !e.reads_graph() && !e.has_aggregate() && !e.is_random()
+    free.is_empty() && !e.reads_graph() && !e.has_aggregate()
+}
+
+/// `expr` with each part that a column holds replaced by that column.
+fn name_columns(expr: Expr, grouping: &Grouping<'_>) -> Result<Expr, ExecError> {
+    match grouping.key(&expr) {
+        Some(name) => Ok(Expr::Var(name)),
+        None => map_children(expr, &mut |child| name_columns(child, grouping)),
+    }
 }
 
 /// What an expression next to an aggregate may read: the grouping keys and its own loop
@@ -2119,6 +2481,8 @@ struct Grouping<'a> {
     items: &'a [ReturnItem],
     scope: &'a Scope,
     locals: Vec<String>,
+    /// ORDER BY, where the names of the columns can be read too.
+    projected: bool,
 }
 
 impl<'a> Grouping<'a> {
@@ -2127,6 +2491,7 @@ impl<'a> Grouping<'a> {
             items,
             scope,
             locals: vec![],
+            projected: false,
         }
     }
     fn with<const N: usize>(&self, names: [&String; N]) -> Self {
@@ -2140,6 +2505,11 @@ impl<'a> Grouping<'a> {
         free_vars(expr, &mut free);
         if free.is_empty() || free.iter().any(|name| self.locals.contains(name)) {
             return None;
+        }
+        if let Expr::Var(name) = expr {
+            if self.projected && self.items.iter().any(|item| item.name() == name) {
+                return Some(name.clone());
+            }
         }
         self.items
             .iter()

@@ -8,6 +8,9 @@ The generated credentials here can see every record in their granted graph.
 Use a policy with [node visibility rules](node-acl.md) if readers need
 separate access to records in that graph.
 
+People and services that already have an identity provider can log in with
+[its signed tokens](token-login.md) instead, under the same policy.
+
 ## Initialize an admin without a default password
 
 On Linux/macOS (including the Linux image), the native CLI can create the initial
@@ -138,11 +141,13 @@ online graph administration.
 
 ## Connection API contract
 
-Use a direct Bolt connection. Use `bolt+s://host:port` with a certificate
+Use `bolt://host:port`, or `neo4j://host:port` if a tool insists on it. Use
+`bolt+s://host:port` or `neo4j+s://host:port` with a certificate
 trusted by the client, or configure explicit private CA trust as shown in the
 [TLS guide](protected-transport.md#python-with-strict-certificate-checks).
-The server does not support automatic routing discovery. Graph selection belongs
-to `driver.session(database="name")`;
+The routing table a `neo4j://` driver asks for always names this one server, at the
+address the driver used, so it also works behind a proxy or a published container
+port. Graph selection belongs to `driver.session(database="name")`;
 Cypher statements do not choose another graph inside an active transaction.
 A transaction spans one named graph and is not a cross-graph atomic transaction.
 
@@ -166,23 +171,26 @@ arbitrary increments and external side effects are not automatically safe.
 The connected TUI currently takes a numeric IP:port, while the Python driver's
 URI can resolve a hostname. Native clients share authentication, not every driver
 feature. Use the documented Python API for connected queries; the TUI does not
-yet execute them. Durable store commit IDs are not restart-stable Bolt bookmarks.
+yet execute them.
 
 ## Policy contract and enforcement
 
 A client file has exactly `principal` and `credentials`. The token is 64 ASCII
 hex characters, generated from 32 random bytes. Policy JSON contains `principals`,
-with each entry specifying `id`, `token_sha256`, `graphs`, and `instance_admin`.
+with each entry specifying `id`, `token_sha256`, `graphs`, and `instance_admin`. An entry may have
+a `jwt_subject` beside or instead of `token_sha256`, to log in with a
+[signed token](token-login.md).
 The verifier is SHA-256 of the **exact ASCII token string**, not its decoded hex
 bytes; uppercase/lowercase token text differs. Verifier comparison uses
 `subtle::ConstantTimeEq`; principal lookup is not claimed constant-time. Serving
 on any non-loopback address now requires a valid policy file unless the explicit
 `--allow-unauthenticated-remote` development override is set.
 
-Policies are bounded to 1MiB and 1–64 unique principals. Names use 1–128 ASCII
-letters/digits/underscores/hyphens. Graph grants are a nonempty exact-name map
-with `read` or `write`; no wildcard. Unknown/duplicate fields and malformed
-verifiers are rejected. Client files are bounded to 64KiB. Credential-bearing
+Policies are bounded to 1MiB and 1–1,024 unique principals. Names use 1–128 ASCII
+letters/digits/underscores/hyphens. Graph grants are a nonempty map from a name to
+`read` or `write`. A name that ends in `*` covers every graph whose name begins so, also
+those made later: `sales_*`, or `*` for all. An exact name wins over a prefix, and a longer
+prefix over a shorter one. Unknown/duplicate fields and malformed verifiers are rejected. Client files are bounded to 64KiB. Credential-bearing
 request diagnostics are redacted; policy/verifier/client types do not expose
 secrets through Debug. Files remain sensitive even when they contain verifiers.
 
@@ -199,11 +207,35 @@ requires explicit `instance_admin: true`, since its pool telemetry spans graphs;
 that flag still does not grant access to unnamed graphs or online admin commands.
 Local offline CLI/file access retains its separate OS authority.
 
-LOGOFF discards pending writes and queued results before revoking identity;
-RESET cannot restore a revoked login. Invalid or misplaced LOGON closes the
-connection. Impersonation metadata is unsupported and rejected. Token rotation
-and permission changes require replacing the policy **and restarting the server**;
-existing sessions do not hot-reload revocations. Update client secrets coherently.
+LOGOFF discards queued results before revoking identity. Inside an explicit
+transaction it is refused and the transaction rolls back. After LOGOFF the
+connection takes LOGON, RESET and GOODBYE; any other request fails. RESET cannot
+restore a revoked login. Invalid or misplaced LOGON closes the
+connection. Impersonation metadata is unsupported and rejected.
+
+### Change logins while the server runs
+
+The server reads the policy file again every 5 seconds. When its content changes and is
+valid, it is in force at once for new logins, and for an open connection at its next
+request:
+
+- A connection whose principal is the same, word for word, notices nothing.
+- One whose principal was removed, or has another token, other graphs or another
+  visibility, gets `Neo.ClientError.Security.AuthorizationExpired` and is closed. Its open
+  transaction is rolled back. Neo4j drivers open a new connection, which gets the new
+  grants or is refused. A query that is already running ends first: the rows it still has to
+  send stop within a page of 1000, and a write that the client did not see confirmed is rolled
+  back.
+- A running `CALL { } IN TRANSACTIONS` also ends first, and **every batch it still has is
+  committed**. After taking a grant to write away, wait for such statements to end, or restart
+  the server to stop them now.
+
+A file that is missing, half written or invalid changes nothing: the server logs a warning
+and keeps the policy it had. Write the new file beside the old one and rename it over it. In
+a container, mount the **directory** that holds the policy: a mount of the file itself goes
+on showing the old one after a rename.
+
+Update client secrets coherently.
 Python helpers read credentials when constructing a driver; recreate the driver
 or restart its process after changing the client file. Existing Python pools do
 not automatically reread it. Native probes load the file for each connection,

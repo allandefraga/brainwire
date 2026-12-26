@@ -46,7 +46,10 @@ pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
 /// Shared, immutable execution settings; a `Context` is rebuilt around them
 /// whenever the transaction is borrowed immutably between writes.
 pub(super) struct Env<'a> {
-    pub catalog: &'a Catalog,
+    /// What the query was planned with: read it through [`Env::catalog`].
+    pub planned: &'a Catalog,
+    /// The catalog now, when indexes changed under the batches of `CALL { } IN TRANSACTIONS`.
+    pub newer: std::cell::OnceCell<Catalog>,
     pub params: &'a BTreeMap<String, Value>,
     pub budget: &'a Budget<'a>,
     pub visibility: Option<&'a ReadVisibility>,
@@ -59,10 +62,14 @@ pub(super) struct Env<'a> {
 }
 
 impl<'a> Env<'a> {
+    pub(super) fn catalog(&self) -> &Catalog {
+        self.newer.get().unwrap_or(self.planned)
+    }
+
     pub(super) fn ctx<'t, 'db>(&'t self, txn: &'t Txn<'db>) -> Context<'t, 'db> {
         Context {
             txn,
-            catalog: self.catalog,
+            catalog: self.catalog(),
             params: self.params,
             budget: self.budget,
             visibility: self.visibility,
@@ -331,7 +338,7 @@ pub(super) fn project_output(mut row: Row, outputs: &[(usize, bool)]) -> Row {
 }
 
 // Writes between segments may change any cached node.
-fn clear_caches(env: &Env<'_>) {
+pub(super) fn clear_caches(env: &Env<'_>) {
     *env.cache.0.borrow_mut() = None;
     env.cache.1.borrow_mut().clear();
     env.cache.2.borrow_mut().clear();
@@ -376,6 +383,9 @@ pub(super) fn run_blocking(
             // The rows it replaces, and their spill files, go first.
             drop(input);
             input = acc.finish(&ctx)?;
+        } else if let Some(plan) = ops[end].batched() {
+            let keep = end + 1 < ops.len();
+            input = super::subquery::in_transactions(txn, env, segment, plan, input, keep)?;
         } else {
             let mut rows = vec![];
             {
@@ -456,6 +466,47 @@ pub(super) fn run_tail(
     Ok(rows)
 }
 
+/// One row for each of `items`, in `slot`.
+fn unwind(
+    ctx: &Context<'_, '_>,
+    rest: &[Op],
+    row: Row,
+    slot: usize,
+    items: &mut dyn Iterator<Item = Val>,
+    emit: &mut dyn FnMut(Row) -> Result<(), Flow>,
+) -> Result<(), Flow> {
+    // Prefetch one chunk at a time: rows reach the client after the first chunk's lookup, not
+    // after the whole list's, and what a chunk pins is bounded.
+    const CHUNK: usize = 1024;
+    loop {
+        let chunk: Vec<Val> = (&mut *items).take(CHUNK).collect();
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let prefetched = match prefetch_unwind_keys(ctx, rest, slot, &chunk) {
+            Ok(prefetched) => prefetched,
+            Err(error) => {
+                release_unwind_cache(ctx);
+                return Err(error);
+            }
+        };
+        let result: Result<(), Flow> = (|| {
+            for item in chunk {
+                let _row_scope = ctx.budget.scope();
+                let mut next = row.clone();
+                next[slot] = item;
+                ctx.budget.row(&next)?;
+                stream(ctx, rest, next, emit)?;
+            }
+            Ok(())
+        })();
+        if prefetched {
+            release_unwind_cache(ctx);
+        }
+        result?;
+    }
+}
+
 /// Run streaming operators for one row, calling `emit` for each result.
 pub(super) fn stream(
     ctx: &Context<'_, '_>,
@@ -473,44 +524,21 @@ pub(super) fn stream(
             stream(ctx, rest, row, emit)
         }),
         Op::Alternatives(alt) => super::hybrid::alternatives(ctx, alt, rest, row, emit),
-        Op::Unwind { expr, slot } => {
+        Op::Unwind { expr, slot, spent } => {
             let _scope = ctx.budget.scope();
-            match eval(expr, &row, ctx)? {
-                Val::Null => Ok(()),
-                Val::List(items) => {
-                    // Prefetch one chunk at a time: rows reach the client after
-                    // the first chunk's lookup, not after the whole list's, and
-                    // what a chunk pins is bounded.
-                    const CHUNK: usize = 1024;
-                    let mut items = items.into_iter();
-                    loop {
-                        let chunk: Vec<Val> = items.by_ref().take(CHUNK).collect();
-                        if chunk.is_empty() {
-                            return Ok(());
-                        }
-                        let prefetched = match prefetch_unwind_keys(ctx, rest, *slot, &chunk) {
-                            Ok(prefetched) => prefetched,
-                            Err(error) => {
-                                release_unwind_cache(ctx);
-                                return Err(error);
-                            }
-                        };
-                        let result: Result<(), Flow> = (|| {
-                            for item in chunk {
-                                let _row_scope = ctx.budget.scope();
-                                let mut next = row.clone();
-                                next[*slot] = item;
-                                ctx.budget.row(&next)?;
-                                stream(ctx, rest, next, emit)?;
-                            }
-                            Ok(())
-                        })();
-                        if prefetched {
-                            release_unwind_cache(ctx);
-                        }
-                        result?;
-                    }
+            // The numbers of a range() are made as they are read: a long one takes no memory.
+            if let Expr::Call { name, args, .. } = expr {
+                if name == "range" {
+                    let mut values = super::eval::range(args, &row, ctx)?;
+                    return unwind(ctx, rest, row, *slot, &mut values, emit);
                 }
+            }
+            let list = eval(expr, &row, ctx)?;
+            let mut row = row;
+            spent.iter().for_each(|slot| row[*slot] = Val::Null);
+            match list {
+                Val::Null => Ok(()),
+                Val::List(items) => unwind(ctx, rest, row, *slot, &mut items.into_iter(), emit),
                 other => {
                     let mut next = row;
                     next[*slot] = other;
@@ -1410,7 +1438,16 @@ impl<'p> Accumulator<'p> {
         for (slot, value) in values {
             row[slot] = value;
         }
-        self.order_of(ctx, row)
+        let mut found = self.order_of(ctx, row)?;
+        // Read by now: a collected list would be in the row twice, and copied with it.
+        if let Some((_, row)) = &mut found {
+            for spec in &agg.aggs {
+                if self.plan.items.iter().all(|(_, slot)| *slot != spec.slot) {
+                    row[spec.slot] = Val::Null;
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn order_of(
@@ -1704,7 +1741,7 @@ fn merge_state(
             if !*floats && !fl2 {
                 *int = int
                     .checked_add(i2)
-                    .ok_or_else(|| ExecError::Semantic("integer overflow in sum".into()))?;
+                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?;
             } else {
                 let mine = if *floats { *float } else { *int as f64 };
                 *float = mine + if fl2 { f2 } else { i2 as f64 };
@@ -1794,17 +1831,17 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
     let number = |v: &Val| match v {
         Val::Int(i) => Ok(*i as f64),
         Val::Float(f) => Ok(*f),
-        other => Err(ExecError::Semantic(format!(
-            "numeric aggregate does not accept {}",
-            other.type_name()
-        ))),
+        other => Err(ExecError::statement(
+            TYPE,
+            format!("numeric aggregate does not accept {}", other.type_name()),
+        )),
     };
     match state {
         AggState::Count(n) => *n += 1,
         AggState::Sum { int, float, floats } => match value {
             Val::Int(i) if !*floats => match int.checked_add(i) {
                 Some(total) => *int = total,
-                None => return Err(ExecError::Semantic("integer overflow in sum".into())),
+                None => return Err(ExecError::statement(ARITHMETIC, "integer overflow in sum")),
             },
             other => {
                 if !*floats {
@@ -1977,11 +2014,12 @@ fn percentile_fraction(spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<f64, Exe
     {
         Some(Value::Int(i)) => i as f64,
         Some(Value::Float(f)) => f,
-        _ => return Err(ExecError::Semantic("percentile needs a number".into())),
+        _ => return Err(ExecError::statement(TYPE, "percentile needs a number")),
     };
     if !(0.0..=1.0).contains(&fraction) {
-        return Err(ExecError::Semantic(
-            "percentile must be between 0.0 and 1.0".into(),
+        return Err(ExecError::statement(
+            ARGUMENT,
+            "percentile must be between 0.0 and 1.0",
         ));
     }
     Ok(fraction)
@@ -2026,7 +2064,7 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     Ok(false)
 }
 
-fn run_match(
+pub(super) fn run_match(
     ctx: &Context<'_, '_>,
     plan: &MatchPlan,
     row: Row,
@@ -2112,6 +2150,120 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             row[*slot] = path;
             next(row)
         }
+    }
+}
+
+/// What a property index is asked for one row.
+enum Lookup<'p> {
+    Eq(&'p str, Value),
+    Has(&'p str, Value),
+    Range(&'p str, Option<Value>, Option<Value>),
+    /// Asked for a node, relationship or path, which no index holds.
+    Entity,
+}
+
+impl<'p> Lookup<'p> {
+    /// `None` when `access` compares with null, which no node passes.
+    fn new(
+        ctx: &Context<'_, '_>,
+        access: &'p Access,
+        row: &[Val],
+    ) -> Result<Option<Self>, ExecError> {
+        let mut entity = false;
+        let mut value = |e: &Expr| match eval(e, row, ctx)? {
+            found if found.has_entity() => {
+                entity = true;
+                Ok(Value::Bool(false))
+            }
+            found => found.into_value(),
+        };
+        let lookup = match access {
+            Access::IndexEq(field, e) => Lookup::Eq(field, value(e)?),
+            Access::IndexHas(field, e) => Lookup::Has(field, value(e)?),
+            Access::IndexRange {
+                field,
+                lower,
+                upper,
+            } => {
+                let mut bound = |b: &Option<(Expr, bool)>| b.as_ref().map(|(e, _)| value(e));
+                Lookup::Range(field, bound(lower).transpose()?, bound(upper).transpose()?)
+            }
+            _ => unreachable!("not an index lookup"),
+        };
+        Ok(match &lookup {
+            _ if entity => Some(Lookup::Entity),
+            Lookup::Eq(_, Value::Null) | Lookup::Has(_, Value::Null) => None,
+            Lookup::Range(_, Some(Value::Null), _) | Lookup::Range(_, _, Some(Value::Null)) => None,
+            _ => Some(lookup),
+        })
+    }
+
+    /// `false`, without a visit, when no ready index can answer.
+    fn visit(
+        &self,
+        ctx: &Context<'_, '_>,
+        ty: &brainwire_core::schema::NodeType,
+        visit: &mut dyn FnMut(NodeId) -> Result<(), Flow>,
+    ) -> Result<bool, Flow> {
+        match self {
+            Lookup::Entity => Ok(false),
+            Lookup::Eq(field, value) => {
+                store::visit_by_indexed_property(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Has(field, value) => {
+                store::visit_by_list_element(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Range(field, lower, upper) => {
+                let (lower, upper) = (lower.as_ref(), upper.as_ref());
+                store::visit_index_range(ctx.txn, ty, field, lower, upper, None, visit)
+            }
+        }
+    }
+}
+
+/// Whether the index of `node`, asked for a constant, cannot answer or names more nodes than
+/// `most` says of how many the label has. Counts no further than that. For a page of `page`
+/// rows (0: not a page) the last of them must also be among the label's first nodes: a value
+/// is named in id order, and one that only the newest nodes hold ends a walk in order last.
+pub(super) fn wide_lookup(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    page: u64,
+    most: impl FnOnce(u64) -> u64,
+) -> Result<bool, ExecError> {
+    let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
+    let bound = |b: &Option<(Expr, bool)>| b.as_ref().is_none_or(|(e, _)| constant(e));
+    match &node.access {
+        Access::IndexEq(_, e) | Access::IndexHas(_, e) if constant(e) => {}
+        Access::IndexRange { lower, upper, .. } if bound(lower) && bound(upper) => {}
+        _ => return Ok(false),
+    }
+    let [label] = node.labels.as_slice() else {
+        return Ok(false);
+    };
+    let (Some(ty), Some(counts)) = (ctx.catalog.node_type(label), ctx.txn.counts()?) else {
+        return Ok(false);
+    };
+    let Some(lookup) = Lookup::new(ctx, &node.access, &[])? else {
+        return Ok(false);
+    };
+    let most = most(counts.nodes.get(&ty.id).copied().unwrap_or(0));
+    let (mut seen, mut early) = (0, true);
+    let counted = lookup.visit(ctx, ty, &mut |id| {
+        ctx.budget.tick()?;
+        seen += 1;
+        if seen == page {
+            early = id.seq() <= most.saturating_mul(2);
+        }
+        if seen > most || !early {
+            return Err(Flow::Stop);
+        }
+        Ok(())
+    });
+    match counted {
+        Ok(answered) => Ok(!answered),
+        Err(Flow::Stop) => Ok(early),
+        Err(Flow::Error(error)) => Err(error),
     }
 }
 
@@ -2443,15 +2595,16 @@ pub(super) fn node_ok(
     id: NodeId,
     row: &[Val],
 ) -> Result<bool, ExecError> {
-    node_ok_with_value(ctx, node, id, row, None)
+    node_ok_judged(ctx, node, id, row, false)
 }
 
-fn node_ok_with_value(
+/// `judged`: the caller already found the node visible in this same context.
+fn node_ok_judged(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     id: NodeId,
     row: &[Val],
-    _value: Option<&[u8]>,
+    judged: bool,
 ) -> Result<bool, ExecError> {
     if !node.labels.is_empty() {
         let label = graph::label_of(ctx, id)?;
@@ -2460,7 +2613,7 @@ fn node_ok_with_value(
         }
     }
     let visibility_checked = !node.bound && ctx.visibility.is_some();
-    if visibility_checked && !graph::visible(ctx, id)? {
+    if visibility_checked && !judged && !graph::visible(ctx, id)? {
         return Ok(false);
     }
     // Raw-row retention can consume headroom needed by later projections.
@@ -2600,6 +2753,15 @@ fn prefetch_unwind_keys(
             .collect()
     });
     ids.retain(|id| !cache.2.borrow().contains_key(id));
+    if ctx.visibility.is_some() {
+        let mut seen = Vec::with_capacity(ids.len());
+        for id in ids {
+            if graph::visible(ctx, id)? {
+                seen.push(id);
+            }
+        }
+        ids = seen;
+    }
     let mut bytes = 0usize;
     let mut full = false;
     for chunk in ids.chunks(ROW_BATCH) {
@@ -2655,7 +2817,7 @@ fn anchor(
             if judged.get() {
                 graph::preset_visible(ctx, id);
             }
-            if !node_ok_with_value(ctx, node, id, &row, value)? {
+            if !node_ok_judged(ctx, node, id, &row, judged.get())? {
                 return Ok(());
             }
             let row = {
@@ -2696,16 +2858,21 @@ fn anchor(
             _ => 0,
         };
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
-        let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
+        let policy = ctx.visibility;
         for ty in types {
             let (lo, hi) = owner_range(ty, partition)?;
             let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
                 store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
                     let _scope = ctx.budget.scope();
-                    if !store::node_acl_bytes_visible::<ExecError>(bytes, acl, policy, |b| {
-                        ctx.budget.charge(b)
-                    })? {
+                    if !store::node_acl_bytes_visible::<ExecError>(
+                        ctx.catalog,
+                        id,
+                        bytes,
+                        acl,
+                        policy,
+                        |b| ctx.budget.charge(b),
+                    )? {
                         return Ok(());
                     }
                     judged.set(true);
@@ -2736,13 +2903,15 @@ fn anchor(
                 next(row)
             }
             Val::Null => Ok(()),
-            other => Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            other => Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into()),
         },
         Access::Scan | Access::IdRange(_) => scan(&mut candidate),
+        // A worker was given a part of the label: the index names too much of it.
+        _ if ctx.partition.is_some_and(|(slot, _, _)| slot == node.slot) => scan(&mut candidate),
         Access::EntityEq(expr) => {
             let ty = ty.expect("entity access has a label");
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
@@ -2783,7 +2952,7 @@ fn anchor(
             let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
             let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
                 store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
-                    if !ids.contains(&id) {
+                    if !ids.contains(&id) && graph::visible(ctx, id)? {
                         ctx.budget.charge(128)?;
                         ids.insert(id);
                     }
@@ -2815,6 +2984,7 @@ fn anchor(
             }
             flush(&mut pending)?;
             let ids: Vec<NodeId> = ids.into_iter().collect();
+            judged.set(true);
             for chunk in ids.chunks(ROW_BATCH) {
                 store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
@@ -2869,6 +3039,9 @@ fn anchor(
             if value.is_null() {
                 return Ok(());
             }
+            if value.has_entity() {
+                return scan(&mut candidate);
+            }
             let value = value.into_value()?;
             // The ids of one value ascend: past a handful, their rows are read by one iterator
             // moving forward instead of a point read each.
@@ -2905,7 +3078,8 @@ fn anchor(
             let mut items = items.into_iter();
             while let Some(item) = items.next() {
                 ctx.budget.tick()?;
-                if item.is_null() {
+                // No property equals a node, a relationship or a path.
+                if item.is_null() || item.has_entity() {
                     continue;
                 }
                 let key_bytes = item
@@ -2931,7 +3105,8 @@ fn anchor(
                 let ready =
                     store::visit_by_indexed_property::<Flow>(ctx.txn, ty, field, &value, |id| {
                         ctx.budget.tick()?;
-                        if !ids.contains(&id) {
+                        // Only what the reader sees counts against its limit.
+                        if !ids.contains(&id) && graph::visible(ctx, id)? {
                             // Include tree-node/allocation overhead before insertion.
                             ctx.budget.charge(128)?;
                             ids.insert(id);
@@ -2949,39 +3124,74 @@ fn anchor(
                     return scan(&mut candidate);
                 }
             }
+            judged.set(true);
             for id in ids {
                 candidate(id, None)?;
             }
             Ok(())
         }
-        Access::IndexRange {
-            field,
-            lower,
-            upper,
-        } => {
+        Access::IndexHas(..) | Access::IndexRange { .. } => {
             let ty = ty.expect("index access has a label");
-            let bound = |b: &Option<(Expr, bool)>| -> Result<Option<Value>, ExecError> {
-                b.as_ref()
-                    .map(|(e, _)| eval(e, &row, ctx)?.into_value())
-                    .transpose()
+            let Some(lookup) = Lookup::new(ctx, &node.access, &row)? else {
+                return Ok(());
             };
-            let (lower, upper) = (bound(lower)?, bound(upper)?);
-            if matches!(lower, Some(Value::Null)) || matches!(upper, Some(Value::Null)) {
+            let visit = |f: &mut dyn FnMut(NodeId) -> Result<(), Flow>| lookup.visit(ctx, ty, f);
+            if matches!(&lookup, Lookup::Range(_, lower, upper) if matches!(lower.as_ref().or(upper.as_ref()), Some(Value::Str(_))))
+            {
+                if !visit(&mut |id| candidate(id, None))? {
+                    return scan(&mut candidate);
+                }
                 return Ok(());
             }
-            let ready = store::visit_index_range::<Flow>(
-                ctx.txn,
-                ty,
-                field,
-                lower.as_ref(),
-                upper.as_ref(),
-                None,
-                |id| candidate(id, None),
-            )?;
-            if !ready {
-                return scan(&mut candidate);
+            // Numbers, dates, times and list elements: read the rows in id order, a batch at a time. A range that holds a
+            // large part of the label costs more by index than by a scan.
+            const BATCH: usize = 16 * 1024;
+            const ROW_BATCH: usize = 128;
+            const SCAN_SHARE: u64 = 4;
+            let _input_scope = ctx.budget.scope();
+            ctx.budget.charge(BATCH * std::mem::size_of::<NodeId>())?;
+            let mut ids: Vec<NodeId> = Vec::new();
+            let mut wide = None;
+            let mut flush = |ids: &mut Vec<NodeId>| -> Result<(), Flow> {
+                ids.sort_unstable();
+                for chunk in ids.chunks(ROW_BATCH) {
+                    store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
+                }
+                ids.clear();
+                Ok(())
+            };
+            let result = visit(&mut |id| {
+                ctx.budget.tick()?;
+                if ids.len() == BATCH {
+                    if wide.is_none() {
+                        let nodes = ctx.txn.counts()?;
+                        let nodes = nodes.and_then(|c| c.nodes.get(&ty.id).copied());
+                        let mut left = nodes.map_or(u64::MAX, |n| n / SCAN_SHARE);
+                        let counted = visit(&mut |_| {
+                            ctx.budget.tick()?;
+                            left = left.checked_sub(1).ok_or(Flow::Stop)?;
+                            Ok(())
+                        });
+                        wide = Some(match counted {
+                            Ok(_) => false,
+                            Err(Flow::Stop) => true,
+                            Err(error) => return Err(error),
+                        });
+                    }
+                    if wide == Some(true) {
+                        return Err(Flow::Stop);
+                    }
+                    flush(&mut ids)?;
+                }
+                ids.push(id);
+                Ok(())
+            });
+            match result {
+                Err(Flow::Stop) if wide == Some(true) => scan(&mut candidate),
+                Ok(false) => scan(&mut candidate),
+                Ok(true) => flush(&mut ids),
+                Err(error) => Err(error),
             }
-            Ok(())
         }
         Access::IndexPrefix(field, expr) => {
             let ty = ty.expect("index access has a label");
@@ -3014,6 +3224,7 @@ fn anchor(
                 },
                 _ => return Ok(()),
             };
+            let id = graph::stored_id(ctx, id);
             if ty.is_some_and(|ty| ty.id != id.type_id())
                 || !ctx.catalog.node_types.iter().any(|t| t.id == id.type_id())
                 || !store::node_exists(ctx.txn, id)?
@@ -3101,6 +3312,10 @@ fn try_edge(
             return Ok(());
         }
         let mut next_row = row.to_vec();
+        if expand.counted {
+            next_row[expand.to.slot] = Val::Int(1);
+            return next(next_row);
+        }
         next_row[expand.rel] = Val::Rel(rel);
         next_row[expand.to.slot] = Val::Node(edge.other);
         next(next_row)
@@ -3144,9 +3359,38 @@ fn bind_node(
     result
 }
 
+/// The node a hop has to end on, when the row says which before the hop is taken: bound
+/// already, or named by its id. `Some(None)`: there is no such node.
+fn known_end(
+    ctx: &Context<'_, '_>,
+    to: &NodeStep,
+    row: &[Val],
+) -> Result<Option<Option<NodeId>>, ExecError> {
+    if to.bound {
+        return Ok(Some(match row[to.slot] {
+            Val::Node(id) => Some(id),
+            _ => None,
+        }));
+    }
+    let Access::EntityEq(expr) = &to.access else {
+        return Ok(None);
+    };
+    let Some(ty) = to.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
+        return Ok(None);
+    };
+    match eval(expr, row, ctx) {
+        Ok(Val::Str(id)) => Ok(Some(store::find_typed_entity_id(ctx.txn, &id, ty.id)?)),
+        Ok(_) => Ok(Some(None)),
+        // Raised where the end is checked, if there is a relationship to check it on.
+        Err(_) => Ok(None),
+    }
+}
+
+/// The relationships of `node`, or only those with `end` when there is one.
 pub(super) fn adjacency(
     ctx: &Context<'_, '_>,
     node: NodeId,
+    end: Option<NodeId>,
     direction: Direction,
     types: &[brainwire_core::ids::EdgeTypeId],
     visit: &mut dyn FnMut(EdgeRef, Cf) -> Result<(), Flow>,
@@ -3164,7 +3408,10 @@ pub(super) fn adjacency(
             }
             visit(edge, cf)
         };
-        if types.is_empty() {
+        if let Some(end) = end {
+            let pair = (node, end);
+            store::visit_edges_to::<Flow>(ctx.txn, ctx.catalog, cf, pair, types, &mut each)?;
+        } else if types.is_empty() {
             store::visit_edges::<Flow>(ctx.txn, cf, node, &mut each)?;
         } else {
             for ty in types {
@@ -3185,13 +3432,16 @@ fn expand_from(
         Val::Node(id) => *id,
         Val::Null => return Ok(()),
         other => {
-            return Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            return Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into());
         }
     };
+    if let (true, Some(range)) = (expand.rel_bound, expand.length) {
+        return follow(ctx, expand, row, from, range, next);
+    }
     if expand.rel_bound {
         let Val::Rel(rel) = row[expand.rel] else {
             return Ok(());
@@ -3228,6 +3478,59 @@ fn expand_from(
         }
         return Ok(());
     }
+    let end = match expand.length {
+        None => known_end(ctx, &expand.to, &row)?,
+        Some(_) => None,
+    };
+    if end == Some(None) {
+        return Ok(());
+    }
+    let end = end.flatten();
+    if expand.counted {
+        let mut matches = 0;
+        if let Some((min, max)) = expand.length {
+            var_length(
+                ctx,
+                expand,
+                &row,
+                from,
+                0,
+                min,
+                max,
+                &mut vec![],
+                &mut |_| {
+                    matches += 1;
+                    Ok(())
+                },
+            )?;
+        } else if !expand.no_matching_types {
+            adjacency(
+                ctx,
+                from,
+                end,
+                expand.direction,
+                &expand.types,
+                &mut |edge, cf| {
+                    ctx.budget.tick()?;
+                    let _scope = ctx.budget.scope();
+                    let rel = relationship(from, &edge, cf);
+                    if !rel_used(&row, &expand.distinct_from, &rel)
+                        && node_ok(ctx, &expand.to, edge.other, &row)?
+                        && rel_props_ok(ctx, &expand.rel_props, &rel, &row)?
+                    {
+                        matches += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if matches == 0 {
+            return Ok(());
+        }
+        let mut row = row;
+        row[expand.to.slot] = Val::Int(matches);
+        return next(row);
+    }
     let Some((min, max)) = expand.length else {
         if expand.no_matching_types {
             return Ok(());
@@ -3235,6 +3538,7 @@ fn expand_from(
         return adjacency(
             ctx,
             from,
+            end,
             expand.direction,
             &expand.types,
             &mut |edge, cf| {
@@ -3245,6 +3549,76 @@ fn expand_from(
     };
     let mut path: Vec<Relationship> = vec![];
     var_length(ctx, expand, &row, from, 0, min, max, &mut path, next)
+}
+
+/// `MATCH (a)-[rs*]->(b)` where `rs` is already a list of relationships: the path is that list.
+fn follow(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    row: Row,
+    from: NodeId,
+    (min, max): (u32, Option<u32>),
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let items = match &row[expand.rel] {
+        Val::List(items) => items.clone(),
+        Val::Null => return Ok(()),
+        other => {
+            return Err(ExecError::statement(
+                TYPE,
+                format!(
+                    "expected a list of relationships, found {}",
+                    other.type_name()
+                ),
+            )
+            .into())
+        }
+    };
+    let hops = items.len();
+    if hops < min as usize || max.is_some_and(|max| hops > max as usize) {
+        return Ok(());
+    }
+    let mut order: Vec<&Val> = items.iter().collect();
+    if expand.reversed {
+        order.reverse();
+    }
+    let others: Vec<usize> = expand
+        .distinct_from
+        .iter()
+        .copied()
+        .filter(|slot| *slot != expand.rel)
+        .collect();
+    let mut current = from;
+    for (index, item) in order.iter().enumerate() {
+        let Val::Rel(rel) = item else {
+            return Ok(());
+        };
+        let other = if rel.source == current && expand.direction != Direction::In {
+            rel.target
+        } else if rel.target == current && expand.direction != Direction::Out {
+            rel.source
+        } else {
+            return Ok(());
+        };
+        if expand.no_matching_types
+            || !(expand.types.is_empty() || expand.types.contains(&rel.edge_type))
+            || order[..index].contains(item)
+            || rel_used(&row, &others, rel)
+            || !rel_props_ok(ctx, &expand.rel_props, rel, &row)?
+            || (ctx.visibility.is_some() && !graph::visible(ctx, other)?)
+        {
+            return Ok(());
+        }
+        current = other;
+    }
+    if expand.to.bound && row[expand.to.slot] != Val::Node(current)
+        || !node_ok(ctx, &expand.to, current, &row)?
+    {
+        return Ok(());
+    }
+    let mut next_row = row;
+    next_row[expand.to.slot] = Val::Node(current);
+    next(next_row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3271,7 +3645,9 @@ fn var_length(
         } else {
             node_ok(ctx, &expand.to, current, row)?
         };
-        if end_ok {
+        if end_ok && expand.counted {
+            next(vec![])?;
+        } else if end_ok {
             let mut rels: Vec<Val> = path.iter().copied().map(Val::Rel).collect();
             if expand.reversed {
                 rels.reverse();
@@ -3289,6 +3665,7 @@ fn var_length(
     adjacency(
         ctx,
         current,
+        None,
         expand.direction,
         &expand.types,
         &mut |edge, cf| {
@@ -3595,7 +3972,8 @@ mod merge_budget_tests {
         };
         let plan = plan::plan(&parse(query).unwrap(), &context).unwrap();
         let env = Env {
-            catalog: &catalog,
+            planned: &catalog,
+            newer: Default::default(),
             params: &params,
             budget: &budget,
             visibility: None,
@@ -3712,7 +4090,8 @@ mod merge_budget_tests {
             };
             let plan = plan::plan(&query, &context).unwrap();
             let env = Env {
-                catalog: &catalog,
+                planned: &catalog,
+                newer: Default::default(),
                 params: &params,
                 budget: &budget,
                 visibility: None,
@@ -3851,7 +4230,7 @@ mod merge_budget_tests {
                 access: Access::Scan,
                 prefetch: Default::default(),
             };
-            node_ok_with_value(&context, &step, id, &[], Some(&raw))
+            node_ok(&context, &step, id, &[])
         };
         store::set_node_acl(
             &mut txn,

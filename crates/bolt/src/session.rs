@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::audit::{Audit, Statement};
 use crate::auth::AccessContext;
 pub use crate::auth::AuthMode;
 use crate::message::{Request, Response};
@@ -38,6 +39,8 @@ impl std::fmt::Debug for OutputMemory {
 pub struct ResponseBatch {
     responses: Vec<Response>,
     memory: Option<OutputMemory>,
+    /// A commit was tried: the client must see how it ended, whatever it asked for since.
+    pub(crate) settled: bool,
 }
 impl std::ops::Deref for ResponseBatch {
     type Target = [Response];
@@ -79,6 +82,9 @@ pub struct QueryResult {
     pub rows: Vec<Vec<PackValue>>,
     /// Engines without shared accounting leave this unset.
     pub memory: Option<OutputMemory>,
+    /// Entries for the summary, the metadata of the result's last SUCCESS: `type` (`r` when
+    /// absent), `db`, `stats`, `plan`.
+    pub summary: Vec<(String, PackValue)>,
 }
 
 #[derive(Debug)]
@@ -87,16 +93,23 @@ pub struct EngineError {
     pub message: String,
 }
 
-/// The one memory-refusal code (docs/design/memory-error-contract.md): nothing of the
-/// transaction was applied, so the caller may retry it, smaller or later.
+/// A memory refusal another try may not meet (docs/design/memory-error-contract.md): nothing
+/// of the transaction was applied, so the caller may retry it, smaller or later.
 pub const MEMORY_REFUSED: &str = "Neo.TransientError.General.MemoryPressure";
+/// A statement that needs more than `memory.query` by itself. The same statement fails every
+/// time, so this is a client error: drivers retry transient ones for as long as 30 seconds.
+pub const MEMORY_LIMIT: &str = "Neo.ClientError.Statement.MemoryLimitExceeded";
 
 impl EngineError {
     /// A memory refusal with its machine-readable size hint. `reason` is one of
     /// `statement_limit`, `query_pool`, `process_limit`, `process_monitor`, `cgroup`, `ingress`.
     pub fn memory_refused(reason: &str, requested: u64, available: u64, detail: &str) -> Self {
         EngineError {
-            code: MEMORY_REFUSED.into(),
+            code: match reason {
+                "statement_limit" => MEMORY_LIMIT,
+                _ => MEMORY_REFUSED,
+            }
+            .into(),
             message: format!(
                 "{detail}; the transaction was rolled back and may be retried smaller \
                  [brainwire.memory reason={reason} requested_bytes={requested} \
@@ -159,7 +172,7 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         return Err(invalid("brainwire_visibility must be a map"));
     };
     // Validate borrowed input before to_json clones it and collapses duplicate keys.
-    if fields.len() > 8 {
+    if fields.len() > 10 {
         return Err(invalid("brainwire_visibility is not a valid visibility"));
     }
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -168,7 +181,7 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         }
         let valid = match key.as_str() {
             "allow_all" | "deny_all" | "entry_strict" => matches!(value, PackValue::Bool(_)),
-            "allowed_connectors" | "knowledge_grants" | "table_scope"
+            "allowed_connectors" | "knowledge_grants" | "table_scope" | "property_scope"
                 if matches!(value, PackValue::Null) =>
             {
                 true
@@ -183,7 +196,9 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
                     && items.iter().all(|i| matches!(i, PackValue::String(_)))),
                 _ => false,
             })),
-            "principals" | "allowed_connectors" | "open_connectors" | "knowledge_grants" => {
+            "property_scope" => property_scope_shape(value),
+            "principals" | "allowed_connectors" | "open_connectors" | "knowledge_grants"
+            | "denied_tables" => {
                 matches!(value, PackValue::List(items)
                     if items.len() <= brainwire_core::acl::MAX_ACL_ITEMS
                     && items.iter().all(|item| matches!(item, PackValue::String(text)
@@ -204,6 +219,29 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         .validate()
         .map_err(|_| invalid("brainwire_visibility is not a valid visibility"))?;
     Ok(Some(visibility))
+}
+
+/// `{property: {tables: [table, ...], writer: property}, ...}`, no name twice (the later of two
+/// would replace the first). Names and sizes are checked when the policy is built.
+fn property_scope_shape(value: &PackValue) -> bool {
+    let PackValue::Map(rules) = value else {
+        return false;
+    };
+    let mut names = std::collections::HashSet::new();
+    rules.len() <= brainwire_core::acl::MAX_ACL_ITEMS
+        && rules.iter().all(|(name, rule)| {
+            names.insert(name)
+                && matches!(rule, PackValue::Map(parts)
+                if !(parts.len() == 2 && parts[0].0 == parts[1].0)
+                && parts.len() <= 2
+                && parts.iter().all(|(key, part)| match key.as_str() {
+                    "tables" => matches!(part, PackValue::List(tables)
+                        if tables.len() <= brainwire_core::acl::MAX_ACL_ITEMS
+                        && tables.iter().all(|t| matches!(t, PackValue::String(_)))),
+                    "writer" => matches!(part, PackValue::String(_)),
+                    _ => false,
+                }))
+        })
 }
 
 fn transaction_timeout(extra: &PackValue) -> Result<Option<Duration>, Response> {
@@ -309,6 +347,11 @@ pub trait QueryEngine {
     ) -> Result<(), EngineError> {
         self.begin_with_timeout(db, read_only, request_id, visibility, timeout)
     }
+    /// The name of the database `db` means (the default one when absent), if this server
+    /// accepts transactions on it now. Asked outside a transaction, for ROUTE.
+    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+        Ok(db.unwrap_or("default").to_owned())
+    }
     /// Check before delivering buffered output from an active transaction.
     fn check_transaction(&mut self) -> Result<(), EngineError> {
         Ok(())
@@ -324,6 +367,11 @@ pub trait QueryEngine {
         query: &str,
         params: &PackValue,
     ) -> Result<QueryResult, EngineError>;
+    /// What a statement does and its text without values, for the audit log: `None` when the
+    /// engine cannot tell. Only called while that log is on.
+    fn describe(&self, _query: &str) -> Option<(&'static str, String)> {
+        None
+    }
     /// Rows of the last RUN the engine still holds after its `QueryResult` rows:
     /// the session asks for them with [`QueryEngine::pull`]. Zero for engines that
     /// answer RUN with every row.
@@ -346,6 +394,11 @@ pub trait QueryEngine {
     fn last_pull_consumed(&self) -> Option<usize> {
         None
     }
+    /// Accounts for rows of a result the session keeps in memory because the transaction runs
+    /// its next statement. Only for rows that did not come with memory of their own.
+    fn hold(&mut self, _rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        Ok(None)
+    }
     fn pull(&mut self, _n: usize, _discard: bool) -> Result<Vec<Vec<PackValue>>, EngineError> {
         Err(EngineError {
             code: "Neo.ClientError.Request.Invalid".into(),
@@ -357,6 +410,10 @@ pub trait QueryEngine {
 /// Deferred rows the session asks the engine for at once: the memory one PULL
 /// materializes, whatever the client's `n`.
 const PULL_PAGE: usize = 1000;
+
+/// Results one explicit transaction may have open at once. Their rows count against the query
+/// memory; this bounds what each costs besides.
+const MAX_OPEN_RESULTS: usize = 64;
 
 /// Answers `RETURN <integer> [AS <name>]` only. The Cypher plan replaces it.
 pub struct StubEngine;
@@ -405,6 +462,7 @@ impl QueryEngine for StubEngine {
         let int: i64 = value.parse().map_err(|_| refuse())?;
         Ok(QueryResult {
             memory: None,
+            summary: vec![],
             fields: vec![name.to_string()],
             rows: vec![vec![PackValue::Int(int)]],
         })
@@ -423,20 +481,93 @@ pub enum State {
     Defunct,
 }
 
-pub struct Session<E: QueryEngine> {
-    engine: E,
-    state: State,
+/// One result the client has not read to its end.
+#[derive(Default)]
+struct OpenResult {
+    qid: i64,
     rows: VecDeque<Vec<PackValue>>,
-    /// Rows of the current result the engine still holds (`QueryEngine::pull`).
+    /// Rows the engine still holds (`QueryEngine::pull`). Only the last RUN has any.
     deferred: usize,
     output_memory: Option<OutputMemory>,
     pull_memory: Option<OutputMemory>,
+    summary: Vec<(String, PackValue)>,
+    /// Time spent in RUN.
+    running: std::time::Duration,
+    /// Time spent in PULL and DISCARD.
+    consuming: std::time::Duration,
+    /// For the audit log, when it is on.
+    statement: Option<Statement>,
+}
+
+pub struct Session<E: QueryEngine> {
+    engine: E,
+    state: State,
+    /// The result PULL and DISCARD read now.
+    open: OpenResult,
+    /// The other open results of the transaction.
+    others: Vec<OpenResult>,
+    /// RUNs of this transaction so far: the next `qid`.
+    runs: i64,
     response_memory: Vec<OutputMemory>,
     /// Socket transport yields after one real engine page, even below PULL_PAGE.
     transport_page: bool,
     db: Option<String>,
     pending: bool,
+    /// The request in hand reached the engine's commit.
+    settled: bool,
+    /// LOGOFF ended the last login of this connection.
+    logged_off: bool,
+    /// The address this server is reached by, for the routing table: what the client says it
+    /// connected to, or else the socket's own.
+    address: Option<String>,
     auth: AuthMode,
+    /// What this session logged in with; `None` before LOGON, after LOGOFF, without a policy.
+    login: Option<crate::auth::Login>,
+    /// What this session tells the audit log, when it is on.
+    audit: Option<Audit>,
+}
+
+fn milliseconds(time: std::time::Duration) -> PackValue {
+    PackValue::Int(i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The bookmarks a client brings, `brainwire:<name>:<number>` as COMMIT gives them out. One
+/// server's transactions always see every earlier commit, so there is nothing to wait for; a
+/// bookmark this server cannot have given out is refused, as Neo4j refuses it.
+fn check_bookmarks(bookmarks: Option<&PackValue>) -> Result<(), Response> {
+    let valid = |bookmark: &PackValue| {
+        matches!(bookmark, PackValue::String(text)
+            if text.strip_prefix("brainwire:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(name, number)| !name.is_empty() && number.parse::<u64>().is_ok()))
+    };
+    match bookmarks {
+        None | Some(PackValue::Null) => Ok(()),
+        Some(PackValue::List(bookmarks)) if bookmarks.iter().all(valid) => Ok(()),
+        // The text is not repeated: it may be long, or not for this server's logs.
+        Some(_) => Err(Response::Failure {
+            code: "Neo.ClientError.Transaction.InvalidBookmark".into(),
+            message: "a bookmark was not given out by this server".into(),
+        }),
+    }
+}
+
+/// How long a driver keeps a routing table; Neo4j's own default.
+const ROUTING_TTL_SECONDS: i64 = 300;
+
+/// The `address` of a routing context: the host and port the driver was given. It only ever
+/// goes back to the client that sent it.
+fn client_address(routing: &PackValue) -> Option<String> {
+    match routing.get("address") {
+        Some(PackValue::String(address))
+            if (1..=300).contains(&address.len())
+                && address.contains(':')
+                && !address.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(address.clone())
+        }
+        _ => None,
+    }
 }
 
 fn meta(pairs: Vec<(&str, PackValue)>) -> Response {
@@ -455,27 +586,89 @@ impl<E: QueryEngine> Session<E> {
         Session {
             engine,
             state: State::Connected,
-            rows: VecDeque::new(),
-            deferred: 0,
-            output_memory: None,
-            pull_memory: None,
+            open: OpenResult::default(),
+            others: Vec::new(),
+            runs: 0,
             response_memory: Vec::new(),
             transport_page: false,
             db: None,
             pending: false,
+            settled: false,
+            logged_off: false,
+            address: None,
             auth,
+            login: None,
+            audit: None,
         }
+    }
+
+    /// From here on this session, of the client at `peer`, is in the audit log.
+    pub(crate) fn audited(
+        &mut self,
+        log: std::sync::Arc<crate::audit::Log>,
+        peer: std::net::SocketAddr,
+    ) {
+        self.audit = Some(Audit::new(log, peer));
     }
 
     pub fn state(&self) -> State {
         self.state
     }
 
+    /// The socket's own address, used when the client does not say what it connected to.
+    pub(crate) fn listens_on(&mut self, address: Option<std::net::SocketAddr>) {
+        self.address = address.map(|address| address.to_string());
+    }
+
+    /// One server is the whole table: it writes, reads and routes.
+    fn route(
+        &mut self,
+        routing: &PackValue,
+        bookmarks: &PackValue,
+        extra: &PackValue,
+    ) -> Result<Response, Response> {
+        let db = Self::database(extra)?;
+        check_bookmarks(Some(bookmarks))?;
+        let db = self.engine.route(db.as_deref()).map_err(|error| {
+            // For `fail`, which clears it.
+            self.db = db;
+            Self::engine_failure(error)
+        })?;
+        let address = client_address(routing)
+            .or_else(|| self.address.clone())
+            .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
+        let servers = ["WRITE", "READ", "ROUTE"].map(|role| {
+            PackValue::Map(vec![
+                (
+                    "addresses".into(),
+                    PackValue::List(vec![PackValue::String(address.clone())]),
+                ),
+                ("role".into(), PackValue::String(role.into())),
+            ])
+        });
+        let table = PackValue::Map(vec![
+            ("ttl".into(), PackValue::Int(ROUTING_TTL_SECONDS)),
+            ("db".into(), PackValue::String(db)),
+            ("servers".into(), PackValue::List(servers.into())),
+        ]);
+        Ok(meta(vec![("rt", table)]))
+    }
+
     fn cleanup(&mut self) -> Result<(), EngineError> {
-        self.rows.clear();
-        self.deferred = 0;
-        self.output_memory.take();
-        self.pull_memory.take();
+        if let Some(audit) = &mut self.audit {
+            // What ran and was not read to its end is told too: its rows may have been.
+            let unread = self
+                .others
+                .drain(..)
+                .chain([std::mem::take(&mut self.open)]);
+            for statement in unread.filter_map(|result| result.statement) {
+                audit.abandoned(statement);
+            }
+            audit.ended("rollback", "ok");
+        }
+        self.open = OpenResult::default();
+        self.others.clear();
+        self.runs = 0;
         if self.pending {
             self.engine.abort()?;
             self.pending = false;
@@ -492,6 +685,19 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn fail(&mut self, response: Response) -> Vec<Response> {
+        if let Response::Failure { code, .. } = &response {
+            crate::metrics::failed(code);
+            if let Some(audit) = &mut self.audit {
+                if audit.running.is_none() {
+                    audit.running = self.open.statement.take();
+                }
+                if audit.running.is_some() {
+                    audit.finish(code);
+                } else {
+                    audit.refused(self.db.as_deref(), code);
+                }
+            }
+        }
         match self.cleanup() {
             Ok(()) => {
                 self.state = State::Failed;
@@ -510,6 +716,9 @@ impl<E: QueryEngine> Session<E> {
         if self.state == State::Failed {
             return vec![Response::Ignored];
         }
+        if let Some(audit) = &mut self.audit {
+            audit.request();
+        }
         self.fail(Self::engine_failure(error))
     }
 
@@ -523,6 +732,14 @@ impl<E: QueryEngine> Session<E> {
         self.engine.client_gone()
     }
 
+    /// A RESET is behind this request: drop the open work now and answer IGNORED until it.
+    pub(crate) fn interrupt(&mut self) {
+        self.state = match self.cleanup() {
+            Ok(()) => State::Failed,
+            Err(_) => State::Defunct,
+        };
+    }
+
     /// Release pending engine state before a transport-level failure is written.
     pub(crate) fn close(&mut self) {
         let _ = self.cleanup();
@@ -530,9 +747,13 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn revoke(&mut self) -> Result<(), EngineError> {
+        self.login = None;
         let cleanup = self.cleanup();
         // Revoke even if abort fails; the connection will close in that case.
         let revoke = self.engine.set_access(AccessContext::Unauthenticated);
+        if let Some(audit) = &mut self.audit {
+            audit.logged_off();
+        }
         cleanup.and(revoke)
     }
 
@@ -543,10 +764,19 @@ impl<E: QueryEngine> Session<E> {
                 eprintln!("warning: unauthenticated Bolt session (no server.auth_file): development mode only");
                 AccessContext::Unrestricted
             }
-            AuthMode::Required(policy) => match policy.authenticate(auth) {
-                Ok(principal) => AccessContext::Authenticated(principal),
-                Err(_) => {
+            AuthMode::Required(policy) => match policy.login(auth) {
+                Ok(login) => {
+                    let principal = login.principal();
+                    self.login = Some(login);
+                    AccessContext::Authenticated(principal)
+                }
+                Err((reason, login)) => {
+                    crate::metrics::login_refused();
                     let _ = self.revoke();
+                    if let Some(audit) = &mut self.audit {
+                        let code = "Neo.ClientError.Security.Unauthorized";
+                        audit.login(login, code, Some(reason));
+                    }
                     self.state = State::Defunct;
                     return vec![Response::Failure {
                         code: "Neo.ClientError.Security.Unauthorized".into(),
@@ -555,13 +785,20 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
         };
+        let login = self.login.as_ref().map(|login| login.id().to_owned());
         match self.engine.set_access(access) {
             Ok(()) => {
+                if let Some(audit) = &mut self.audit {
+                    audit.login(login, "ok", None);
+                }
                 self.state = State::Ready;
                 vec![meta(vec![])]
             }
             Err(error) => {
                 let _ = self.revoke();
+                if let Some(audit) = &mut self.audit {
+                    audit.login(login, &error.code, None);
+                }
                 self.state = State::Defunct;
                 vec![Self::engine_failure(error)]
             }
@@ -573,14 +810,18 @@ impl<E: QueryEngine> Session<E> {
             return Err(invalid("impersonation is not supported"));
         }
         match extra.get("db") {
-            None => Ok(None),
+            None | Some(PackValue::Null) => Ok(None),
             Some(PackValue::String(db)) => Ok(Some(db.clone())),
             _ => Err(invalid("db must be a string")),
         }
     }
 
     fn begin(&mut self, extra: &PackValue, autocommit: bool) -> Result<(), Response> {
+        if let Some(audit) = &mut self.audit {
+            audit.begin(Self::database(extra).ok().flatten(), !autocommit);
+        }
         self.db = Self::database(extra)?;
+        check_bookmarks(extra.get("bookmarks"))?;
         if matches!(extra, PackValue::Map(fields) if fields.iter().filter(|(name, _)| name == "mode").count() > 1)
         {
             return Err(invalid("duplicate transaction mode"));
@@ -617,18 +858,90 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn commit(&mut self) -> Result<Option<String>, EngineError> {
+        self.settled = true;
         let bookmark = self.engine.commit()?;
         self.pending = false;
         self.db = None;
+        self.runs = 0;
         Ok(bookmark)
     }
 
+    /// Before the next RUN of a transaction with a result still open: the engine runs one
+    /// statement at a time and a write may change what the rest of that result would read, so
+    /// what the engine still holds is read now, under the query memory limits.
+    fn keep_open_result(&mut self) -> Result<(), EngineError> {
+        if self.others.len() + 1 >= MAX_OPEN_RESULTS {
+            return Err(EngineError {
+                code: "Neo.ClientError.Request.Invalid".into(),
+                message: format!(
+                    "a transaction may have {MAX_OPEN_RESULTS} open results; \
+                     read or discard some first"
+                ),
+            });
+        }
+        // The engine's rows belong to its last RUN, whichever result is being read.
+        if let Some(live) = self.others.iter().position(|result| result.deferred > 0) {
+            std::mem::swap(&mut self.open, &mut self.others[live]);
+        }
+        let mut memory = vec![self.open.output_memory.take(), self.open.pull_memory.take()];
+        if !self.open.rows.is_empty() {
+            memory.push(self.engine.hold(self.open.rows.make_contiguous())?);
+        }
+        while self.open.deferred > 0 {
+            let page = self.engine.pull(PULL_PAGE, false)?;
+            self.open.deferred = self.engine.deferred_rows();
+            memory.push(match self.engine.take_pull_memory() {
+                None if !page.is_empty() => self.engine.hold(&page)?,
+                own => own,
+            });
+            self.open.rows.extend(page);
+        }
+        memory.retain(Option::is_some);
+        self.open.output_memory = Some(OutputMemory::new(memory));
+        self.others.push(std::mem::take(&mut self.open));
+        Ok(())
+    }
+
+    /// Makes the result PULL or DISCARD names the current one. `false`: it is not open.
+    fn select(&mut self, extra: &PackValue) -> bool {
+        let qid = match extra.get("qid") {
+            None | Some(PackValue::Int(-1)) => self.runs - 1,
+            Some(PackValue::Int(qid)) => *qid,
+            _ => return false,
+        };
+        if self.open.qid != qid {
+            if let Some(other) = self.others.iter_mut().find(|result| result.qid == qid) {
+                std::mem::swap(&mut self.open, other);
+            }
+        }
+        self.open.qid == qid
+    }
+
     fn start_query(&mut self, query: &str, params: &PackValue, in_tx: bool) -> Vec<Response> {
+        if self.state == State::TxStreaming {
+            if let Err(error) = self.keep_open_result() {
+                return self.fail(Self::engine_failure(error));
+            }
+        }
+        let started = std::time::Instant::now();
         match self.engine.run(self.db.as_deref(), query, params) {
             Ok(result) => {
-                self.rows = result.rows.into();
-                self.deferred = self.engine.deferred_rows();
-                self.output_memory = result.memory;
+                let kind = result.summary.iter().find_map(|(name, value)| match value {
+                    PackValue::String(kind) if name == "type" => Some(kind.as_str()),
+                    _ => None,
+                });
+                let statement = self.audit.as_mut().and_then(|audit| audit.ran(kind));
+                self.open = OpenResult {
+                    statement,
+                    qid: self.runs,
+                    rows: result.rows.into(),
+                    deferred: self.engine.deferred_rows(),
+                    output_memory: result.memory,
+                    summary: result.summary,
+                    running: started.elapsed(),
+                    ..OpenResult::default()
+                };
+                self.runs += 1;
                 self.state = if in_tx {
                     State::TxStreaming
                 } else {
@@ -636,9 +949,12 @@ impl<E: QueryEngine> Session<E> {
                 };
                 let fields =
                     PackValue::List(result.fields.into_iter().map(PackValue::String).collect());
-                let mut pairs = vec![("fields", fields), ("t_first", PackValue::Int(0))];
+                let mut pairs = vec![
+                    ("fields", fields),
+                    ("t_first", milliseconds(started.elapsed())),
+                ];
                 if in_tx {
-                    pairs.push(("qid", PackValue::Int(0)));
+                    pairs.push(("qid", PackValue::Int(self.open.qid)));
                 }
                 vec![meta(pairs)]
             }
@@ -650,6 +966,10 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn pull(&mut self, extra: &PackValue, discard: bool) -> Vec<Response> {
+        if !self.select(extra) {
+            return self.fail(invalid("qid names no open result of this transaction"));
+        }
+        let started = std::time::Instant::now();
         if let Err(error) = self.engine.check_transaction() {
             return self.fail(Self::engine_failure(error));
         }
@@ -663,17 +983,20 @@ impl<E: QueryEngine> Session<E> {
         let mut left = n;
         loop {
             while left > 0 {
-                let Some(row) = self.rows.pop_front() else {
+                let Some(row) = self.open.rows.pop_front() else {
                     break;
                 };
                 if !discard {
                     out.push(Response::Record(row));
+                    if let Some(statement) = &mut self.open.statement {
+                        statement.rows += 1;
+                    }
                 }
                 if !unlimited {
                     left -= 1;
                 }
             }
-            if left == 0 || self.deferred == 0 {
+            if left == 0 || self.open.deferred == 0 {
                 break;
             }
             if self.transport_page && !discard && !out.is_empty() {
@@ -681,26 +1004,26 @@ impl<E: QueryEngine> Session<E> {
             }
             // Deferred rows are materialized a page at a time; discarded ones never.
             let ask = if discard {
-                left.min(self.deferred)
+                left.min(self.open.deferred)
             } else {
-                left.min(self.deferred).min(PULL_PAGE)
+                left.min(self.open.deferred).min(PULL_PAGE)
             };
-            let before = self.deferred;
+            let before = self.open.deferred;
             match self.engine.pull(ask, discard) {
                 Ok(rows) => {
                     // The engine says what is left: a lazy result does not know its size.
-                    self.deferred = self.engine.deferred_rows();
+                    self.open.deferred = self.engine.deferred_rows();
                     if discard {
                         if !unlimited {
                             let consumed = self.engine.last_pull_consumed().or_else(|| {
-                                (before != usize::MAX && self.deferred != usize::MAX)
-                                    .then(|| before.checked_sub(self.deferred))
+                                (before != usize::MAX && self.open.deferred != usize::MAX)
+                                    .then(|| before.checked_sub(self.open.deferred))
                                     .flatten()
                                     .filter(|count| *count <= ask)
                             });
                             match consumed {
                                 Some(count)
-                                    if count <= ask && (count > 0 || self.deferred == 0) =>
+                                    if count <= ask && (count > 0 || self.open.deferred == 0) =>
                                 {
                                     left -= count
                                 }
@@ -716,11 +1039,11 @@ impl<E: QueryEngine> Session<E> {
                         self.engine.take_pull_memory();
                         continue;
                     }
-                    self.pull_memory = self.engine.take_pull_memory();
-                    if let Some(memory) = &self.pull_memory {
+                    self.open.pull_memory = self.engine.take_pull_memory();
+                    if let Some(memory) = &self.open.pull_memory {
                         self.response_memory.push(memory.clone());
                     }
-                    self.rows.extend(rows);
+                    self.open.rows.extend(rows);
                 }
                 Err(error) => {
                     out.extend(self.fail(Self::engine_failure(error)));
@@ -730,20 +1053,34 @@ impl<E: QueryEngine> Session<E> {
         }
         // The response owns leases of delivered rows. Keep a session copy only
         // while this page still has buffered rows, not into the next PULL.
-        if self.rows.is_empty() {
-            self.pull_memory.take();
+        if self.open.rows.is_empty() {
+            self.open.pull_memory.take();
         }
         let in_tx = self.state == State::TxStreaming;
-        if self.rows.is_empty() && self.deferred == 0 {
-            self.output_memory.take();
-            self.pull_memory.take();
-            let mut pairs = vec![
-                ("type", PackValue::String("r".into())),
-                ("t_last", PackValue::Int(0)),
-            ];
+        self.open.consuming += started.elapsed();
+        if self.open.rows.is_empty() && self.open.deferred == 0 {
+            let done = std::mem::take(&mut self.open);
+            self.open = match self.others.pop() {
+                Some(other) => other,
+                // No qid is negative: until the next RUN no result is open.
+                None => OpenResult {
+                    qid: -1,
+                    ..OpenResult::default()
+                },
+            };
+            if let Some(audit) = &mut self.audit {
+                audit.running = done.statement;
+            }
+            let mut summary = done.summary;
+            if !summary.iter().any(|(name, _)| name == "type") {
+                summary.push(("type".into(), PackValue::String("r".into())));
+            }
+            summary.push(("t_last".into(), milliseconds(done.consuming)));
             if !in_tx {
                 match self.commit() {
-                    Ok(Some(bookmark)) => pairs.push(("bookmark", PackValue::String(bookmark))),
+                    Ok(Some(bookmark)) => {
+                        summary.push(("bookmark".into(), PackValue::String(bookmark)))
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         out.extend(self.fail(Self::engine_failure(error)));
@@ -751,25 +1088,44 @@ impl<E: QueryEngine> Session<E> {
                     }
                 }
             }
-            self.state = if in_tx { State::TxReady } else { State::Ready };
-            out.push(meta(pairs));
+            crate::metrics::finished(done.running + done.consuming);
+            if let Some(audit) = &mut self.audit {
+                audit.finish("ok");
+            }
+            self.state = match (in_tx, self.open.qid) {
+                (false, _) => State::Ready,
+                (true, -1) => State::TxReady,
+                (true, _) => State::TxStreaming,
+            };
+            out.push(Response::Success(summary));
         } else {
+            if let (Some(audit), Some(statement)) = (&self.audit, &mut self.open.statement) {
+                audit.paused(statement);
+            }
             out.push(meta(vec![("has_more", PackValue::Bool(true))]));
         }
         out
     }
 
     pub fn handle(&mut self, req: Request) -> ResponseBatch {
+        if let Request::Pull { extra } | Request::Discard { extra } = &req {
+            self.select(extra);
+        }
         // Retain before PULL: commit or failure may clear Session's own lease.
-        let memory = self.output_memory.clone();
-        let previous_page = self.pull_memory.clone();
+        let memory = self.open.output_memory.clone();
+        let previous_page = self.open.pull_memory.clone();
+        self.settled = false;
         let responses = self.handle_inner(req);
         let pages = std::mem::take(&mut self.response_memory);
         let memory = responses
             .iter()
             .any(|r| matches!(r, Response::Record(_)))
             .then(|| OutputMemory::new((memory, previous_page, pages)));
-        ResponseBatch { responses, memory }
+        ResponseBatch {
+            responses,
+            memory,
+            settled: self.settled,
+        }
     }
 
     /// Bound each transport batch even when the client asks for every remaining row.
@@ -830,26 +1186,79 @@ impl<E: QueryEngine> Session<E> {
         }
     }
 
+    /// The code and message that end this session, if the policy or key file it logged in
+    /// under says something else about it now, or its token expired. Drivers drop the
+    /// connection on both codes and log in again; on `TokenExpired` one that was given a way to
+    /// get tokens gets a new one first.
+    fn login_ended(&mut self) -> Option<(&'static str, &'static str)> {
+        let (AuthMode::Required(policy), Some(login)) = (&self.auth, &mut self.login) else {
+            return None;
+        };
+        if !policy.holds(login) {
+            return Some((
+                "Neo.ClientError.Security.AuthorizationExpired",
+                "the login of this session changed or was removed; log in again",
+            ));
+        }
+        login.token_expired().then_some((
+            "Neo.ClientError.Security.TokenExpired",
+            "the token of this session expired; log in with a new one",
+        ))
+    }
+
     fn handle_inner(&mut self, req: Request) -> Vec<Response> {
         use State::*;
+        if let Some(audit) = &mut self.audit {
+            audit.request();
+            if let (Ready | TxReady | TxStreaming, Request::Run { query, .. }) = (self.state, &req)
+            {
+                audit.run(query, self.engine.describe(query));
+            }
+        }
+        // LOGOFF may end a login that is over: a driver with a new token sends it before LOGON.
+        let ended = match (self.state, &req) {
+            (Defunct, _) | (_, Request::Goodbye | Request::Logoff) => None,
+            _ => self.login_ended(),
+        };
+        if let Some((code, message)) = ended {
+            // The open transaction goes with the login.
+            if let Some(audit) = &mut self.audit {
+                // A statement that came with this request was not looked at.
+                audit.running = None;
+                let login = self.login.as_ref().map(|login| login.id().to_owned());
+                audit.login(login, code, None);
+            }
+            let _ = self.revoke();
+            self.state = Defunct;
+            return vec![Response::Failure {
+                code: code.into(),
+                message: message.into(),
+            }];
+        }
         match (self.state, req) {
             (Defunct, _) => vec![],
             (_, Request::Goodbye) => {
                 self.close();
                 vec![]
             }
-            (Connected, Request::Hello { .. }) => {
+            (Connected, Request::Hello { extra }) => {
                 self.state = Authentication;
+                if let Some(address) = extra.get("routing").and_then(client_address) {
+                    self.address = Some(address);
+                }
+                // The exact release is for who logged in (`dbms.components()`): before that it
+                // only tells a stranger which advisories apply.
+                let hints = match self.auth {
+                    AuthMode::AllowAll => vec![(
+                        "brainwire.version".into(),
+                        PackValue::String(env!("CARGO_PKG_VERSION").into()),
+                    )],
+                    AuthMode::Required(_) => vec![],
+                };
                 vec![meta(vec![
                     ("server", PackValue::String(SERVER_AGENT.into())),
                     ("connection_id", PackValue::String("bw-1".into())),
-                    (
-                        "hints",
-                        PackValue::Map(vec![(
-                            "brainwire.version".into(),
-                            PackValue::String(env!("CARGO_PKG_VERSION").into()),
-                        )]),
-                    ),
+                    ("hints", PackValue::Map(hints)),
                 ])]
             }
             // HELLO is only ever valid right after the handshake (research/
@@ -865,18 +1274,26 @@ impl<E: QueryEngine> Session<E> {
                 self.state = Defunct;
                 vec![invalid("LOGON is only valid in authentication state")]
             }
-            (Ready | Streaming | TxReady | TxStreaming | Failed, Request::Logoff) => {
-                match self.revoke() {
-                    Ok(()) => {
-                        self.state = Authentication;
-                        vec![meta(vec![])]
-                    }
-                    Err(error) => {
-                        self.state = Defunct;
-                        vec![Self::engine_failure(error)]
-                    }
+            (TxReady | TxStreaming, Request::Logoff) => self.fail(invalid(
+                "LOGOFF is not allowed in a transaction: COMMIT or ROLLBACK first",
+            )),
+            (Ready | Streaming | Failed, Request::Logoff) => match self.revoke() {
+                Ok(()) => {
+                    self.state = Authentication;
+                    self.logged_off = true;
+                    vec![meta(vec![])]
                 }
-            }
+                Err(error) => {
+                    self.state = Defunct;
+                    vec![Self::engine_failure(error)]
+                }
+            },
+            // After LOGOFF a pool may still send RESET, and a request that needs an identity
+            // only fails: LOGON is next either way.
+            (Authentication, Request::Reset) if self.logged_off => vec![meta(vec![])],
+            (Authentication, _) if self.logged_off => vec![invalid(
+                "a session that logged off accepts only LOGON, RESET and GOODBYE",
+            )],
             // Anything else while the session has not logged on yet is a
             // protocol violation, and unlike the same violation post-login it
             // is fatal (3.1, 3.5, 6.6): no RESET recovers a connection that
@@ -898,9 +1315,17 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
             (Failed, _) => vec![Response::Ignored],
-            (_, Request::Route) => self.fail(invalid(
-                "routing arrives with the cluster plan; use bolt://",
-            )),
+            (
+                Ready,
+                Request::Route {
+                    routing,
+                    bookmarks,
+                    extra,
+                },
+            ) => match self.route(&routing, &bookmarks, &extra) {
+                Ok(table) => vec![table],
+                Err(response) => self.fail(response),
+            },
             (Ready | TxReady, Request::Telemetry) => vec![meta(vec![])],
             (
                 Ready,
@@ -923,7 +1348,7 @@ impl<E: QueryEngine> Session<E> {
                 vec![meta(vec![])]
             }
             (
-                TxReady,
+                TxReady | TxStreaming,
                 Request::Run {
                     query,
                     params,
@@ -948,6 +1373,9 @@ impl<E: QueryEngine> Session<E> {
             (Streaming | TxStreaming, Request::Discard { extra }) => self.pull(&extra, true),
             (TxReady, Request::Commit) => match self.commit() {
                 Ok(bookmark) => {
+                    if let Some(audit) = &mut self.audit {
+                        audit.ended("commit", "ok");
+                    }
                     self.state = Ready;
                     vec![meta(
                         bookmark
@@ -956,7 +1384,12 @@ impl<E: QueryEngine> Session<E> {
                             .collect(),
                     )]
                 }
-                Err(error) => self.fail(Self::engine_failure(error)),
+                Err(error) => {
+                    if let Some(audit) = &mut self.audit {
+                        audit.ended("commit", &error.code);
+                    }
+                    self.fail(Self::engine_failure(error))
+                }
             },
             (TxReady, Request::Rollback) => match self.cleanup() {
                 Ok(()) => {
@@ -1010,6 +1443,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![],
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1062,6 +1496,7 @@ mod tests {
                     vec![]
                 },
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1300,6 +1735,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 2],
                 memory: Some(OutputMemory::new(MemoryOwner(self.0.clone()))),
+                summary: vec![],
             })
         }
         fn commit(&mut self) -> Result<Option<String>, EngineError> {
@@ -1484,6 +1920,7 @@ mod tests {
         ) -> Result<QueryResult, EngineError> {
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["i".into()],
                 rows: (0..3).map(|i| vec![PackValue::Int(i)]).collect(),
             })
@@ -1501,6 +1938,132 @@ mod tests {
         assert_eq!(r[0], Response::Record(vec![PackValue::Int(1)]));
         assert!(matches!(&r[1], Response::Success(_)));
         assert_eq!(s.state(), State::Ready);
+    }
+
+    fn pull_of(qid: i64, n: i64) -> Request {
+        Request::Pull {
+            extra: PackValue::Map(vec![
+                ("n".into(), PackValue::Int(n)),
+                ("qid".into(), PackValue::Int(qid)),
+            ]),
+        }
+    }
+
+    fn records(batch: ResponseBatch) -> (usize, Option<bool>) {
+        let mut count = 0;
+        let mut more = None;
+        for response in batch {
+            match response {
+                Response::Record(_) => count += 1,
+                Response::Success(meta) => {
+                    more = Some(meta.iter().any(|(name, _)| name == "has_more"))
+                }
+                _ => {}
+            }
+        }
+        (count, more)
+    }
+
+    #[test]
+    fn a_transaction_reads_several_results_by_qid() {
+        let occupied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = ready(DeferredMemory {
+            remaining: 0,
+            page_size: 3,
+            occupied: occupied.clone(),
+            memory: None,
+        });
+        s.handle(Request::Begin { extra: map(&[]) });
+        for qid in 0..3 {
+            let r = s.handle(run("four rows"));
+            assert!(matches!(&r[0], Response::Success(meta)
+                if meta.contains(&("qid".into(), PackValue::Int(qid)))));
+            // One row of the second is read before the third runs.
+            if qid == 1 {
+                assert_eq!(records(s.handle(pull(1))), (1, Some(true)));
+            }
+        }
+        assert!(occupied.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(records(s.handle(pull_of(0, 1))), (1, Some(true)));
+        assert_eq!(records(s.handle(pull_of(1, -1))), (3, Some(false)));
+        assert_eq!(s.state(), State::TxStreaming);
+        // -1 is the last RUN, whatever was read since.
+        assert_eq!(records(s.handle(pull_of(-1, 3))), (3, Some(true)));
+        assert_eq!(records(s.handle(pull_of(0, 2))), (2, Some(true)));
+        assert_eq!(records(s.handle(pull(-1))), (1, Some(false)));
+        assert!(matches!(
+            s.handle(Request::Discard {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))])
+            })[0],
+            Response::Success(_)
+        ));
+        assert_eq!(s.state(), State::TxReady);
+        assert_eq!(occupied.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.handle(Request::Commit);
+        assert_eq!(s.state(), State::Ready);
+        // The next transaction counts from zero again, and a qid that is not open fails.
+        s.handle(Request::Begin { extra: map(&[]) });
+        let r = s.handle(run("four rows"));
+        assert!(matches!(&r[0], Response::Success(meta)
+            if meta.contains(&("qid".into(), PackValue::Int(0)))));
+        assert!(
+            matches!(&s.handle(pull_of(1, -1))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn open_results_are_bounded_and_a_failure_drops_them() {
+        let mut s = ready(ThreeRows);
+        s.handle(Request::Begin { extra: map(&[]) });
+        for _ in 0..MAX_OPEN_RESULTS {
+            assert!(matches!(s.handle(run("x"))[0], Response::Success(_)));
+        }
+        assert!(
+            matches!(&s.handle(run("x"))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert!(s.others.is_empty() && s.open.rows.is_empty());
+        s.handle(Request::Reset);
+        assert_eq!(s.state(), State::Ready);
+    }
+
+    #[test]
+    fn only_a_bookmark_this_server_may_have_given_is_taken() {
+        let list = |items: &[&str]| {
+            let items = items.iter().map(|b| PackValue::String((*b).into()));
+            PackValue::List(items.collect())
+        };
+        for (bookmarks, taken) in [
+            (list(&[]), true),
+            (list(&["brainwire:default:12", "brainwire:a:b:0"]), true),
+            (list(&["brainwire:default:12", "garbage"]), false),
+            (list(&["FB:kcwQAAAAAAAAAACQ"]), false),
+            (list(&["brainwire::1"]), false),
+            (list(&["brainwire:default:-1"]), false),
+            (PackValue::String("brainwire:default:12".into()), false),
+        ] {
+            let extra = || PackValue::Map(vec![("bookmarks".into(), bookmarks.clone())]);
+            for request in [
+                Request::Begin { extra: extra() },
+                Request::Run {
+                    query: "RETURN 1".into(),
+                    params: map(&[]),
+                    extra: extra(),
+                },
+                Request::Route {
+                    routing: map(&[]),
+                    bookmarks: bookmarks.clone(),
+                    extra: map(&[]),
+                },
+            ] {
+                let answer = ready(StubEngine).handle(request);
+                let refused = matches!(&answer[0], Response::Failure { code, .. }
+                    if code == "Neo.ClientError.Transaction.InvalidBookmark");
+                assert_eq!(refused, !taken, "{bookmarks:?}: {answer:?}");
+            }
+        }
     }
 
     #[test]
@@ -1623,14 +2186,79 @@ mod tests {
         assert_eq!(s.state(), State::TxReady);
     }
 
+    fn route(address: Option<&str>, db: Option<&str>) -> Request {
+        let text = |key: &str, value: Option<&str>| {
+            PackValue::Map(
+                value
+                    .map(|value| (key.into(), PackValue::String(value.into())))
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        Request::Route {
+            routing: text("address", address),
+            bookmarks: PackValue::List(vec![]),
+            extra: text("db", db),
+        }
+    }
+
     #[test]
-    fn route_is_refused_with_a_failure() {
+    fn route_names_this_server_for_every_role() {
         let mut s = ready(StubEngine);
-        let r = s.handle(Request::Route);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        for (asked, answered) in [
+            (Some("db.example:7687"), "db.example:7687"),
+            (Some("[::1]:7687"), "[::1]:7687"),
+            (None, "10.0.0.1:7687"),
+            (Some("no port"), "10.0.0.1:7687"),
+            (Some("evil:1\r\nhost"), "10.0.0.1:7687"),
+        ] {
+            let r = s.handle(route(asked, Some("sales")));
+            let Response::Success(fields) = &r[0] else {
+                panic!("{:?}", r[0]);
+            };
+            let (name, table) = &fields[0];
+            assert_eq!(name, "rt");
+            assert_eq!(table.get("ttl"), Some(&PackValue::Int(300)));
+            assert_eq!(table.get("db"), Some(&PackValue::String("sales".into())));
+            let Some(PackValue::List(servers)) = table.get("servers") else {
+                panic!("{table:?}");
+            };
+            let roles: Vec<_> = servers.iter().map(|server| server.get("role")).collect();
+            for role in ["WRITE", "READ", "ROUTE"] {
+                assert!(roles.contains(&Some(&PackValue::String(role.into()))));
+            }
+            for server in servers {
+                let address = PackValue::String(answered.into());
+                assert_eq!(
+                    server.get("addresses"),
+                    Some(&PackValue::List(vec![address]))
+                );
+            }
+            assert_eq!(s.state(), State::Ready);
+        }
+        // Not a request of an open transaction.
+        s.handle(Request::Begin { extra: map(&[]) });
         assert!(
-            matches!(&r[0], Response::Failure { code, .. } if code == "Neo.ClientError.Request.Invalid")
+            matches!(&s.handle(route(None, None))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
         );
-        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn hello_says_the_address_and_route_repeats_it() {
+        let mut s = Session::new(StubEngine, AuthMode::AllowAll);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        let routing = PackValue::Map(vec![(
+            "address".into(),
+            PackValue::String("proxy:9000".into()),
+        )]);
+        s.handle(Request::Hello {
+            extra: PackValue::Map(vec![("routing".into(), routing)]),
+        });
+        s.handle(Request::Logon { auth: map(&[]) });
+        let r = s.handle(route(None, None));
+        assert!(format!("{:?}", r[0]).contains("proxy:9000"));
     }
 
     #[test]
@@ -1770,6 +2398,7 @@ mod protected_tests {
             self.0.lock().unwrap().events.push("run");
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 3],
             })
@@ -1811,6 +2440,146 @@ mod protected_tests {
             params: empty(),
             extra: empty(),
         }
+    }
+
+    #[test]
+    fn a_replaced_policy_ends_the_sessions_whose_login_changed_and_no_other() {
+        const DIGEST: &str = "a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e";
+        let parse = |entries: &str| {
+            AuthPolicy::from_json(format!(r#"{{"principals":[{entries}]}}"#).as_bytes()).unwrap()
+        };
+        let reader = |digest: &str, access: &str| {
+            format!(
+                r#"{{"id":"reader","token_sha256":"{digest}","graphs":{{"tickets":"{access}"}},"instance_admin":false}}"#
+            )
+        };
+        let other = format!(
+            r#"{{"id":"other","token_sha256":"{}","graphs":{{"*":"read"}},"instance_admin":false}}"#,
+            "0".repeat(64)
+        );
+        let same = reader(DIGEST, "read");
+        let policy = Arc::new(parse(&same));
+        let (mut session, trace) = session(AuthMode::Required(policy.clone()));
+        login(&mut session);
+        session.handle(Request::Begin { extra: empty() });
+        // Someone else's login arrives: the open transaction goes on.
+        policy.replace(parse(&format!("{same},{other}")));
+        assert!(matches!(session.handle(run())[0], Response::Success(_)));
+        for changed in [
+            reader(DIGEST, "write"),
+            reader(&"1".repeat(64), "read"),
+            other.clone(),
+        ] {
+            policy.replace(parse(&same));
+            let (mut session, trace) = self::session(AuthMode::Required(policy.clone()));
+            login(&mut session);
+            session.handle(Request::Begin { extra: empty() });
+            session.handle(run());
+            policy.replace(parse(&changed));
+            // Not even the rows already made are given out, and nothing is committed.
+            let answer = session.handle(Request::Pull { extra: empty() });
+            assert!(
+                matches!(&answer[..], [Response::Failure { code, .. }]
+                    if code == "Neo.ClientError.Security.AuthorizationExpired"),
+                "{changed}"
+            );
+            assert_eq!(session.state(), State::Defunct);
+            assert!(session.handle(Request::Commit).is_empty());
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            assert!(trace.events.contains(&"abort") && !trace.events.contains(&"commit"));
+        }
+        assert!(!trace.lock().unwrap().events.contains(&"abort"));
+        // A logged-off session has no login to lose; its next LOGON meets the policy in force.
+        policy.replace(parse(&same));
+        let (mut session, _) = self::session(AuthMode::Required(policy.clone()));
+        login(&mut session);
+        session.handle(Request::Logoff);
+        policy.replace(parse(&other));
+        assert!(matches!(
+            session.handle(Request::Reset)[0],
+            Response::Success(_)
+        ));
+        assert!(
+            matches!(&session.handle(Request::Logon { auth: credentials() })[0],
+            Response::Failure { code, .. } if code == "Neo.ClientError.Security.Unauthorized")
+        );
+    }
+
+    fn token_policy(keys: crate::jwt::Keys) -> Arc<AuthPolicy> {
+        let policy = AuthPolicy::from_json(br#"{"principals":[{"id":"alice","jwt_subject":"u-1","graphs":{"tickets":"read"},"instance_admin":false}]}"#);
+        Arc::new(
+            policy
+                .unwrap()
+                .accept_tokens(crate::jwt::tests::rules(), keys),
+        )
+    }
+    fn logon_with(token: &str) -> Request {
+        let text = |name: &str, value: &str| (name.into(), PackValue::String(value.into()));
+        Request::Logon {
+            auth: PackValue::Map(vec![text("scheme", "bearer"), text("credentials", token)]),
+        }
+    }
+
+    #[test]
+    fn a_session_ends_with_its_token_or_the_key_that_signed_it() {
+        use crate::jwt::tests::{claims, Provider};
+        let provider = Provider::new();
+        // Year 2255: this test only moves the expiry of the session.
+        let token = provider.token("ES256", &claims("u-1", 9_000_000_000));
+        for (key_removed, code) in [
+            (true, "Neo.ClientError.Security.AuthorizationExpired"),
+            (false, "Neo.ClientError.Security.TokenExpired"),
+        ] {
+            let policy = token_policy(provider.keys(&["ES256", "EdDSA"]));
+            let (mut session, trace) = session(AuthMode::Required(policy.clone()));
+            let answer = session.handle(logon_with(&token));
+            assert!(matches!(answer[0], Response::Success(_)));
+            session.handle(Request::Begin { extra: empty() });
+            // The other key goes and comes: this session has nothing to do with it.
+            policy.replace_keys(provider.keys(&["ES256"]));
+            assert!(matches!(session.handle(run())[0], Response::Success(_)));
+            if key_removed {
+                // Another key under the same name is another key.
+                policy.replace_keys(Provider::new().keys(&["ES256", "EdDSA"]));
+            } else {
+                session.login.as_mut().unwrap().expire();
+            }
+            let answer = session.handle(Request::Pull { extra: empty() });
+            assert!(matches!(&answer[..], [Response::Failure { code: told, .. }] if told == code));
+            assert_eq!(session.state(), State::Defunct);
+            assert!(session.handle(Request::Commit).is_empty());
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            assert!(trace.events.contains(&"abort") && !trace.events.contains(&"commit"));
+        }
+    }
+
+    #[test]
+    fn an_expired_session_may_log_off_and_log_on_with_a_new_token() {
+        use crate::jwt::tests::{claims, Provider};
+        let provider = Provider::new();
+        let token = provider.token("EdDSA", &claims("u-1", 9_000_000_000));
+        let policy = token_policy(provider.keys(&["EdDSA"]));
+        let (mut session, trace) = session(AuthMode::Required(policy));
+        session.handle(logon_with(&token));
+        session.login.as_mut().unwrap().expire();
+        assert!(matches!(
+            session.handle(Request::Logoff)[0],
+            Response::Success(_)
+        ));
+        assert!(matches!(session.handle(run())[0], Response::Failure { .. }));
+        assert!(!trace.lock().unwrap().events.contains(&"run"));
+        session.handle(logon_with(&token));
+        assert!(matches!(session.handle(run())[0], Response::Success(_)));
+        // An expired token gets no new session, and the client is not told why.
+        session.handle(Request::Reset);
+        session.handle(Request::Logoff);
+        let old = provider.token("EdDSA", &claims("u-1", 1));
+        let answer = session.handle(logon_with(&old));
+        assert!(matches!(&answer[0], Response::Failure { code, message }
+                if code == "Neo.ClientError.Security.Unauthorized" && message == "authentication failed"));
+        assert_eq!(session.state(), State::Defunct);
     }
 
     #[test]
@@ -1900,6 +2669,15 @@ mod protected_tests {
                 s.handle(Request::Begin { extra: empty() });
             }
             s.handle(run());
+            if explicit {
+                assert!(matches!(
+                    s.handle(Request::Logoff)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(s.state(), State::Failed);
+                assert_eq!(t.lock().unwrap().events.last(), Some(&"abort"));
+                s.handle(Request::Reset);
+            }
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
             let trace = t.lock().unwrap();
@@ -1908,7 +2686,7 @@ mod protected_tests {
             assert!(!trace.events.contains(&"commit"));
             drop(trace);
             login(&mut s);
-            assert!(s.rows.is_empty());
+            assert!(s.open.rows.is_empty());
         }
     }
     #[test]
@@ -1916,7 +2694,7 @@ mod protected_tests {
         for mode in [required(), AuthMode::AllowAll] {
             let (mut s, t) = session(mode);
             login(&mut s);
-            s.handle(Request::Route);
+            s.handle(Request::Commit);
             assert_eq!(s.state(), State::Failed);
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
@@ -1924,11 +2702,16 @@ mod protected_tests {
                 t.lock().unwrap().access.last(),
                 Some(&AccessContext::Unauthenticated)
             );
-            assert!(matches!(
-                s.handle(Request::Reset)[0],
-                Response::Failure { .. }
-            ));
-            assert_eq!(s.state(), State::Defunct);
+            // RESET is accepted and gives nothing back; a query fails before the engine sees it.
+            for request in [Request::Reset, run(), Request::Reset] {
+                let reset = request == Request::Reset;
+                let answer = s.handle(request);
+                assert_eq!(matches!(answer[0], Response::Success(_)), reset);
+                assert_eq!(s.state(), State::Authentication);
+            }
+            assert!(!t.lock().unwrap().events.contains(&"begin"));
+            login(&mut s);
+            assert_eq!(s.state(), State::Ready);
         }
     }
     #[test]
@@ -1938,7 +2721,7 @@ mod protected_tests {
             login(&mut s);
             s.handle(run());
             if failed {
-                s.handle(Request::Route);
+                s.handle(Request::Commit);
             }
             assert!(matches!(
                 s.handle(Request::Logon {
@@ -1973,9 +2756,11 @@ mod protected_tests {
     #[test]
     fn hello_credentials_do_not_authenticate_and_unsupported_engines_fail_closed() {
         let mut s = Session::new(StubEngine, required());
-        s.handle(Request::Hello {
+        let hello = s.handle(Request::Hello {
             extra: credentials(),
         });
+        // Nor does it tell a stranger the exact release.
+        assert!(!format!("{hello:?}").contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(s.state(), State::Authentication);
         assert!(matches!(s.handle(run())[0], Response::Failure { .. }));
         let mut s = Session::new(StubEngine, required());
@@ -2006,18 +2791,24 @@ mod protected_tests {
         }
     }
     #[test]
-    fn logoff_ready_and_tx_ready_revoke_without_committing() {
+    fn logoff_revokes_when_ready_and_is_refused_in_a_transaction() {
         for explicit in [false, true] {
             let (mut s, t) = session(required());
             login(&mut s);
             if explicit {
                 s.handle(Request::Begin { extra: empty() });
             }
-            assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
-            assert_eq!(s.state(), State::Authentication);
+            let refused = matches!(s.handle(Request::Logoff)[0], Response::Failure { .. });
+            assert_eq!(refused, explicit);
             let trace = t.lock().unwrap();
-            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
             assert!(!trace.events.contains(&"commit"));
+            if explicit {
+                assert_eq!(trace.events.last(), Some(&"abort"));
+                assert_eq!(s.state(), State::Failed);
+            } else {
+                assert_eq!(s.state(), State::Authentication);
+                assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            }
         }
     }
 
@@ -2155,6 +2946,62 @@ mod delegated_visibility_tests {
             )]),
         ] {
             assert!(delegated_visibility(&extra(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_delegated_property_scope_is_parsed_and_validated() {
+        let text = |s: &str| PackValue::String(s.into());
+        let tables =
+            |t: PackValue| PackValue::Map(vec![("tables".into(), PackValue::List(vec![t]))]);
+        let scoped = |rules| {
+            extra(PackValue::Map(vec![
+                ("allow_all".into(), PackValue::Bool(true)),
+                ("deny_all".into(), PackValue::Bool(false)),
+                ("principals".into(), PackValue::List(vec![])),
+                ("open_connectors".into(), PackValue::List(vec![])),
+                ("entry_strict".into(), PackValue::Bool(false)),
+                ("allowed_connectors".into(), PackValue::Null),
+                ("knowledge_grants".into(), PackValue::Null),
+                ("table_scope".into(), PackValue::Null),
+                (
+                    "denied_tables".into(),
+                    PackValue::List(vec![text("crm.clients")]),
+                ),
+                ("property_scope".into(), rules),
+            ]))
+        };
+        let written = PackValue::Map(vec![("writer".into(), text("title_from"))]);
+        let policy = delegated_visibility(&scoped(PackValue::Map(vec![
+            ("city".into(), tables(text("crm.clients"))),
+            ("title".into(), written.clone()),
+        ])))
+        .unwrap()
+        .unwrap();
+        assert_eq!(policy.denied_tables, ["crm.clients"]);
+        let rules = policy.property_rules().unwrap();
+        assert!(rules.rule("city").is_some() && rules.rule("title").is_some());
+        assert!(delegated_visibility(&scoped(PackValue::Null)).is_ok());
+        for bad in [
+            PackValue::List(vec![]),
+            PackValue::Map(vec![("city".into(), PackValue::Null)]),
+            PackValue::Map(vec![("city".into(), PackValue::Map(vec![]))]),
+            PackValue::Map(vec![("city".into(), tables(PackValue::Int(1)))]),
+            PackValue::Map(vec![("city".into(), tables(text("")))]),
+            PackValue::Map(vec![("entity_id".into(), written.clone())]),
+            PackValue::Map(vec![
+                ("city".into(), tables(text("crm.clients"))),
+                ("city".into(), written.clone()),
+            ]),
+            PackValue::Map(vec![(
+                "city".into(),
+                PackValue::Map(vec![
+                    ("writer".into(), text("a")),
+                    ("writer".into(), text("b")),
+                ]),
+            )]),
+        ] {
+            assert!(delegated_visibility(&scoped(bad)).is_err());
         }
     }
 

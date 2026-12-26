@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use brainwire_core::acl::NodeAcl;
+use brainwire_core::acl::{canonical_table, ElementTables, NodeAcl, ReadVisibility, TableScope};
 use brainwire_core::value::Value;
 use serde::{Deserialize, Serialize};
 
@@ -864,6 +864,69 @@ fn check_columns(cols: &[String]) -> Result<(), MappingError> {
 }
 
 impl VirtualMapping {
+    /// `policy` with its `denied_tables` and `property_scope` settled for this mapping, as the
+    /// SQL judges neither: the denied tables join the table axis, and the property rules go once
+    /// they hide nothing of any element the reader may see. That takes elements that name their
+    /// tables (a constant `sources`), so that one answer holds for every row. `None` where the
+    /// two could differ from a stored graph's answer: the caller refuses the reader.
+    pub fn settled(&self, policy: &ReadVisibility) -> Option<ReadVisibility> {
+        let mut out = policy.clone();
+        out.property_scope = None;
+        let denied = std::mem::take(&mut out.denied_tables);
+        if !denied.is_empty() {
+            let scope = out.table_scope.take().filter(TableScope::engaged);
+            let mut scope = scope.unwrap_or_default();
+            if scope.allow {
+                let denied: BTreeSet<String> = denied.iter().map(|t| canonical_table(t)).collect();
+                scope
+                    .names
+                    .retain(|t| !denied.contains(&canonical_table(t)));
+            } else {
+                scope.names.extend(denied.iter().cloned());
+            }
+            out.table_scope = Some(scope);
+        }
+        let rules = policy.property_rules();
+        let settles = |tables: Option<&[String]>, names: Vec<&String>| {
+            let rule = |name: &str| rules.and_then(|r| r.rule(name));
+            if denied.is_empty() && names.iter().all(|p| rule(p).is_none()) {
+                return true;
+            }
+            let Some(tables) = tables else {
+                return false;
+            };
+            let reads = policy.reads_tables(tables);
+            if out.reads_tables(tables) != reads {
+                return false;
+            }
+            let wrote = ElementTables::new(tables);
+            // A property is written by the element's own tables: they stand for the writer it
+            // would record, unless it maps a column of that name.
+            let by_readable = |writer: &String| {
+                !names.contains(&writer) && tables.iter().all(|t| policy.reads_writer(Some(t)))
+            };
+            !reads
+                || names
+                    .iter()
+                    .filter_map(|p| rule(p))
+                    .all(|r| !r.hidden_by(&wrote) && r.writer.as_ref().is_none_or(by_readable))
+        };
+        let nodes = self.nodes.iter().all(|n| {
+            // An undeclared key column is a property as well.
+            let names = n.properties.keys().chain(&n.key).collect();
+            match n.acl.as_ref().and_then(|a| a.sources.as_ref()) {
+                Some(AclField::Column(_)) => settles(None, names),
+                Some(AclField::Const(c)) => settles(Some(&c.value), names),
+                None => settles(Some(&[]), names),
+            }
+        });
+        let edges = self.edges.iter().all(|e| {
+            let names = e.properties.keys().chain(&e.key).collect();
+            settles(e.sources.as_deref(), names)
+        });
+        (nodes && edges).then_some(out)
+    }
+
     pub fn from_json(text: &str) -> Result<Self, MappingError> {
         let m: Self = serde_json::from_str(text).map_err(|e| MappingError(e.to_string()))?;
         m.validate()?;
@@ -1057,6 +1120,7 @@ fn to_json(v: &Value) -> serde_json::Value {
             serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, Into::into)
         }
         Value::Str(s) => s.as_str().into(),
+        Value::Bytes(b) => b.as_slice().into(),
         Value::List(l) => l.iter().map(to_json).collect(),
         Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect(),
         Value::Temporal(t) => t.to_string().into(),
@@ -1562,5 +1626,83 @@ mod tests {
         assert!(m(&dbx("crm.orders"), "o").is_ok());
         let e = m(&unity("orders"), "o").unwrap_err().to_string();
         assert!(e.contains("schema.table"), "{e}");
+    }
+
+    /// Which readers with `denied_tables` or `property_scope` a mapping can answer, and the
+    /// table axis they are left with.
+    #[test]
+    fn property_rules_settle_only_when_no_visible_property_is_hidden() {
+        let mapping = |sources: &str, edge: &str| {
+            VirtualMapping::from_json(&format!(
+                r#"{{"version":"1","source":{{"kind":"duckdb","path":"x"}},"governed":true,
+                "nodes":[{{"label":"A","table":"t","key":["id"],"properties":{{"name":"name"}},
+                          "acl":{{"allow":"acl"{sources}}}}}],
+                "edges":[{{"type":"R","table":"r","key":["rid"],"properties":{{"at":"at"}}{edge},
+                          "source":{{"label":"A","columns":["a"]}},
+                          "target":{{"label":"A","columns":["b"]}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let one = r#","sources":{"const":["crm.a"]}"#;
+        let two = r#","sources":{"const":["crm.a","hr.b"]}"#;
+        let column = r#","sources":"tables""#;
+        let edge = r#","sources":["crm.r"]"#;
+        let scope = |names: &str, allow: bool| {
+            format!(r#""table_scope":{{"names":[{names}],"allow":{allow}}}"#)
+        };
+        let settled = |sources: &str, edge: &str, policy: &str| {
+            let policy: ReadVisibility = serde_json::from_str(&format!("{{{policy}}}")).unwrap();
+            let out = mapping(sources, edge).settled(&policy)?;
+            assert!(!out.needs_recorded_writers());
+            let scope = out.table_scope.unwrap_or_default();
+            Some((scope.names, scope.allow))
+        };
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // The blocked table hides its whole element, so its property rules say nothing more.
+        let rule = r#""property_scope":{"name":{"tables":["CRM/A"]}}"#;
+        let blocked = format!("{},{rule}", scope(r#""crm.a""#, false));
+        assert_eq!(
+            settled(one, edge, &blocked),
+            Some((names(&["crm.a"]), false))
+        );
+        // On an element that stays visible the rule would hide a property.
+        assert_eq!(settled(one, edge, rule), None);
+        assert_eq!(settled(two, edge, &blocked), None);
+        assert_eq!(settled(column, edge, &blocked), None);
+        assert_eq!(settled("", edge, rule), None);
+        let on_edge = r#""property_scope":{"at":{"tables":["hr.b"]}}"#;
+        assert_eq!(settled(one, edge, on_edge), Some((vec![], false)));
+        assert_eq!(settled(one, "", on_edge), None);
+        // A key column is a property too.
+        let on_key = r#""property_scope":{"rid":{"tables":["crm.r"]}}"#;
+        assert_eq!(settled(one, edge, on_key), None);
+
+        // A writer is one of the element's own tables, unless a column names it.
+        let writer = |by: &str| format!(r#""property_scope":{{"name":{{"writer":"{by}"}}}}"#);
+        let elsewhere = scope(r#""hr.x""#, false);
+        let policy = format!("{elsewhere},{}", writer("from"));
+        assert!(settled(one, edge, &policy).is_some());
+        let policy = format!("{elsewhere},{}", writer("id"));
+        assert_eq!(settled(one, edge, &policy), None);
+        let policy = format!("{},{}", scope(r#""hr.b""#, false), writer("from"));
+        assert_eq!(settled(two, edge, &policy), None);
+
+        // Denied tables join the axis: added to a block list, taken from an allow list.
+        let denied = r#""denied_tables":["Crm.A"]"#;
+        assert_eq!(settled(one, edge, denied), Some((names(&["Crm.A"]), false)));
+        let policy = format!("{},{denied}", scope(r#""crm.a","crm.r""#, true));
+        assert_eq!(settled(one, edge, &policy), Some((names(&["crm.r"]), true)));
+        let policy = format!("{},{denied}", scope(r#""hr.x""#, false));
+        assert_eq!(
+            settled(one, edge, &policy),
+            Some((names(&["hr.x", "Crm.A"]), false))
+        );
+        // One denied table of two hides the element; the axis alone would show it.
+        assert_eq!(settled(two, edge, denied), None);
+        assert_eq!(settled(column, edge, denied), None);
+        assert_eq!(settled(one, "", denied), None);
+        // A label that names no table is hidden whole, as a stored node without tables.
+        assert_eq!(settled("", edge, denied), Some((names(&["Crm.A"]), false)));
     }
 }

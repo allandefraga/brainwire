@@ -913,8 +913,8 @@ DISCOVERY = [
     ("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType", {}, None),
     ("CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey <> 'entity_id' RETURN propertyKey", {}, None),
     ("CALL db.propertyKeys()", {}, None),
-    ("CALL db.labels(1) YIELD label RETURN label", {}, "Neo.ClientError.Statement.SemanticError"),
-    ("CALL db.labels() YIELD nope RETURN nope", {}, "Neo.ClientError.Statement.SemanticError"),
+    ("CALL db.labels(1) YIELD label RETURN label", {}, "Neo.ClientError.Statement.SyntaxError"),
+    ("CALL db.labels() YIELD nope RETURN nope", {}, "Neo.ClientError.Statement.SyntaxError"),
 ]
 
 
@@ -942,7 +942,8 @@ def scrub_rows(rows, stored):
     if is_error(rows):
         return rows
     rows = [tuple(scrub(v, stored) for v in row) for row in rows]
-    return [r for r in rows if not (stored and r == ("edge_key",))]
+    # A virtual graph refuses the policy fields that hide by table, so only a stored one names them.
+    return [r for r in rows if not (stored and (r == ("edge_key",) or r[:1] == ("Read visibility",)))]
 
 
 def judge_discovery(code, actual, expected):

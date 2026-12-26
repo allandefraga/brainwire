@@ -10,6 +10,7 @@ mod falkor;
 mod fulltext;
 mod knowledge;
 mod schema;
+mod vector;
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -38,18 +39,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         // Byte-compatible with clients built before full-text: new columns and
         // full-text rows go to `db.showIndexes` only.
         "db.indexes" => Ok(&["label", "property", "state", "name", "entityType"]),
-        "db.showIndexes" => Ok(&[
-            "name",
-            "state",
-            "entityType",
-            "labelsOrTypes",
-            "properties",
-            "type",
-            "populationPercent",
-            "options",
-            "documents",
-            "truncatedDocuments",
-        ]),
+        "db.showIndexes" => Ok(crate::procnames::SHOW_INDEXES),
         "db.index.fulltext.listAvailableAnalyzers" => Ok(&["analyzer", "description", "stopwords"]),
         "db.labels" => Ok(&["label"]),
         "db.relationshipTypes" => Ok(&["relationshipType"]),
@@ -107,7 +97,13 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "db.index.fulltext.createRelationshipIndex" | "db.index.fulltext.queryRelationships" => Err(
             ExecError::Unsupported("full-text indexes on relationships are not supported".into()),
         ),
-        _ => Err(ExecError::Unsupported(format!("unknown procedure {name}"))),
+        "db.index.vector.createNodeIndex" => Err(ExecError::Unsupported(
+            "db.index.vector.createNodeIndex is not supported; use CREATE VECTOR INDEX <name> FOR (n:Label) ON (n.property) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}".into(),
+        )),
+        "db.index.vector.queryRelationships" => Err(ExecError::Unsupported(
+            "vector indexes on relationships are not supported".into(),
+        )),
+        _ => Err(ExecError::unknown_procedure(name)),
     }
 }
 
@@ -137,7 +133,7 @@ fn fulltext_analyzer(options: Option<&Value>) -> Result<Analyzer, ExecError> {
                 ("fulltext.analyzer", Value::Str(name)) => {
                     analyzer = Analyzer::from_name(name).ok_or_else(|| {
                         semantic(format!(
-                            "unknown full-text analyzer {name}; available: standard-folding, standard-no-stop-words"
+                            "unknown full-text analyzer {name}; available: standard-folding, standard-no-stop-words, standard-emoji"
                         ))
                     })?;
                 }
@@ -285,6 +281,23 @@ fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, 
     })
 }
 
+/// The kind of index `SHOW FULLTEXT INDEXES` and the like ask for, which the parser passes as
+/// the only argument.
+fn index_kind(args: &[Expr]) -> Result<Option<&str>, ExecError> {
+    match args {
+        [] => Ok(None),
+        [Expr::Literal(Value::Str(kind))] if ["RANGE", "FULLTEXT", "VECTOR"].contains(&&**kind) => {
+            Ok(Some(kind))
+        }
+        _ => Err(semantic("db.showIndexes takes no arguments").at_compile_time()),
+    }
+}
+
+/// Whether `arg` has a variable: it has its value, and its type, only for a row.
+fn reads_row(arg: &Expr) -> bool {
+    arg.any(&|e| matches!(e, Expr::Var(_)))
+}
+
 pub(super) fn validate(
     name: &str,
     args: &[Expr],
@@ -303,7 +316,7 @@ pub(super) fn validate(
         ));
     }
     if crate::procnames::is_falkor(name) {
-        falkor::validate(name, args)?;
+        falkor::validate(name, args, ctx)?;
     } else if name == "db.setNodeAcl" {
         acl_options(args, ctx)?;
     } else if name == "db.setNodeAcls" {
@@ -318,10 +331,11 @@ pub(super) fn validate(
                 "db.assertNodeState requires a label, entity ID and expected map",
             ));
         }
+    } else if name == "db.showIndexes" {
+        index_kind(args)?;
     } else if matches!(
         name,
         "db.indexes"
-            | "db.showIndexes"
             | "db.index.fulltext.listAvailableAnalyzers"
             | "db.memory"
             | "db.storage"
@@ -334,25 +348,28 @@ pub(super) fn validate(
             | "dbms.components"
     ) {
         if !args.is_empty() {
-            return Err(semantic(format!("{name} takes no arguments")));
+            return Err(semantic(format!("{name} takes no arguments")).at_compile_time());
         }
     } else if name == "knowledge.rank" {
         knowledge::options(args, ctx)?;
     } else if name == fulltext::NAME {
-        fulltext::prepare(args, ctx)?;
+        // One that needs a row is checked when it runs.
+        if !(2..=3).contains(&args.len()) || !args.iter().any(reads_row) {
+            fulltext::prepare(args, ctx)?;
+        }
     } else {
         options(name, args, ctx)?;
     }
     let mut aliases = BTreeSet::new();
     for item in yields {
         if !available.contains(&item.field.as_str()) {
-            return Err(semantic(format!(
-                "unknown YIELD field {} for {name}",
-                item.field
-            )));
+            return Err(
+                semantic(format!("unknown YIELD field {} for {name}", item.field))
+                    .at_compile_time(),
+            );
         }
         if !aliases.insert(&item.alias) {
-            return Err(semantic(format!("duplicate YIELD alias {}", item.alias)));
+            return Err(semantic(format!("duplicate YIELD alias {}", item.alias)).at_compile_time());
         }
     }
     Ok(())
@@ -394,10 +411,10 @@ pub(super) fn node_state_arguments(
         }
         if !matches!(
             value,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_)
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Temporal(_)
         ) {
             return Err(semantic(
-                "db.assertNodeState expected fields must be null, booleans, integers or strings",
+                "db.assertNodeState expected fields must be null, booleans, integers, strings, dates, times or durations",
             ));
         }
     }
@@ -655,6 +672,7 @@ pub(super) fn prepare_node_acl(
 fn projection_error(error: ProjectionError) -> ExecError {
     match error {
         ProjectionError::Store(error) => error.into(),
+        ProjectionError::Graph(error) => error.into(),
         ProjectionError::Interrupted => ExecError::TimedOut,
         ProjectionError::MemoryLimit { limit, attempted } => {
             ExecError::MemoryLimit { limit, attempted }
@@ -682,6 +700,17 @@ pub(super) fn run_in_row(
 ) -> Result<Vec<Bindings>, ExecError> {
     if crate::procnames::is_falkor(name) {
         falkor::run(name, args, yields, ctx, row)
+    } else if name == fulltext::NAME {
+        let values = args.iter().map(|arg| {
+            let value = super::eval::eval(arg, row, ctx)?.into_value()?;
+            Ok(Expr::Literal(value))
+        });
+        run(
+            name,
+            &values.collect::<Result<Vec<_>, ExecError>>()?,
+            yields,
+            ctx,
+        )
     } else {
         run(name, args, yields, ctx)
     }
@@ -712,20 +741,31 @@ pub(super) fn run(
         return Ok(vec![bind(schema::values(ctx, yields.len())?)?]);
     }
     if name == "dbms.components" {
-        return Ok(vec![bind(vec![
-            value(Value::Str("Brainwire".into())),
-            value(Value::List(vec![Value::Str(
-                env!("CARGO_PKG_VERSION").into(),
-            )])),
-            value(Value::Str("community".into())),
-        ])?]);
+        let row = |name: &str, versions: &[&str]| {
+            let versions = versions.iter().map(|v| Value::Str((*v).into())).collect();
+            bind(vec![
+                value(Value::Str(name.into())),
+                value(Value::List(versions)),
+                value(Value::Str("community".into())),
+            ])
+        };
+        let mut rows = vec![row("Brainwire", &[env!("CARGO_PKG_VERSION")])?];
+        // What a client may send in a read visibility beyond the first fields. A purely
+        // virtual graph refuses them.
+        if ctx.catalog.virtual_source.is_none() {
+            rows.push(row(
+                "Read visibility",
+                &brainwire_core::acl::POLICY_FEATURES,
+            )?);
+        }
+        return Ok(rows);
     }
     if matches!(
         name,
         "db.labels" | "db.relationshipTypes" | "db.propertyKeys"
     ) {
         let mut names = BTreeSet::new();
-        let visible = visible_schema(ctx)?;
+        let visible = visible_schema(ctx, name != "db.labels")?;
         match name {
             "db.labels" => {
                 // A label whose every table the reader's table scope blocks is not listed.
@@ -876,11 +916,18 @@ pub(super) fn run(
             entity: &'a str,
             kind: &'a str,
             percent: Option<f64>,
+            options: BTreeMap<String, Value>,
             fulltext: Option<(
                 &'a brainwire_core::schema::FulltextIndex,
                 Option<(u64, u64)>,
             )>,
         }
+        let only = index_kind(args)?;
+        // An index names its label and property: one of a label the reader may not know of is
+        // left out, as `db.labels` leaves out the label.
+        let edges = ctx.catalog.edge_types.iter();
+        let visible = visible_schema(ctx, edges.clone().any(|ty| !ty.property_indexes.is_empty()))?;
+        let knows = |ty| visible.as_ref().is_none_or(|v| v.nodes.contains(&ty));
         let bind_index = |i: Index| {
             if name == "db.showIndexes" {
                 let (properties, options, documents, truncated) = match i.fulltext {
@@ -896,7 +943,7 @@ pub(super) fn run(
                     ),
                     None => (
                         vec![Value::Str(i.property.into())],
-                        Value::Map(BTreeMap::new()),
+                        Value::Map(i.options),
                         None,
                         None,
                     ),
@@ -938,12 +985,21 @@ pub(super) fn run(
                 "declared_only"
             }
         };
+        // How far a build is counts hidden nodes too: a reader gets null.
+        let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+        let progress = |p: u8| (p == 100 || !restricted).then(|| f64::from(p));
         let percent = |state: &str| (state != "populating").then_some(100.0);
         let mut rows = Vec::new();
-        for ty in &ctx.catalog.node_types {
+        let mut add = |i: Index| {
+            if only.is_none_or(|kind| kind == i.kind) {
+                rows.push(bind_index(i)?);
+            }
+            Ok::<_, ExecError>(())
+        };
+        for ty in ctx.catalog.node_types.iter().filter(|ty| knows(ty.id)) {
             for field in &ty.indexed {
                 let st = state(ty, field);
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.label,
                     property: field,
                     state: st,
@@ -951,11 +1007,16 @@ pub(super) fn run(
                     entity: "node",
                     kind: "RANGE",
                     percent: percent(st),
+                    options: BTreeMap::new(),
                     fulltext: None,
-                })?);
+                })?;
             }
         }
-        for ty in &ctx.catalog.edge_types {
+        for ty in edges.filter(|ty| {
+            visible
+                .as_ref()
+                .is_none_or(|v| v.edges.iter().any(|&(id, _, _)| id == ty.id))
+        }) {
             for index in &ty.property_indexes {
                 let st = match index.state {
                     brainwire_core::schema::RelationshipIndexState::Populating => "populating",
@@ -964,7 +1025,7 @@ pub(super) fn run(
                         "failed_value_too_large"
                     }
                 };
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.name,
                     property: &index.property,
                     state: st,
@@ -972,18 +1033,37 @@ pub(super) fn run(
                     entity: "relationship",
                     kind: "RANGE",
                     percent: percent(st).filter(|_| st != "failed_value_too_large"),
+                    options: BTreeMap::new(),
                     fulltext: None,
-                })?);
+                })?;
             }
         }
         // `db.indexes` keeps main's rows: a client built before full-text
         // rejects a state or column it does not know.
-        let fulltext = ctx
+        let typed = ctx
             .catalog
             .node_types
             .iter()
-            .filter(|_| name == "db.showIndexes");
-        for ty in fulltext {
+            .filter(|ty| name == "db.showIndexes" && knows(ty.id));
+        for ty in typed {
+            for index in &ty.vector {
+                let percent = brainwire_store::vector::population_percent(ctx.txn, ty.id, index)?;
+                add(Index {
+                    label: &ty.label,
+                    property: &index.property,
+                    state: if index.populating {
+                        "populating"
+                    } else {
+                        "vector_ready"
+                    },
+                    name: &index.name,
+                    entity: "node",
+                    kind: "VECTOR",
+                    percent: progress(percent),
+                    options: vector::shown_options(index),
+                    fulltext: None,
+                })?;
+            }
             for ft in &ty.fulltext {
                 let st = match ft.state {
                     brainwire_core::schema::FulltextState::Populating => "populating",
@@ -994,19 +1074,18 @@ pub(super) fn run(
                     let stats = ctx.txn.fulltext_stats(ft.id);
                     (stats.documents, stats.truncated)
                 });
-                let percent = f64::from(brainwire_store::fulltext::population_percent(
-                    ctx.txn, ty, ft,
-                )?);
-                rows.push(bind_index(Index {
+                let percent = brainwire_store::fulltext::population_percent(ctx.txn, ty, ft)?;
+                add(Index {
                     label: &ty.label,
                     property: "",
                     state: st,
                     name: &ft.name,
                     entity: "node",
                     kind: "FULLTEXT",
-                    percent: Some(percent),
+                    percent: progress(percent),
+                    options: BTreeMap::new(),
                     fulltext: Some((ft, counters)),
-                })?);
+                })?;
             }
         }
         return Ok(rows);
@@ -1193,7 +1272,7 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
         if range.contains(&args.len()) {
             Ok(())
         } else {
-            Err(semantic(format!("{name} takes {range:?} arguments")))
+            Err(semantic(format!("{name} takes {range:?} arguments")).at_compile_time())
         }
     };
     match name {
@@ -1235,9 +1314,22 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
                 flag(4)?,
             )?
         }
+        "db.createVectorIndex" => {
+            arity(5..=5)?;
+            let index = vector::declaration(text(0)?, text(2)?, args.get(3))?;
+            brainwire_store::vector::create_vector_index(txn, text(1)?, index, flag(4)?)?
+        }
         "db.dropIndex" => {
-            arity(1..=2)?;
+            arity(1..=3)?;
             match args.get(1) {
+                Some(Value::Str(property)) if flag(2)? => catalog::drop_index(
+                    txn,
+                    IndexTarget::Vector {
+                        label: text(0)?,
+                        property,
+                    },
+                    false,
+                )?,
                 Some(Value::Str(property)) => catalog::drop_index(
                     txn,
                     IndexTarget::Property {
@@ -1296,8 +1388,34 @@ struct VisibleSchema {
     )>,
 }
 
-/// Apply table-scope discovery filters without hiding catalog entries by row ACL.
-fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecError> {
+/// How a scan that looks for one example ends early.
+enum Search {
+    Found,
+    Failed(ExecError),
+}
+
+impl<E: Into<ExecError>> From<E> for Search {
+    fn from(error: E) -> Self {
+        Search::Failed(error.into())
+    }
+}
+
+fn searched(result: Result<(), Search>) -> Result<(), ExecError> {
+    match result {
+        Ok(()) | Err(Search::Found) => Ok(()),
+        Err(Search::Failed(error)) => Err(error),
+    }
+}
+
+/// Apply table-scope discovery filters without hiding catalog entries by row ACL. One visible
+/// example settles a label or a signature, so a scan goes on only for what has none yet.
+/// Without `relationships` only the labels are looked for.
+// ponytail: a relationship type whose every row is hidden is read whole. Keep the table sets of
+// each type beside its count, as `label_hidden` has them, if that takes too long somewhere.
+fn visible_schema(
+    ctx: &Context<'_, '_>,
+    relationships: bool,
+) -> Result<Option<VisibleSchema>, ExecError> {
     use brainwire_store::{graph as store, txn::Cf};
     let Some(policy) = ctx.visibility.filter(|v| v.tables_engaged()) else {
         return Ok(None);
@@ -1308,7 +1426,18 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
     let table_visibility = brainwire_core::acl::ReadVisibility {
         allow_all: true,
         table_scope: policy.table_scope.clone(),
+        denied_tables: policy.denied_tables.clone(),
         ..Default::default()
+    };
+    let node_visible = |id| {
+        let _scope = ctx.budget.scope();
+        store::existing_node_visible_with_control::<ExecError>(
+            ctx.txn,
+            ctx.catalog,
+            id,
+            &table_visibility,
+            |bytes| ctx.budget.charge(bytes),
+        )
     };
     let mut visible = VisibleSchema::default();
     for ty in &ctx.catalog.node_types {
@@ -1318,62 +1447,61 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
         {
             continue;
         }
-        store::visit_nodes_of_type::<ExecError>(ctx.txn, ty.id, |id| {
+        searched(store::visit_nodes_of_type(ctx.txn, ty.id, |id| {
             ctx.budget.tick()?;
-            if !visible.nodes.contains(&ty.id)
-                && store::existing_node_visible_with_control::<ExecError>(
-                    ctx.txn,
-                    ctx.catalog,
-                    id,
-                    &table_visibility,
-                    |bytes| ctx.budget.charge(bytes),
-                )?
-            {
+            if node_visible(id)? {
                 visible.nodes.insert(ty.id);
+                return Err(Search::Found);
             }
             Ok(())
-        })?;
-        if !visible.nodes.contains(&ty.id) {
+        }))?;
+    }
+    for ty in ctx.catalog.node_types.iter().filter(|_| relationships) {
+        let mut wanted: BTreeSet<_> = ctx
+            .catalog
+            .edge_types
+            .iter()
+            .flat_map(|edge| {
+                edge.signatures
+                    .iter()
+                    .map(|&(from, to)| (edge.id, from, to))
+            })
+            .filter(|(_, from, to)| {
+                *from == ty.id && visible.nodes.contains(from) && visible.nodes.contains(to)
+            })
+            .collect();
+        if wanted.is_empty() {
             continue;
         }
-        store::visit_edges_of_label::<ExecError>(
+        let types: Vec<_> = wanted.iter().map(|&(edge, _, _)| edge).collect();
+        searched(store::visit_edges_of_label(
             ctx.txn,
             Cf::Out,
             ty.id,
-            &[],
-            |source, edge, _| {
+            &types,
+            |source, edge, row| {
                 ctx.budget.tick()?;
                 let signature = (edge.edge_type, ty.id, edge.other.type_id());
-                if !visible.edges.contains(&signature)
-                    && store::existing_node_visible_with_control::<ExecError>(
-                        ctx.txn,
-                        ctx.catalog,
-                        source,
-                        &table_visibility,
-                        |bytes| ctx.budget.charge(bytes),
-                    )?
-                    && store::existing_node_visible_with_control::<ExecError>(
-                        ctx.txn,
-                        ctx.catalog,
-                        edge.other,
-                        &table_visibility,
-                        |bytes| ctx.budget.charge(bytes),
-                    )?
-                    && graph::edge_visible(
-                        ctx,
-                        &Relationship {
-                            source,
-                            target: edge.other,
-                            edge_type: edge.edge_type,
-                            id: edge.id,
-                        },
-                    )?
-                {
+                if !wanted.contains(&signature) {
+                    return Ok(());
+                }
+                // The row is at hand: judge it before looking up either end.
+                let readable = {
+                    let _scope = ctx.budget.scope();
+                    store::edge_bytes_readable(ctx.catalog, edge.edge_type, row, policy, |bytes| {
+                        ctx.budget.charge(bytes)
+                    })?
+                };
+                if readable && node_visible(source)? && node_visible(edge.other)? {
                     visible.edges.insert(signature);
+                    wanted.remove(&signature);
+                    if wanted.is_empty() {
+                        return Err(Search::Found);
+                    }
                 }
                 Ok(())
             },
-        )?;
+        ))?;
     }
     Ok(Some(visible))
 }

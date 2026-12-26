@@ -782,6 +782,9 @@ mod runtime {
         name: String,
         source: &'static str,
         mapping: VirtualMapping,
+        /// `mapping` with every link as an edge, without the stored labels they reach: all that
+        /// a reader's policy is judged on.
+        whole: VirtualMapping,
         links: Vec<Link>,
         labels: BTreeSet<String>,
         types: BTreeMap<String, AttachedType>,
@@ -812,9 +815,12 @@ mod runtime {
                     },
                 );
             }
+            let mut whole = with_links(mapping, links.iter());
+            whole.nodes.truncate(mapping.nodes.len());
             Self {
                 name: name.to_string(),
                 source: mapping.source.kind(),
+                whole,
                 labels: mapping.nodes.iter().map(|n| n.label.clone()).collect(),
                 types,
                 mapping: mapping.clone(),
@@ -1140,10 +1146,18 @@ mod runtime {
             visibility: Option<ReadVisibility>,
             allowed: &dyn Fn(&str) -> bool,
         ) -> HybridTxn {
+            // An attached graph cannot apply every policy (see `VirtualMapping::settled`): to such
+            // a reader it is one it has no access to, and stored-only queries run.
+            let hard = visibility.as_ref().filter(|v| v.needs_recorded_writers());
+            let allowed = self
+                .parts
+                .iter()
+                .map(|p| allowed(&p.name) && hard.is_none_or(|v| p.whole.settled(v).is_some()))
+                .collect();
             HybridTxn {
                 attached: Arc::clone(self),
                 visibility,
-                allowed: self.parts.iter().map(|p| allowed(&p.name)).collect(),
+                allowed,
                 txns: self.parts.iter().map(|_| None).collect(),
             }
         }
@@ -1208,9 +1222,12 @@ mod runtime {
         }
         for e in &mut m.edges {
             if let Some(keep) = projection.get(&e.rel_type) {
-                // A `datetime_utc` property also decides which rows are relationships.
+                // A `datetime_utc` property also decides which rows are relationships, and an
+                // entry named as a key column keeps the column from being added as a property.
+                let key = &e.key;
                 e.properties.retain(|p, c| {
                     keep.contains(p)
+                        || key.contains(p)
                         || matches!(
                             crate::mapping::computed(c),
                             Some(crate::mapping::Computed::Utc(_))

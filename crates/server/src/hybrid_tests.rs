@@ -730,6 +730,7 @@ fn readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
         entry_strict: false,
         knowledge_grants: None,
         table_scope: None,
+        ..Default::default()
     };
     let deny = ReadVisibility {
         deny_all: true,
@@ -961,6 +962,7 @@ const TIMELINE_CORPUS: &[&str] = &[
     "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) WHERE r.event_type = 'order_shipped' RETURN c.entity_id AS c, o.entity_id AS o, r.at AS at ORDER BY c, o",
     "MATCH (c:Customer)-[r:HAD_EVENT]->(x) WHERE r.at >= '2026-09-01' AND r.at < $until RETURN c.entity_id AS c, r.event_type AS t, r.at AS at ORDER BY at, c, t",
     "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) RETURN r, o.status AS s ORDER BY r.at, r.event_type",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) MATCH (c)-[s:HAD_EVENT]->(x:Order) RETURN r ORDER BY r.at, r.event_type",
     "MATCH (c:Customer)-[r:HAD_EVENT]->() RETURN type(r) AS t, r.event_type AS e, count(*) AS n ORDER BY t, e",
     "MATCH (c:Customer {entity_id:'c2'})-[r]->(x) RETURN type(r) AS t, r.event_type AS e, x.entity_id AS x ORDER BY t, e, x",
     "MATCH (o:Order)<-[r:HAD_EVENT]-(c:Customer) WHERE o.status = 'late' AND r.event_type IN ['order_placed'] RETURN o.entity_id AS o, r.at AS at ORDER BY o",
@@ -1077,9 +1079,13 @@ fn virtual_arithmetic_nan_and_order_by_alias_match_stored() {
                 assert!(message.contains(&want_message), "{q}: {message} / {want_message}");
                 assert_eq!(code, want_code, "{q}");
             }
-            (Err(ExecError::External { code, .. }), Err(ExecError::Semantic(w))) => {
-                // An overflow: the stored engine's is a semantic error.
-                assert!(w.contains("overflow"), "{q}: {code} / {w}");
+            (
+                Err(ExecError::External { code, .. }),
+                Err(ExecError::Statement {
+                    code: want_code, ..
+                }),
+            ) => {
+                assert_eq!(code, want_code, "{q}");
             }
             (g, w) => panic!("{q}: hybrid {g:?}, stored {w:?}"),
         }
@@ -1983,6 +1989,43 @@ fn each_attached_graph_has_its_own_grant() {
     }
 }
 
+/// An attached graph whose elements name no tables cannot apply `denied_tables`, nor a rule on
+/// one of its properties: to a reader who carries one it is a graph without a grant.
+#[test]
+fn a_reader_whose_rules_an_attached_graph_cannot_settle_does_not_read_it() {
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    for (policy, reads) in [
+        (r#"{"allow_all":true}"#, true),
+        (r#"{"allow_all":true,"denied_tables":["hr"]}"#, false),
+        (
+            r#"{"allow_all":true,"property_scope":{"status":{"tables":["hr"]}}}"#,
+            false,
+        ),
+        (
+            r#"{"allow_all":true,"property_scope":{"no_property":{"tables":["hr"]}}}"#,
+            true,
+        ),
+    ] {
+        let policy: ReadVisibility = serde_json::from_str(policy).unwrap();
+        let mut tx = QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(
+                attached.begin_with(Some(policy.clone()), &|_: &str| true),
+            ))
+            .with_read_visibility(policy)
+            .unwrap();
+        let p = BTreeMap::new();
+        tx.run("MATCH (c:Customer) RETURN count(c)", &p).unwrap();
+        match tx.run("MATCH (o:Order) RETURN count(o)", &p) {
+            Ok(_) => assert!(reads),
+            Err(ExecError::Forbidden(_)) => assert!(!reads),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// `db.labels()` and `db.relationshipTypes()` list the virtual labels, relationship types and
 /// links of the attached graphs the reader may read, and nothing of the others.
 #[test]
@@ -2492,10 +2535,12 @@ fn capped_constant_acl_pushes_or_skips_the_scan() {
         let p = BTreeMap::new();
         let alice = readers()[1].1.clone();
         let mallory = constant_acl_readers()[3].1.clone();
+        // Only this fixture's statements: the stand-ins are shared with tests running alongside.
+        let schema = fx.schema.clone().unwrap();
         let orders_statements = |before: usize| -> Vec<String> {
             warehouse_statements(kind)[before..]
                 .iter()
-                .filter(|s| s.contains("orders"))
+                .filter(|s| s.contains(&schema) && s.contains("orders"))
                 .cloned()
                 .collect()
         };
@@ -5203,8 +5248,10 @@ fn row_acl_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
 }
 
 /// Per-row allow, deny and connector columns answer every reader exactly as the same lists
-/// stored on each node (on a warehouse, through the pushed ACL prefilter).
-fn row_acl_oracle(kind: Kind) {
+/// stored on each node (on a warehouse, through the pushed ACL prefilter). `part` of `parts`
+/// takes every `parts`-th reader: against the Databricks mock all of them in one test ran
+/// close to the 15 minute limit of a test.
+fn row_acl_oracle(kind: Kind, part: usize, parts: usize) {
     let Some(mut fx) = fixture(kind) else {
         eprintln!("skipped: the source of this kind is not available");
         return;
@@ -5212,7 +5259,7 @@ fn row_acl_oracle(kind: Kind) {
     row_acl(&mut fx, kind);
     let params = corpus_params();
     let (mut diffs, mut seen) = (vec![], 0);
-    for (reader, visibility) in row_acl_readers() {
+    for (reader, visibility) in row_acl_readers().into_iter().skip(part).step_by(parts) {
         for q in CORPUS
             .iter()
             .chain(AGG_CORPUS)
@@ -5235,22 +5282,202 @@ fn row_acl_oracle(kind: Kind) {
 
 #[test]
 fn row_acl_oracle_duckdb_file() {
-    row_acl_oracle(Kind::File);
+    row_acl_oracle(Kind::File, 0, 1);
 }
 
 #[test]
 fn row_acl_oracle_ducklake() {
-    row_acl_oracle(Kind::Lake);
+    row_acl_oracle(Kind::Lake, 0, 1);
 }
 
 #[test]
 fn warehouse_row_acl_oracle_redshift() {
-    row_acl_oracle(Kind::Redshift);
+    row_acl_oracle(Kind::Redshift, 0, 1);
 }
 
 #[test]
-fn warehouse_row_acl_oracle_databricks() {
-    row_acl_oracle(Kind::Databricks);
+fn warehouse_row_acl_oracle_databricks_1_of_4() {
+    row_acl_oracle(Kind::Databricks, 0, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_2_of_4() {
+    row_acl_oracle(Kind::Databricks, 1, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_3_of_4() {
+    row_acl_oracle(Kind::Databricks, 2, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_4_of_4() {
+    row_acl_oracle(Kind::Databricks, 3, 4);
+}
+
+/// The table every element is read from, one each, as a platform declares them.
+fn one_table(name: &str) -> &'static str {
+    match name {
+        "Order" | "PLACED_BY" => "lake.orders",
+        "Item" | "CONTAINS" => "lake.items",
+        "Payment" | "PAID_FROM" => "lake.payments",
+        "HAD_EVENT" => "lake.order_events",
+        other => panic!("{other}"),
+    }
+}
+
+/// The policies a platform sends to a server that hides properties: beside the table axis, a
+/// rule for every property a blocked table declares, under any label, and denied tables. Where
+/// every virtual element names its table they answer as on a stored graph.
+fn property_rules_oracle(kind: Kind) {
+    let Some(mut fx) = fixture(kind) else {
+        eprintln!("skipped: the source of this kind is not available");
+        return;
+    };
+    row_acl(&mut fx, kind);
+    let data = fx.config.server.data_dir.clone();
+    fx.dbs = None;
+    let mut lake = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    for n in &mut lake.nodes {
+        let table = serde_json::json!({"const": [one_table(&n.label)]});
+        n.acl.as_mut().unwrap().sources = serde_json::from_value(table).unwrap();
+    }
+    for e in &mut lake.edges {
+        e.sources = Some(vec![one_table(&e.rel_type).into()]);
+    }
+    brainwire_virtual::catalog::remove(&data, "lake").unwrap();
+    brainwire_virtual::catalog::save(&data, "lake", &lake).unwrap();
+    let mut def = serde_json::to_value(
+        brainwire_virtual::hybrid::load(&data, "crm")
+            .unwrap()
+            .unwrap()
+            .public(),
+    )
+    .unwrap();
+    for l in def["links"].as_array_mut().unwrap() {
+        l["sources"] = serde_json::json!([one_table(l["type"].as_str().unwrap())]);
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(&def.to_string()).unwrap();
+    brainwire_virtual::hybrid::save(&data, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&fx.config).unwrap());
+    let oracle = dbs.get("oracle").unwrap();
+    let quoted = |l: Acl| {
+        let l: Vec<_> = l.unwrap_or(&[]).iter().map(|s| format!("'{s}'")).collect();
+        l.join(",")
+    };
+    for (_, _, label, rows) in lake_rows() {
+        for (k, (id, allow)) in rows.iter().enumerate().filter(|(_, r)| r.1.is_some()) {
+            let (deny, cids) = row_extra(k);
+            run_stored(
+                &oracle,
+                &format!(
+                    "CALL db.setNodeAcl({{label:'{label}', entityId:'{id}', allow:[{}], deny:[{}], connectorIds:[{}], sources:['{}']}})",
+                    quoted(*allow),
+                    quoted(deny),
+                    quoted(cids),
+                    one_table(label)
+                ),
+            );
+        }
+    }
+    for (from, t) in [
+        ("Order", "PLACED_BY"),
+        ("Order", "CONTAINS"),
+        ("Payment", "PAID_FROM"),
+        ("Customer", "HAD_EVENT"),
+    ] {
+        let to = if t == "HAD_EVENT" { ":Order" } else { "" };
+        let table = one_table(t);
+        run_stored(
+            &oracle,
+            &format!("MATCH (:{from})-[r:{t}]->({to}) SET r.acl_sources = ['{table}']"),
+        );
+    }
+    fx.dbs = Some(dbs);
+
+    let declared: [(&str, &[&str]); 4] = [
+        ("lake.orders", &["order_id", "status", "amount"]),
+        ("lake.items", &["item_id", "sku"]),
+        ("lake.payments", &["payment_id", "amount"]),
+        ("lake.order_events", &["event_type", "at", "importance"]),
+    ];
+    let readers: [&[&str]; 5] = [
+        &["lake.orders"],
+        &["lake.order_events"],
+        &["lake.items", "lake.payments"],
+        &["lake.payments"],
+        &["other.table"],
+    ];
+    let params = corpus_params();
+    let (mut diffs, mut seen) = (vec![], 0);
+    // Every policy on the file; on a warehouse, slower, two that differ in all they send.
+    let (readers, forms): (&[&[&str]], &[&str]) = match kind {
+        Kind::File => (&readers, &["block", "allow", "deny", "both"]),
+        _ => (&readers[..2], &["both"]),
+    };
+    for blocked in readers {
+        for &form in forms {
+            let mut rules: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (table, properties) in declared.iter().filter(|(t, _)| blocked.contains(t)) {
+                for p in *properties {
+                    rules.entry(p).or_default().push(table);
+                }
+            }
+            let rules: BTreeMap<_, _> = rules
+                .into_iter()
+                .map(|(p, tables)| (p, serde_json::json!({ "tables": tables })))
+                .collect();
+            let readable: Vec<&str> = declared
+                .iter()
+                .map(|(t, _)| *t)
+                .chain(["crm.customers"])
+                .filter(|t| !blocked.contains(t))
+                .collect();
+            let mut policy = serde_json::json!({"principals": ["alice", "bob"]});
+            if form == "allow" {
+                policy["table_scope"] = serde_json::json!({"names": readable, "allow": true});
+            } else if form != "deny" {
+                policy["table_scope"] = serde_json::json!({"names": blocked, "allow": false});
+            }
+            if form == "deny" || form == "both" {
+                policy["denied_tables"] = serde_json::json!(blocked);
+            }
+            if form != "deny" && !rules.is_empty() {
+                policy["property_scope"] = serde_json::json!(rules);
+            }
+            let policy: ReadVisibility = serde_json::from_value(policy).unwrap();
+            for q in CORPUS
+                .iter()
+                .chain(AGG_CORPUS)
+                .chain(UNTYPED_CORPUS)
+                .chain(TWO_HOP_CORPUS)
+                .chain(TIMELINE_CORPUS)
+            {
+                let want = run(&fx, "oracle", q, &params, Some(policy.clone()))
+                    .unwrap_or_else(|e| panic!("oracle {form} {blocked:?}: {q}: {e}"));
+                let got = run(&fx, "crm", q, &params, Some(policy.clone()))
+                    .unwrap_or_else(|e| panic!("hybrid {form} {blocked:?}: {q}: {e}"));
+                seen += want.len();
+                if got != want {
+                    diffs.push(format!(
+                        "{form} {blocked:?}: {q}\n  got  {got:?}\n  want {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "nothing came back: the comparison proves nothing");
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}
+
+#[test]
+fn property_rules_oracle_duckdb_file() {
+    property_rules_oracle(Kind::File);
+}
+
+#[test]
+fn warehouse_property_rules_oracle_redshift() {
+    property_rules_oracle(Kind::Redshift);
 }
 
 /// A restricted reader of a per-row ACL sends its principals with the scan, so a table larger
@@ -5279,6 +5506,37 @@ fn capped_row_acl_sends_the_reader_principals() {
         }
         // The prefilter narrows the fetch only: the unrestricted read still hits the cap.
         assert!(run(&fx, "crm", "MATCH (o:Order) RETURN o.entity_id", &p, None).is_err());
+    }
+}
+
+/// The row cap counts what a restricted reader sees, also when the warehouse cannot be sent its
+/// filter whole: here it has more principals than a scan carries. 6000 orders it may not read
+/// do not take the 5000 from it. Run alone by `warehouse_it.sh` (the row cap is process-wide).
+#[test]
+fn capped_row_acl_counts_only_what_the_reader_sees() {
+    for kind in [Kind::Databricks, Kind::Redshift] {
+        let Some(fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let p = BTreeMap::new();
+        let mut alice = readers()[1].1.clone().unwrap();
+        alice
+            .principals
+            .extend((0..100).map(|i| format!("group:{i}")));
+        let queries = [
+            "MATCH (o:Order) RETURN o.entity_id AS o, o.amount AS a ORDER BY o",
+            "MATCH (o:Order) RETURN o",
+            "MATCH (o:Order)-[:CONTAINS]->(i:Item) RETURN o.entity_id AS o, i.entity_id AS i ORDER BY o, i",
+        ];
+        let ask = |q: &str| {
+            run(&fx, "crm", q, &p, Some(alice.clone()))
+                .unwrap_or_else(|e| panic!("{kind:?} {q}: {e}"))
+        };
+        let before = queries.map(ask);
+        more_orders(&fx, kind, 6000);
+        assert_eq!(queries.map(ask), before, "{kind:?}");
+        assert!(before.iter().all(|rows| !rows.is_empty()));
     }
 }
 
@@ -5585,6 +5843,7 @@ fn int_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
         entry_strict: false,
         knowledge_grants: None,
         table_scope: None,
+        ..Default::default()
     };
     vec![
         ("unrestricted", None),

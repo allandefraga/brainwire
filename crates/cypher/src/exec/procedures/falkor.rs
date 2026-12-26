@@ -1,7 +1,7 @@
 //! Procedures under FalkorDB's names: `algo.*` (see `algo`) and a few catalog calls,
 //! all read-only and judged by the reader's visibility like every other read.
 use super::*;
-use crate::procnames;
+use crate::procnames::{self, ArgType};
 use val::Val;
 
 mod catalog_list {
@@ -31,8 +31,13 @@ mod catalog_list {
 }
 
 pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
+    #[cfg(debug_assertions)]
+    if let Some(table) = crate::tck::table(name) {
+        return Some(table.fields);
+    }
     algo::fields(name).or(match name {
         "db.constraints" => Some(&["type", "label", "properties", "entitytype", "status"]),
+        "db.showConstraints" => Some(procnames::SHOW_CONSTRAINTS),
         "db.meta.stats" => Some(&[
             "labels",
             "relTypes",
@@ -44,25 +49,53 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         ]),
         "dbms.procedures" => Some(&["name", "mode"]),
         "dbms.functions" => Some(&["name"]),
-        "db.idx.fulltext.queryNodes" => Some(&["node", "score"]),
+        "db.idx.fulltext.queryNodes" | vector::NEO4J | vector::FALKORDB => Some(&["node", "score"]),
         _ => None,
     })
 }
 
-pub(super) fn validate(name: &str, args: &[Expr]) -> Result<(), ExecError> {
+pub(super) fn validate(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+    let declared = procnames::arguments(name).unwrap_or_default();
     let (min, max) = match name {
-        "db.idx.fulltext.queryNodes" => (2, 2),
         n if n.starts_with("algo.") => algo::arity(n),
-        _ => (0, 0),
+        _ => (declared.len(), declared.len()),
     };
     if (min..=max).contains(&args.len()) {
+        for (arg, (label, kind)) in args.iter().zip(declared) {
+            if *kind == ArgType::Any || reads_row(arg) {
+                continue;
+            }
+            typed(name, label, *kind, &eval::eval(arg, &[], ctx)?)
+                .map_err(|m| ExecError::statement(super::super::SYNTAX, m))?;
+        }
         return Ok(());
     }
     Err(semantic(if max == 0 {
         format!("{name} takes no arguments")
     } else {
-        format!("{name} takes {min} to {max} arguments, got {}", args.len())
-    }))
+        let count = match min == max {
+            true => min.to_string(),
+            false => format!("{min} to {max}"),
+        };
+        let s = if max == 1 { "" } else { "s" };
+        format!("{name} takes {count} argument{s}, got {}", args.len())
+    })
+    .at_compile_time())
+}
+
+/// The message for an argument of the wrong type.
+fn typed(name: &str, label: &str, kind: ArgType, value: &Val) -> Result<(), String> {
+    let wanted = match (kind, value) {
+        (_, Val::Null)
+        | (ArgType::Any, _)
+        | (ArgType::String, Val::Str(_))
+        | (ArgType::Integer | ArgType::Number, Val::Int(_))
+        | (ArgType::Number, Val::Float(_)) => return Ok(()),
+        (ArgType::String, _) => "a string",
+        (ArgType::Integer, _) => "an integer",
+        (ArgType::Number, _) => "a number",
+    };
+    Err(format!("{name}: {label} must be {wanted}"))
 }
 
 /// `db.idx.fulltext.queryNodes(label, query)`: the one full-text index of `label`.
@@ -173,8 +206,27 @@ pub(super) fn run(
         .iter()
         .map(|a| eval::eval(a, row, ctx))
         .collect::<Result<Vec<_>, _>>()?;
+    for (value, (label, kind)) in values
+        .iter()
+        .zip(procnames::arguments(name).unwrap_or_default())
+    {
+        typed(name, label, *kind, value)
+            .map_err(|m| ExecError::statement(super::super::TYPE, m))?;
+    }
+    #[cfg(debug_assertions)]
+    if let Some(table) = crate::tck::table(name) {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(Val::into_value)
+            .collect::<Result<_, _>>()?;
+        let rows = table.call(&values).into_iter();
+        return rows
+            .map(|row| bind(row.into_iter().map(value).collect()))
+            .collect();
+    }
     match name {
-        "db.constraints" => Ok(vec![]),
+        // No constraint can be declared; the key `entity_id` of every label is not one.
+        "db.constraints" | "db.showConstraints" => Ok(vec![]),
         "db.meta.stats" => meta_stats(ctx, &bind),
         "dbms.procedures" => procnames::ALGO
             .iter()
@@ -195,6 +247,7 @@ pub(super) fn run(
             .map(|n| bind(vec![value(Value::Str(n.into()))]))
             .collect(),
         "db.idx.fulltext.queryNodes" => fulltext_by_label(ctx, &values, &bind),
+        vector::NEO4J | vector::FALKORDB => vector::run(name, &values, ctx, &bind),
         _ => algo::run(name, &values, ctx, &bind),
     }
 }

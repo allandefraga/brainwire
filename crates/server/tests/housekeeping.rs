@@ -50,13 +50,46 @@ fn command(dir: &Path) -> Command {
 }
 
 fn start(dir: &Path, log: &str) -> (Server, String) {
+    launch(command(dir), dir, log)
+}
+
+/// As `start`, with at most `soft` open files, and `hard` for what the server may raise it to.
+/// Not through a shell: macOS drops the path of the DuckDB library on the way.
+#[cfg(unix)]
+fn start_limited(dir: &Path, log: &str, soft: u64, hard: Option<u64>) -> (Server, String) {
+    use std::os::unix::process::CommandExt;
+    let mut limited = command(dir);
+    let limit = move || {
+        let mut now = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain system calls on a local value, allowed between fork and exec.
+        let set = unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut now);
+            now.rlim_cur = soft;
+            now.rlim_max = hard.unwrap_or(now.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &now)
+        };
+        if set == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: `limit` allocates nothing and takes no lock.
+    unsafe { limited.pre_exec(limit) };
+    launch(limited, dir, log)
+}
+
+fn launch(mut command: Command, dir: &Path, log: &str) -> (Server, String) {
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .to_string();
     let mut server = Server(
-        command(dir)
+        command
             .arg("serve")
             .env("BRAINWIRE_SERVER_LISTEN", &address)
             .stdout(Stdio::null())
@@ -435,4 +468,30 @@ fn a_server_killed_during_housekeeping_restarts_consistent() {
         drop(server);
         check(dir.path());
     }
+}
+
+/// Each graph keeps several files open: a service that starts with a low soft limit gets what the
+/// system allows, and one that can get no more says so.
+#[cfg(unix)]
+#[test]
+fn many_graphs_open_whatever_the_soft_limit_of_open_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, address) = start_limited(temp.path(), "soft.log", 128, None);
+    let mut bolt = Bolt::connect(&address);
+    for i in 0..20 {
+        bolt.query(&format!("CREATE DATABASE g{i}"));
+    }
+    drop(server);
+
+    let temp = tempfile::tempdir().unwrap();
+    let (_server, address) = start_limited(temp.path(), "hard.log", 128, Some(128));
+    let log = std::fs::read_to_string(temp.path().join("hard.log")).unwrap();
+    assert!(log.contains("may keep 128 files open"), "{log}");
+    let mut bolt = Bolt::connect(&address);
+    let refused = (0..20).find(|i| bolt.run(&format!("CREATE DATABASE g{i}")).is_err());
+    let refused = refused.expect("20 graphs need more than 128 files");
+    // Once there is room, the graph that could not be created can be.
+    bolt.query("DROP DATABASE g0");
+    bolt.query("DROP DATABASE g1");
+    bolt.query(&format!("CREATE DATABASE g{refused}"));
 }

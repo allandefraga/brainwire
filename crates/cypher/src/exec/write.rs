@@ -3,7 +3,7 @@
 use super::eval::eval;
 use super::plan::*;
 use super::run::{Env, Flow, Row};
-use super::val::Val;
+use super::val::{PathVal, Val};
 use super::*;
 use brainwire_store::graph as store;
 
@@ -91,6 +91,27 @@ fn apply_rows(
         } => {
             let mut out = vec![];
             for mut row in rows {
+                if let ([node], []) = (&pattern.nodes[..], &pattern.rels[..]) {
+                    let found = existing(txn, env, node, &row)?;
+                    if !found.is_empty() {
+                        for id in found {
+                            let mut row = row.clone();
+                            row[node.slot] = Val::Node(id);
+                            if let Some(path) = pattern.path {
+                                row[path] = Val::Path(Box::new(PathVal {
+                                    nodes: vec![id],
+                                    rels: vec![],
+                                }));
+                            }
+                            if !on_match.is_empty() {
+                                *wrote |= set_items(txn, env, on_match, &row, &mut overlay)?;
+                            }
+                            env.budget.row(&row)?;
+                            out.push(row);
+                        }
+                        continue;
+                    }
+                }
                 let track = !on_create.is_empty() || !on_match.is_empty();
                 let created =
                     write_pattern(txn, env, pattern, &mut row, false, track, &mut overlay)?;
@@ -109,6 +130,7 @@ fn apply_rows(
             }
             Ok(rows)
         }
+        Op::Subquery(plan) => super::subquery::write(txn, env, plan, rows, wrote),
         Op::Delete { detach, targets } => {
             delete(txn, env, *detach, targets, &rows, wrote, &mut overlay)?;
             Ok(rows)
@@ -119,7 +141,7 @@ fn apply_rows(
             let (label, entity_id, expected) =
                 procedures::node_state_arguments(args, &env_ctx(env, txn))?;
             let ty = env
-                .catalog
+                .catalog()
                 .node_type(&label)
                 .ok_or(ExecError::PreconditionFailed)?;
             // Cover both dependency keys and transient lookup key copies.
@@ -185,7 +207,7 @@ fn apply_rows(
 fn env_ctx<'t, 'db>(env: &'t Env<'_>, txn: &'t Txn<'db>) -> Context<'t, 'db> {
     Context {
         txn,
-        catalog: env.catalog,
+        catalog: env.catalog(),
         params: env.params,
         budget: env.budget,
         visibility: env.visibility,
@@ -208,7 +230,7 @@ fn props(
     let ctx = env_ctx(env, txn);
     items
         .iter()
-        .map(|(name, e)| Ok((name.clone(), eval(e, row, &ctx)?.into_stored()?)))
+        .map(|(name, e)| Ok((name.clone(), eval(e, row, &ctx)?.into_value()?)))
         .collect()
 }
 
@@ -223,15 +245,13 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
                 .map(serde_json::Value::Number)
                 .unwrap_or_else(|| f.to_string().into()),
             Value::Str(s) => s.clone().into(),
+            // Refused by the store.
+            Value::Bytes(_) => serde_json::Value::Null,
             Value::List(items) => items.iter().map(json).collect(),
             Value::Map(map) => map.iter().map(|(k, v)| (k.clone(), json(v))).collect(),
-            Value::Temporal(t) => t.to_string().into(),
+            // Not the text alone, which is another value.
+            Value::Temporal(t) => serde_json::json!({ t.type_name(): t.to_string() }),
         }
-    }
-    if props.is_empty() {
-        return Err(semantic(
-            "MERGE of a node without entity_id needs at least one property",
-        ));
     }
     let text = serde_json::to_string(&json(&Value::Map(props.clone())))
         .map_err(|e| semantic(e.to_string()))?;
@@ -241,6 +261,53 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
         ));
     }
     Ok(format!("~{text}"))
+}
+
+/// The nodes a MERGE without an `entity_id` finds: all those with its label and properties. One
+/// that an earlier MERGE of the same properties created is found by its id, and ends the search.
+fn existing(
+    txn: &Txn<'_>,
+    env: &Env<'_>,
+    node: &WriteNode,
+    row: &Row,
+) -> Result<Vec<NodeId>, ExecError> {
+    let Some(find) = &node.find else {
+        return Ok(vec![]);
+    };
+    let ctx = env_ctx(env, txn);
+    let ty = node
+        .label
+        .as_deref()
+        .and_then(|label| env.catalog().node_type(label))
+        .expect("validated label");
+    let values = props(env, txn, row, &node.props)?;
+    if let Some((name, _)) = values.iter().find(|(_, value)| **value == Value::Null) {
+        // Nothing equals null: every run would create one more node.
+        return Err(ExecError::statement(
+            super::SEMANTIC,
+            format!("cannot merge a node by {name}: its value is null"),
+        ));
+    }
+    for id in store::find_by_entity_id(txn, &derived_entity_id(&values)?, Some(ty.id))? {
+        let same = values.iter().try_fold(true, |same, (name, want)| {
+            Ok::<_, ExecError>(same && graph::node_property(&ctx, id, name)? == *want)
+        })?;
+        if same {
+            return Ok(vec![id]);
+        }
+    }
+    let mut found = vec![];
+    let result = super::run::run_match(&ctx, find, row.clone(), &mut |row| {
+        if let Val::Node(id) = row[node.slot] {
+            ctx.budget.charge(std::mem::size_of::<NodeId>())?;
+            found.push(id);
+        }
+        Ok(())
+    });
+    match result {
+        Err(Flow::Error(error)) => Err(error),
+        _ => Ok(found),
+    }
 }
 
 fn generated_entity_id() -> String {
@@ -275,14 +342,28 @@ fn write_pattern(
             }
             continue;
         }
+        // In a longer pattern each node is found on its own: the one written first.
+        if let Some(id) = existing(txn, env, node, row)?.into_iter().min() {
+            row[node.slot] = Val::Node(id);
+            ids.push(id);
+            continue;
+        }
         let label = node.label.as_deref().expect("planned label");
-        let ty = env.catalog.node_type(label).expect("validated label");
+        let ty = env.catalog().node_type(label).expect("validated label");
         let mut values = props(env, txn, row, &node.props)?;
         let entity_id = match values.remove("entity_id") {
             Some(Value::Str(entity_id)) => entity_id,
             Some(_) => return Err(semantic("entity_id needs a string")),
             None if create => generated_entity_id(),
-            None => derived_entity_id(&values)?,
+            // The id is taken when the node an earlier MERGE created changed since.
+            None => {
+                let derived = derived_entity_id(&values)?;
+                if store::find_by_entity_id(txn, &derived, Some(ty.id))?.is_empty() {
+                    derived
+                } else {
+                    generated_entity_id()
+                }
+            }
         };
         // A plain MERGE needs no existence probe: merge_node upserts.
         let exists =
@@ -293,7 +374,7 @@ fn write_pattern(
             )));
         }
         created |= !exists;
-        let id = store::merge_node(txn, env.catalog, label, &entity_id, &values)?;
+        let id = store::merge_node(txn, env.catalog(), label, &entity_id, &values)?;
         overlay.charge(txn, env)?;
         row[node.slot] = Val::Node(id);
         ids.push(id);
@@ -306,7 +387,7 @@ fn write_pattern(
         };
         let values = props(env, txn, row, &rel.props)?;
         let ty = env
-            .catalog
+            .catalog()
             .edge_type(&rel.rel_type)
             .expect("validated type");
         if !ty.merge_key_fields.is_empty() {
@@ -326,7 +407,7 @@ fn write_pattern(
                 with_edge_write_budget(env, &values, |control| {
                     store::merge_keyed_edge::<ExecError>(
                         txn,
-                        env.catalog,
+                        env.catalog(),
                         source,
                         &rel.rel_type,
                         target,
@@ -358,7 +439,7 @@ fn write_pattern(
         created |= with_edge_write_budget(env, &values, |control| {
             store::merge_edge_with_outcome(
                 txn,
-                env.catalog,
+                env.catalog(),
                 source,
                 &rel.rel_type,
                 target,
@@ -418,13 +499,13 @@ fn set_items(
             let mut values = BTreeMap::new();
             match item {
                 SetPlan::Prop { prop, value, .. } => {
-                    values.insert(prop.clone(), eval(value, row, &ctx)?.into_stored()?);
+                    values.insert(prop.clone(), eval(value, row, &ctx)?.into_value()?);
                 }
                 SetPlan::Replace { value, .. } | SetPlan::Merge { value, .. } => {
                     let map = match eval(value, row, &ctx)? {
                         Val::Map(map) => map
                             .into_iter()
-                            .map(|(k, v)| Ok((k, v.into_stored()?)))
+                            .map(|(k, v)| Ok((k, v.into_value()?)))
                             .collect::<Result<BTreeMap<_, _>, ExecError>>()?,
                         Val::Node(id) => graph::node_out(&ctx, id)?.props,
                         Val::Rel(rel) => graph::edge_props(&ctx, &rel)?,
@@ -450,12 +531,12 @@ fn set_items(
                     values.extend(map);
                     values.remove("entity_id");
                 }
-                SetPlan::Labels { labels, .. } => {
+                SetPlan::Labels { labels, remove, .. } => {
                     let Target::Node(id) = target else {
                         return Err(semantic("labels belong to nodes"));
                     };
                     let label = graph::label_of(&ctx, id)?;
-                    if labels.iter().any(|l| *l != *label) {
+                    if labels.iter().any(|l| (*l == *label) == *remove) {
                         return Err(ExecError::Unsupported(
                             "a node's label is fixed when it is created".into(),
                         ));
@@ -476,10 +557,10 @@ fn set_items(
     let wrote = !changes.is_empty();
     for (target, values) in changes {
         match target {
-            Target::Node(id) => store::update_node(txn, env.catalog, id, &values)?,
+            Target::Node(id) => store::update_node(txn, env.catalog(), id, &values)?,
             Target::Rel(rel) => {
                 let keyed = env
-                    .catalog
+                    .catalog()
                     .edge_types
                     .iter()
                     .find(|ty| ty.id == rel.edge_type)
@@ -499,7 +580,7 @@ fn set_items(
                 with_edge_write_budget(env, &values, |control| {
                     store::update_edge_with_control(
                         txn,
-                        env.catalog,
+                        env.catalog(),
                         &name,
                         (rel.source, rel.target, rel.id),
                         &values,
@@ -580,7 +661,7 @@ fn delete(
         }
         {
             let _scope = env.budget.scope();
-            store::detach_delete_with_control(txn, env.catalog, id, |bytes| {
+            store::detach_delete_with_control(txn, env.catalog(), id, |bytes| {
                 env.budget.charge(bytes)
             })?;
         }

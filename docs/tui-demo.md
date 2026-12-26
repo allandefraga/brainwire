@@ -111,7 +111,7 @@ is `workspace`. Its snapshot captures the initial Ontology pane. Snapshot sizes
 are 80–240 columns and 24–80 rows. Connected Graph snapshots need the four graph
 selection flags described in the connected guide.
 
-The [terminal walkthrough](https://allandefraga.github.io/brainwire/#terminal)
+The [terminal workspace](connected-status.md)
 uses the connected workspace. The synthetic demo illustrates RAM and file
 layouts. Connected Memory reports query reservations. For process memory, use
 your operating system or container runtime's metrics.

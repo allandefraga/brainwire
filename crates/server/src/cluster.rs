@@ -253,6 +253,7 @@ impl Replica {
             .ok_or("replicated Bolt serving requires server.auth_file")?;
         cluster.bind_identity(&config.server.data_dir)?;
         let databases = Arc::new(Databases::open_replica(config)?);
+        databases.share_ids(settings.shared_secret("brainwire shown ids"));
         let app = Arc::new(application::GraphApplication::open(
             Arc::clone(&databases),
             &config.server.data_dir,
@@ -317,6 +318,13 @@ impl Replica {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// Reads and writes both go through the leader, so only it can be in a routing table.
+    pub(crate) fn leads(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics.current_leader == Some(metrics.id)
     }
 
     pub(crate) fn begin(

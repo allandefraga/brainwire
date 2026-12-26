@@ -18,6 +18,37 @@ impl Query {
             .iter()
             .chain(self.unions.iter().flat_map(|(_, clauses)| clauses))
     }
+
+    /// Every clause, those inside `CALL { }` too: what a check of the whole query must see.
+    pub fn deep_clauses(&self) -> Vec<&Clause> {
+        deep(self.all_clauses())
+    }
+}
+
+/// `clauses` and those of the `CALL { }` among them.
+pub fn deep<'a>(clauses: impl Iterator<Item = &'a Clause>) -> Vec<&'a Clause> {
+    let mut out = vec![];
+    for clause in clauses {
+        out.push(clause);
+        if let Clause::Subquery { query, .. } = clause {
+            out.extend(query.deep_clauses());
+        }
+    }
+    out
+}
+
+impl Clause {
+    /// Whether the clause itself changes nodes or relationships.
+    pub fn writes(&self) -> bool {
+        matches!(
+            self,
+            Clause::Create(_)
+                | Clause::Merge { .. }
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete { .. }
+        )
+    }
 }
 
 /// The outer variables a `CALL` subquery sees.
@@ -67,7 +98,26 @@ pub enum Clause {
     Subquery {
         imports: Imports,
         query: Query,
+        batches: Option<Batches>,
     },
+}
+
+/// `IN TRANSACTIONS`: the subquery's rows in groups, each committed on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batches {
+    /// `OF n ROWS`; 1000 without it.
+    pub rows: Option<Expr>,
+    pub on_error: OnError,
+    /// `REPORT STATUS AS s`.
+    pub status: Option<String>,
+}
+
+/// What a batch that fails does to the ones after it. Those before it stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnError {
+    Fail,
+    Continue,
+    Break,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +181,8 @@ pub struct NodePat {
     /// Every label must hold; a node has exactly one label.
     pub labels: Vec<String>,
     pub props: Vec<(String, Expr)>,
+    /// A property map was written, even an empty one: `(n {})`.
+    pub map: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -338,6 +390,11 @@ pub const AGGREGATES: [&str; 10] = [
 ];
 
 impl Expr {
+    /// Whether `test` holds for this expression or one inside it.
+    pub fn any(&self, test: &dyn Fn(&Expr) -> bool) -> bool {
+        test(self) || self.children().into_iter().any(|e| e.any(test))
+    }
+
     /// Whether this expression contains an aggregate (outside nested list scopes).
     pub fn has_aggregate(&self) -> bool {
         match self {
@@ -362,12 +419,6 @@ impl Expr {
     pub fn reads_graph(&self) -> bool {
         matches!(self, Expr::Exists(..) | Expr::Subquery { .. })
             || self.children().into_iter().any(Expr::reads_graph)
-    }
-
-    /// Whether this expression can differ between two evaluations of one statement.
-    pub fn is_random(&self) -> bool {
-        matches!(self, Expr::Call { name, .. } if name == "rand" || name == "randomuuid")
-            || self.children().into_iter().any(Expr::is_random)
     }
 
     /// Direct subexpressions (patterns inside `Exists` and nested queries are not included).

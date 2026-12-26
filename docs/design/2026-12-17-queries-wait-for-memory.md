@@ -152,7 +152,8 @@ so, with the limit, instead of `query allocation guard exceeded`.
 
 ## What is still refused
 
-`M` is `Neo.TransientError.General.MemoryPressure`.
+`M` is `Neo.TransientError.General.MemoryPressure`; since 0.46 `statement_limit` answers
+`Neo.ClientError.Statement.MemoryLimitExceeded` instead.
 
 | Reason | Query shape | Code |
 |---|---|---|

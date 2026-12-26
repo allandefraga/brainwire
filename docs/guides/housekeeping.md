@@ -14,7 +14,9 @@ flowchart TD
     I -- no, idle --> F[flush memtables<br/>WAL becomes obsolete]
     F --> C{level-0 files or<br/>tombstones above threshold?}
     C -- yes --> K[compact that family]
-    I -- yes --> L
+    I -- yes --> E{commits refused<br/>for lack of disk?}
+    E -- yes --> F
+    E -- no --> L
     C -- no --> L
     K --> L[trim RocksDB info logs]
     L --> S{scan due?<br/>every scan_interval_secs}
@@ -32,10 +34,10 @@ flowchart TD
 
 | Routine | What | When |
 | --- | --- | --- |
-| `flush` | Memtables of a database with no write since the previous run are flushed to SST files. RocksDB then deletes the WAL, so a restart replays almost nothing. Acknowledged data is never dropped: a WAL file goes only after every family with data in it is on disk. | every run, idle databases |
-| `compaction` | A column family with `compact_l0_files` level-0 files, or whose deletions are `compact_tombstone_percent` of its entries (at least 1,000), is compacted down to the last level. Automatic compactions continue beside it. SST files written with many deletions (an ontology reset, a large `DETACH DELETE`) are also marked for compaction by RocksDB at once. | every run, idle databases |
+| `flush` | Memtables of a database with no write since the previous run are flushed to SST files. RocksDB then deletes the WAL, so a restart replays almost nothing. Acknowledged data is never dropped: a WAL file goes only after every family with data in it is on disk. | every run: idle databases, and any whose commits are [refused for lack of disk](../durability.md#what-is-written-and-when-a-commit-is-acknowledged) |
+| `compaction` | A column family with `compact_l0_files` level-0 files, or whose deletions are `compact_tombstone_percent` of its entries (at least 1,000), is compacted down to the last level. A family larger than the free space of a nearly full volume is left alone and named in the log. Automatic compactions continue beside it. SST files written with many deletions (an ontology reset, a large `DETACH DELETE`) are also marked for compaction by RocksDB at once. | every run: idle databases, and any whose commits are [refused for lack of disk](../durability.md#what-is-written-and-when-a-commit-is-acknowledged) |
 | `info_logs` | RocksDB keeps `rocksdb_log_keep` info logs (`LOG`, `LOG.old.*`) and rotates one at `rocksdb_log_max_size`; housekeeping removes any older ones (for example those an earlier version left). | every run |
-| `orphans` | Scalar index, primary-key (`entity_id`), ACL and adjacency entries that point to a node that no longer exists. Deleted when `orphan_repair` is on, each batch in a transaction that checks the node is still missing. An orphaned edge loses both directions and its relationship-index entries. At most 100,000 of each kind per scan. The scan reads at most 1,000,000 keys per transaction and stops between chunks when the server shuts down, so its memory stays bounded on any store size. | every scan; the first one `scan_interval_secs` after startup, not at startup |
+| `orphans` | Scalar index, primary-key (`entity_id`), ACL and adjacency entries that point to a node that no longer exists. Deleted when `orphan_repair` is on, each batch in a transaction that checks the node is still missing. An orphaned edge loses both directions and its relationship-index entries. At most 100,000 of each kind per scan. The scan reads at most 1,000,000 keys per transaction and stops between chunks when the server shuts down. It remembers which nodes exist in one bit each (3 MB for 25 million nodes, never more than 256 MiB). | every scan; the first one `scan_interval_secs` after startup, not at startup |
 | `schema` | Labels with no node, relationship types with no edge, and scalar indexes with no entry. Dropped only with `schema_prune = true`, after `schema_prune_grace_secs`, or when an admin asks. | every scan |
 | `vgraph_cache` | Cache snapshot directories no virtual graph attaches, unfinished build directories, and the cache of a graph that is no longer served. A directory whose build is running is skipped. | every run |
 | `vgraph_spill` | DuckDB spill directories under `.vgraphs/.spill/serve` that no open source uses (the server also empties it at start). `vgraph` commands spill under `cli/`, which is never touched. | every run |
@@ -83,6 +85,12 @@ bulk_publish_drain_timeout_secs = 60  # how long a bulk publish waits for runnin
 and its scratch files after that many seconds without a call (checked every
 few hundred milliseconds and at each `db.bulk.begin`); the second bounds how long
 a publish waits for running work before it gives the database back untouched.
+
+A scan reads the whole graph: 50 million nodes and relationships took 5 minutes on a busy laptop.
+So it skips a graph nobody wrote to since a scan found it in order, and scans never take more than
+one part in 20 of the time: after one that took an hour, the next comes 20 hours later, whatever
+`scan_interval_secs` says. `dbms.housekeeping.run()` always reads everything. While a scan runs, the
+server still drops abandoned bulk sessions and frees space on a full disk.
 
 The grace period protects the window between an ontology apply and the first
 load: a label is not dropped the moment it is declared. It counts from when

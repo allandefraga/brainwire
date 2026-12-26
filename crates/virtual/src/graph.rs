@@ -57,6 +57,9 @@ pub struct VirtualGraph {
     inner: Arc<Inner>,
 }
 
+const CANNOT_SETTLE: &str =
+    "this virtual graph cannot apply the reader's denied_tables or property_scope";
+
 impl VirtualGraph {
     /// Opens the source and describes every mapped table once, for Cypher comparison semantics.
     /// No local cache, whatever the mapping says.
@@ -183,6 +186,12 @@ impl VirtualGraph {
     }
 
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
+        let settled = visibility
+            .filter(|v| v.needs_recorded_writers())
+            .map(|v| self.inner.mapping.settled(v).ok_or(CANNOT_SETTLE))
+            .transpose()
+            .map_err(|why| VirtualError::Procedure(ExecError::Forbidden(why)))?;
+        let visibility = settled.as_ref().or(visibility);
         let txn = self.inner.source.begin(visibility)?;
         let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
         Ok(VirtualTxn {
@@ -497,25 +506,23 @@ pub(crate) fn exec(e: ExecError) -> VirtualError {
         | ExecError::MemoryPoolExhausted { .. }
         | ExecError::ListTooLarge { .. }
         | ExecError::ProcessMemoryLimit { .. }) => VirtualError::Memory(e),
+        e @ ExecError::Statement { .. } => VirtualError::Procedure(e),
         e => VirtualError::Semantic(e.to_string()),
     }
-}
-
-fn is_write(c: &Clause) -> bool {
-    matches!(
-        c,
-        Clause::Merge { .. }
-            | Clause::Create(_)
-            | Clause::Set(_)
-            | Clause::Remove(_)
-            | Clause::Delete { .. }
-    )
 }
 
 /// Full-text indexes exist only on stored graphs (design §10).
 fn is_fulltext(c: &Clause) -> bool {
     matches!(c, Clause::Call { name, .. }
         if name == "db.createFulltextIndex" || name.starts_with("db.index.fulltext."))
+}
+
+/// Vector indexes too.
+fn is_vector(c: &Clause) -> bool {
+    matches!(c, Clause::Call { name, .. }
+        if name == "db.createVectorIndex"
+            || name.starts_with("db.index.vector.")
+            || name.starts_with("db.idx.vector."))
 }
 
 /// `EXPLAIN` (any case) and the rest of the statement.
@@ -817,16 +824,14 @@ impl VirtualTxn {
         };
         let parsed =
             brainwire_cypher::parse(text).map_err(|e| VirtualError::Syntax(e.to_string()))?;
-        let clauses = || {
-            parsed
-                .clauses
-                .iter()
-                .chain(parsed.unions.iter().flat_map(|(_, c)| c))
-        };
+        let clauses = || parsed.deep_clauses().into_iter();
         if clauses().any(is_fulltext) {
             return Err(VirtualError::FulltextUnavailable);
         }
-        let writes = clauses().any(is_write);
+        if clauses().any(is_vector) {
+            return Err(VirtualError::VectorUnavailable);
+        }
+        let writes = clauses().any(Clause::writes);
         if writes {
             return Err(VirtualError::ReadOnly);
         }
@@ -1134,6 +1139,9 @@ fn translate_error(e: TranslateError) -> VirtualError {
             construct: construct.into(),
         },
         TranslateError::Semantic(m) => VirtualError::Semantic(m),
+        TranslateError::MissingParameter(p) => {
+            VirtualError::Procedure(ExecError::ParameterMissing(p))
+        }
     }
 }
 

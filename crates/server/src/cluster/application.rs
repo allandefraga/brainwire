@@ -144,7 +144,7 @@ impl GraphApplication {
                 Some(_) => {}
                 None => {
                     database
-                        .apply_ontology(&mapping)
+                        .apply_replica_ontology(&mapping)
                         .map_err(|_| "cannot initialize committed ontology")?;
                 }
             }
@@ -489,7 +489,7 @@ mod tests {
             let original = databases
                 .create("pages")
                 .unwrap()
-                .apply_ontology(&conflicting)
+                .apply_replica_ontology(&conflicting)
                 .unwrap();
             drop(app);
             drop(databases);

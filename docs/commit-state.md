@@ -60,9 +60,12 @@ The checkpoint CLI also includes the position captured in its receipt; see
   empty graph and legacy stores whose earlier commits were never counted.
   Their first new nonempty commit establishes position 1; historical commit
   counts cannot be reconstructed from it.
-- It is neither an as-of query argument nor an ingestion source offset, causal
-  Bolt bookmark, cluster term/index or globally unique commit ID. Production
-  Bolt still returns no fabricated causal bookmark.
+- It is neither an as-of query argument nor an ingestion source offset, cluster
+  term/index or globally unique commit ID.
+- A Bolt bookmark is this position under the name of its graph
+  (`brainwire:<graph>:<position>`): it names a commit of that store. The server
+  checks its form and never waits for it. See
+  [transactions](transactions.md#query-summary-and-bookmarks).
 
 For resumable ingestion, commit the source cursor and its batch of graph writes
 in the same transaction. Reading this counter alone cannot determine which

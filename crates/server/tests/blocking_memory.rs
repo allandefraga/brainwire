@@ -188,7 +188,7 @@ fn order_by_distinct_and_aggregation_refuse_with_rollback_and_release_memory() {
         assert_eq!(
             failure.get("code"),
             Some(&PackValue::String(
-                "Neo.TransientError.General.MemoryPressure".into()
+                "Neo.ClientError.Statement.MemoryLimitExceeded".into()
             )),
             "read-only {query}: {failure:?}"
         );
@@ -204,7 +204,7 @@ fn order_by_distinct_and_aggregation_refuse_with_rollback_and_release_memory() {
         assert_eq!(
             failure.get("code"),
             Some(&PackValue::String(
-                "Neo.TransientError.General.MemoryPressure".into()
+                "Neo.ClientError.Statement.MemoryLimitExceeded".into()
             )),
             "{query}: {failure:?}"
         );

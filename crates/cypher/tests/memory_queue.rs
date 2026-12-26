@@ -217,9 +217,9 @@ fn a_read_that_sent_a_row_is_never_run_again() {
 fn a_heavy_read_that_waits_for_slow_ones_does_not_hold_up_the_others() {
     let f = fixture();
     // Needs almost the whole pool, in one list.
-    const ALL: &str = "UNWIND range(0, 99) AS a UNWIND range(1, 450) AS b \
+    const ALL: &str = "UNWIND range(0, 99) AS a UNWIND range(1, 600) AS b \
                        WITH collect(a * b) AS ids RETURN size(ids)";
-    assert_eq!(f.read(ALL), 45_000);
+    assert_eq!(f.read(ALL), 60_000);
     let peak = f.pool.usage().peak_bytes;
     assert!(peak > POOL / 4 * 3, "{peak}");
     // Never waits itself, like a result that a slow client reads: not everybody is stuck.
@@ -233,7 +233,7 @@ fn a_heavy_read_that_waits_for_slow_ones_does_not_hold_up_the_others() {
         assert!(asked.elapsed() < Duration::from_secs(10));
         assert!(!heavy.is_finished());
         drop(holder);
-        assert_eq!(heavy.join().unwrap(), 45_001);
+        assert_eq!(heavy.join().unwrap(), 60_001);
     });
     assert_eq!(f.pool.usage().waits_refused, 0);
 }

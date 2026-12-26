@@ -18,13 +18,14 @@ use crate::databases::Databases;
 const PROCEDURES: [(&str, &[&str]); 0] = [];
 
 #[cfg(feature = "virtual-duckdb-engine")]
-const PROCEDURES: [(&str, &[&str]); 7] = [
+const PROCEDURES: [(&str, &[&str]); 8] = [
     ("dbms.vgraph.create", &["name", "status", "detail"]),
     ("dbms.vgraph.drop", &["name"]),
     (
         "dbms.vgraph.list",
         &["name", "kind", "status", "credentials", "mapping_digest"],
     ),
+    ("dbms.vgraph.show", &["name", "mapping"]),
     ("dbms.vgraph.setCredentials", &["name", "status", "detail"]),
     ("db.hybrid.attach", &["graph", "attached"]),
     ("db.hybrid.detach", &["graph", "attached"]),
@@ -43,22 +44,12 @@ fn argument(message: impl Into<String>) -> EngineError {
 fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineError> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
-        Expr::Param(p) => {
-            let value = params.get(p).ok_or_else(|| {
-                error(
-                    "Neo.ClientError.Statement.ParameterMissing",
-                    format!("parameter ${p} is missing"),
-                )
-            })?;
-            // `db.bulk.*` writes these maps as they are: the disk has no temporal types.
-            match value.temporal() {
-                Some(t) => Err(argument(format!(
-                    "a {} cannot be stored in a property: send its ISO text",
-                    t.type_name()
-                ))),
-                None => Ok(value.clone()),
-            }
-        }
+        Expr::Param(p) => params.get(p).cloned().ok_or_else(|| {
+            error(
+                "Neo.ClientError.Statement.ParameterMissing",
+                format!("parameter ${p} is missing"),
+            )
+        }),
         Expr::Map(items) => items
             .iter()
             .map(|(k, e)| Ok((k.clone(), value(e, params)?)))
@@ -189,7 +180,9 @@ fn run(
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
     // An instance admin with a read grant is an observer: it lists and reads status only.
-    let observes = name.ends_with(".list") || name.ends_with(".status");
+    let observes = [".list", ".show", ".status"]
+        .iter()
+        .any(|read| name.ends_with(read));
     if !is_admin(access) || !(write || observes) {
         return Err(forbidden());
     }
@@ -298,6 +291,13 @@ fn run(
                 .collect()
         }
         #[cfg(feature = "virtual-duckdb-engine")]
+        "dbms.vgraph.show" => {
+            arity(1..=1)?;
+            let vgraph = text(&args[0], "name")?;
+            let mapping = databases.vgraph_show(&vgraph).map_err(failed)?;
+            vec![vec![s(vgraph), s(mapping)]]
+        }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.setCredentials" => {
             arity(2..=2)?;
             let vgraph = text(&args[0], "name")?;
@@ -366,5 +366,6 @@ fn run(
             .map(|row| picks.iter().map(|(i, _)| row[*i].clone()).collect())
             .collect(),
         memory: None,
+        summary: vec![],
     })
 }

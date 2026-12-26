@@ -3,312 +3,72 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Brainwire is an open source graph database for connected data. Model relationships, query them with Cypher and explore the graph from your terminal.">
-  <meta name="theme-color" content="#f8f9fb">
-  <title>Brainwire documentation · Start, build, operate</title>
+  <meta name="description" content="Brainwire is an open source graph database that shows each reader only what they are allowed to see. Cypher over Bolt, full-text and vector search, one server you run yourself.">
+  <title>Brainwire · The graph database that knows who is asking</title>
   <link rel="icon" href="assets/brainwire-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <link rel="alternate" hreflang="pt-BR" href="pt-br.html">
 </head>
-<body>
-<a class="skip" href="#main">Skip to documentation</a>
-<div class="docs-layout">
-  <aside class="sidebar">
-    <a class="brand" href="#overview" aria-label="Brainwire documentation home"><img src="assets/brainwire-logo.svg" alt="Brainwire" width="500" height="128"></a>
-    <div class="edition"><span class="edition-label">Documentation</span><span>v0.45.0 <!-- brainwire-release-version --></span></div>
-    <nav class="section-nav" aria-label="Documentation sections">
-      <span class="nav-label">GET STARTED</span>
-      <a href="#overview">Introduction</a>
-      <a href="#start">Choose how to run</a>
-      <a href="#homebrew">Install with Homebrew</a>
-      <a href="#docker">Run with Docker</a>
-      <a href="#cli">Build from source</a>
-      <a href="#python">Python client</a>
-      <span class="nav-label">UNDERSTAND</span>
-      <a href="#architecture">Architecture</a>
-      <a href="#features">Capabilities</a>
-      <a href="#ingestion">Bring your data</a>
-      <a href="#virtual">Virtual graphs</a>
-      <a href="#terminal">Terminal workspace</a>
-      <a href="#use-cases">Use cases</a>
-      <a href="#agent-memory">Agent context example</a>
-      <span class="nav-label">GO FURTHER</span>
-      <a href="#path">Load to permissions</a>
-      <a href="#operate">Operate a graph</a>
-      <a href="#limits">Deployment limits</a>
-      <a href="#guides">All guides</a>
-    </nav>
-    <div class="sidebar-footer"><span><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a> · Rust · RocksDB</span><a href="https://github.com/allandefraga/brainwire">View repository <span aria-hidden="true">↗</span></a></div>
-  </aside>
-
-  <main id="main">
-    <header class="topbar"><span>Docs <span class="crumb" aria-hidden="true">/</span> Overview</span><div><a href="pt-br.html" lang="pt-BR" hreflang="pt-BR">Português</a><a href="https://github.com/allandefraga/brainwire/releases">Releases <span aria-hidden="true">↗</span></a></div></header>
-
-    <section id="overview" class="intro">
-      <p class="eyebrow"><span class="status-dot" aria-hidden="true"></span> OPEN SOURCE · APACHE 2.0</p>
-      <h1>Brainwire graph database</h1>
-      <p class="intro-copy">Store a graph locally, connect over Bolt or query mapped tables in place. Start with a single Cypher query and inspect the result in your terminal.</p>
-      <div class="actions"><a class="button primary" href="#start">Create a graph <span aria-hidden="true">→</span></a><a class="button secondary" href="#terminal">Explore the graph</a></div>
-      <p class="release-line"><span class="badge">Release</span> v0.45.0 <!-- brainwire-release-version --> <span class="dot-separator" aria-hidden="true">·</span> <a href="#limits">Review deployment limits</a></p>
-      <div class="entry-grid"><a href="#start"><span class="entry-number" aria-hidden="true">↳</span><strong>Start a graph</strong><span>Local CLI or Docker server</span></a><a href="#use-cases"><span class="entry-number" aria-hidden="true">↳</span><strong>See use cases</strong><span>Knowledge graphs, dependencies and agents</span></a><a href="#ingestion"><span class="entry-number" aria-hidden="true">↳</span><strong>Bring your data</strong><span>Import from DuckDB, DuckLake or Obsidian</span></a></div>
-    </section>
-
-    <section id="start" class="doc-section">
-      <div class="section-head"><p class="eyebrow">QUICKSTART</p><h2>Choose how to run Brainwire</h2></div>
-      <div class="two-column">
-        <article><h3>Local CLI on macOS</h3><p>Install with Homebrew, create a graph on disk and run Cypher in your terminal.</p><a href="#homebrew">Install and run a query →</a></article>
-        <article><h3>Docker server on Linux or macOS</h3><p>Start a Bolt server for applications and connected clients. Docker Compose keeps the demo graph in a named volume across container restarts.</p><a href="#docker">Start the Docker demo →</a></article>
-      </div>
-      <p class="next-link"><a href="#docker-quickstart">Try one query in Docker →</a> <a href="#cli">Build the native CLI from source →</a></p>
-    </section>
-
-    <section id="docker-quickstart" class="doc-section">
-      <div class="section-head"><h2>Try one query in Docker</h2><p>The public image includes a small example schema. Create two nodes and see the relationship in the result.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal</span><button type="button" data-copy="docker-query" aria-label="Copy Docker query">Copy</button></div><pre><code id="docker-query">BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
-docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
+<body class="landing">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar" id="overview">
+  <a class="brand" href="#overview" aria-label="Brainwire"><img src="assets/brainwire-logo.svg" alt="Brainwire" width="500" height="128"></a>
+  <nav><a href="#start">Quickstart</a><a href="#guides">Guides</a><a href="#limits">Limits</a><a href="pt-br.html" lang="pt-BR">Português</a><a href="https://github.com/allandefraga/brainwire">GitHub</a></nav>
+</header>
+<main id="main">
+  <section class="hero">
+    <div>
+      <h1>The graph database that knows who is asking</h1>
+      <p class="lede">Brainwire stores how your data connects, answers in Cypher, and shows each reader only what they are allowed to see. Open source, one server, yours.</p>
+      <p class="actions"><a class="button primary" href="#start">Run your first query</a> <a class="button" href="#guides">Browse the guides</a></p>
+      <p class="version">v0.45.0 <!-- brainwire-release-version --> · Apache 2.0</p>
+    </div>
+    <div class="readers" role="group" aria-label="Same question, two people">
+      <p class="readers-title">Same question, two people</p>
+      <input type="radio" name="reader" id="reader-a" checked><label for="reader-a">Finance lead</label>
+      <input type="radio" name="reader" id="reader-b"><label for="reader-b">Support agent</label>
+      <pre><code>MATCH (c:Customer {name: 'Acme'})--(x)
+RETURN c.name, x.kind, x.detail</code></pre>
+      <table><thead><tr><th>customer</th><th>kind</th><th>detail</th></tr></thead><tbody><tr class="closed"><td>Acme</td><td>renewal</td><td>signed, 2027</td></tr><tr class="open"><td>Acme</td><td>ticket</td><td>cannot log in</td></tr><tr class="closed"><td>Acme</td><td>invoice</td><td>overdue</td></tr></tbody></table>
+      <p class="note a"><b>3 rows.</b> Can read contracts, invoices and tickets.</p>
+      <p class="note b"><b>1 row.</b> Can read tickets. The other two rows were never sent.</p>
+    </div>
+  </section>
+  <section>
+    <h2>What you get</h2>
+    <div class="cards"><article><h3>Ask</h3><p>Cypher over Bolt, checked against the openCypher suite on every change. Full-text and vector search work inside the same query.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Full-text</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/vectors.md">Vectors</a></p></article><article><h3>Protect</h3><p>Permissions live in the engine, on every node. Forget a WHERE in your app and hidden rows stay hidden. A deny always wins.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/node-acl.md">Permissions</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/bolt-auth.md">Service tokens</a></p></article><article><h3>Connect</h3><p>Load new data in bulk while the server runs, or leave the tables where they are and query them as a graph.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-bulk-load.md">Bulk load</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graphs</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/hybrid-graphs.md">Hybrid graphs</a></p></article><article><h3>Sleep</h3><p>A write is on disk before you hear “ok”. Back up without stopping. The server reads its memory limit and sizes itself.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/durability.md">Durability</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backups</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory</a></p></article></div>
+  </section>
+  <section id="start">
+    <h2>Your first graph, in one command</h2>
+    <p>You need Docker. This creates two connected nodes, prints the connection, and leaves nothing behind.</p>
+    <div class="code-block"><button type="button" data-done="Copied">Copy</button><pre><code id="query">BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+docker run --rm --network none &quot;$BRAINWIRE_IMAGE&quot; cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
-  --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]-&gt;(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"</code></pre></div>
-      <div class="result"><span>Rows</span><code>[["Ada", "IN_SEGMENT", "beta"]]</code></div>
-      <p>Docker removes this disposable graph when the command exits. <a href="#docker">Start the server with a persistent volume →</a></p>
-    </section>
-
-    <section id="homebrew" class="doc-section">
-      <div class="section-head"><h2>Open a local graph on macOS</h2><p>Check the installed version with <code>brew info allandefraga/brainwire/brainwire</code>. Install it, link a project to a decision and query that relationship with <code>brainwire</code>.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · macOS</span><button type="button" data-copy="brew-code" aria-label="Copy Homebrew quickstart">Copy</button></div><pre><code id="brew-code">brew install allandefraga/brainwire/brainwire
-brainwire_prefix="$(brew --prefix allandefraga/brainwire/brainwire)"
-export PATH="$brainwire_prefix/bin:$PATH"
-graph_dir="$(mktemp -d)"
-brainwire cypher --database "$graph_dir/graph" \
-  --ontology "$brainwire_prefix/share/brainwire/company-ontology.json" \
-  --query "CREATE (:Project {entity_id:'release', name:'Release'})-[:HAS_DECISION]->(:Decision {entity_id:'retry', title:'Retry failed requests'})"
-brainwire cypher --database "$graph_dir/graph" \
-  --query "MATCH (p:Project)-[:HAS_DECISION]->(d:Decision) RETURN p.name AS project, d.title AS decision"</code></pre></div>
-      <div class="result"><span>Result</span><code>{"fields":["project","decision"],"rows":[["Release","Retry failed requests"]]}</code></div>
-      <p>One process can open a RocksDB graph directory at a time. For concurrent clients, use <code>brainwire serve</code> or Docker Compose and connect over Bolt.</p>
-      <p class="next-link"><a href="https://github.com/allandefraga/homebrew-brainwire">Homebrew tap →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/homebrew.md">macOS guide →</a> <a href="#cli">Build the native CLI →</a></p>
-    </section>
-
-    <section id="docker" class="doc-section">
-      <h2>Start the Docker demo</h2>
-      <p>You need Git and Docker with Compose. Public Brainwire images require no registry login. On macOS with Colima running, run <code>export DOCKER_CONTEXT=colima</code> before the Docker commands.</p>
-      <div class="code-block"><div class="code-header"><span>Terminal</span><button type="button" data-copy="start-code" aria-label="Copy Docker quickstart">Copy</button></div><pre><code id="start-code">git clone --branch v0.45.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
-cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
-docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
-  up --no-build --pull always --wait --wait-timeout 900</code></pre></div>
-      <dl class="connection-details"><div><dt>Connection</dt><dd><code>bolt://127.0.0.1:7687</code></dd></div><div><dt>Graph</dt><dd><code>demo</code></dd></div><div><dt>Data</dt><dd>Persistent Docker volume</dd></div></dl>
-      <aside class="callout"><span class="callout-icon" aria-hidden="true">i</span><div><strong>A local demo, with synthetic data.</strong><p>Authentication is disabled. Use a trusted host and container network: other containers on the same network can reach the service. Use Docker Engine 28 or newer; <a href="https://docs.docker.com/engine/network/port-publishing/">older engines can expose localhost ports to the local network</a>. For shared access, use an <a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-containers.md">auth policy</a> and a <a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-transport.md">verified encrypted boundary</a>. If port 7687 is busy, set <code>BRAINWIRE_BIND_PORT=17687</code> before starting.</p></div></aside>
-      <p class="next-link"><a href="#python">Write and query your first relationship →</a> <a href="#operate">Check readiness and stop the demo →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/container.md">Docker guide →</a></p>
-    </section>
-
-    <section id="cli" class="doc-section">
-      <div class="section-head"><p class="eyebrow">NATIVE CLI</p><h2>Query a graph without starting a server</h2><p>Build from a source checkout with the repository's pinned Rust toolchain, a C++ compiler, libclang, CMake and pkg-config. Then create and query the project-to-decision relationship.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · repository root</span><button type="button" data-copy="build-code" aria-label="Copy native build commands">Copy</button></div><pre><code id="build-code">cargo fetch --locked
-cargo build --locked --offline -p brainwire-server --bin brainwire
-./target/debug/brainwire --version</code></pre></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · disposable graph</span><button type="button" data-copy="local-query" aria-label="Copy local graph commands">Copy</button></div><pre><code id="local-query">graph_dir=$(mktemp -d)
-./target/debug/brainwire cypher --database "$graph_dir/graph" \
-  --ontology examples/company_brain/ontology.json \
-  --query "CREATE (:Project {entity_id:'release', name:'Release'})-[:HAS_DECISION]->(:Decision {entity_id:'retry', title:'Retry failed requests'})"
-./target/debug/brainwire cypher --database "$graph_dir/graph" \
-  --query "MATCH (p:Project)-[:HAS_DECISION]->(d:Decision) RETURN p.name AS project, d.title AS decision"</code></pre></div>
-      <div class="result"><span>Result</span><code>{"fields":["project","decision"],"rows":[["Release","Retry failed requests"]]}</code></div>
-      <p>One process can open a RocksDB graph directory at a time. For concurrent clients, start <code>brainwire serve</code> and connect over Bolt. The command <code>brainwire config show</code> displays the server configuration.</p>
-      <p class="next-link">Inspect index metadata with <code>SHOW INDEXES</code>. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">CLI and Cypher reference →</a></p>
-    </section>
-
-    <section id="python" class="doc-section">
-      <div class="section-head"><p class="eyebrow">OPTIONAL CLIENT</p><h2>Connect from Python</h2><p>Use this path for a Python application or the Python examples. Install the helper from the checkout and connect to a running Brainwire server over Bolt.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · repository root</span><button type="button" data-copy="python-install" aria-label="Copy Python setup">Copy</button></div><pre><code id="python-install">python3 scripts/setup_python.py</code></pre></div>
-      <p>Run the example with <code>.venv-brainwire/bin/python</code> while the Docker demo is running. If you chose a different host port, replace <code>7687</code> in the connection URL with that port.</p>
-      <div class="code-block"><div class="code-header"><span>Python</span><button type="button" data-copy="python-code" aria-label="Copy Python graph example">Copy</button></div><pre><code id="python-code">from brainwire import connect
-
-with connect("bolt://127.0.0.1:7687", "demo", auth=None) as graph:
-    graph.upsert_node("Customer", "customer-1", {"name": "Ada"})
-    graph.upsert_node("Segment", "segment-1", {"name": "beta"})
-    graph.upsert_edge(
-        ("Customer", "customer-1"), "IN_SEGMENT", ("Segment", "segment-1")
-    )
-    print(graph.run_cypher("""
-        MATCH (c:Customer)-[:IN_SEGMENT]->(s:Segment)
-        RETURN c.name AS customer, s.name AS segment
-    """))</code></pre></div>
-      <div class="result"><span>Result</span><code>[{'customer': 'Ada', 'segment': 'beta'}]</code></div>
-      <p>The demo already declares these types. For your own graph, start with an ontology. Use parameters for values and bounded batches for imports. If a write's commit outcome is unknown, reconcile it before retrying.</p>
-      <p>Subqueries, dates and graph algorithms work in the same language:</p>
-      <div class="code-block"><div class="code-header"><span>Cypher</span><button type="button" data-copy="cypher-more" aria-label="Copy Cypher examples">Copy</button></div><pre><code id="cypher-more">MATCH (a:Page) WHERE EXISTS { (a)-[:LINK]->(b) WHERE b.score &gt; 1 } RETURN a
-
-MATCH (c:Contract) WHERE date(c.ends_at) &lt; date() + duration('P30D') RETURN c.name
-
-MATCH (a:Page {entity_id: 'home'}) CALL algo.BFS(a, 2, null) YIELD nodes RETURN nodes</code></pre></div>
-      <div class="inline-links"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/python-client.md">Python and batches →</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Supported Cypher →</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-catalog.md">Declare your schema →</a></div>
-    </section>
-
-    <section id="architecture" class="doc-section">
-      <div class="section-head"><p class="eyebrow">ARCHITECTURE</p><h2>One engine, clear layers.</h2><p>Your application connects over Bolt. The Rust engine executes the supported Cypher subset and stores graph records in RocksDB on persistent disk.</p></div>
-      <figure class="architecture" aria-labelledby="architecture-caption">
-        <div class="architecture-top"><div class="architecture-node"><span class="layer">YOUR APPLICATION</span><strong>Python or a Bolt client</strong><span>Writes · queries · ingestion</span></div><div class="architecture-node"><span class="layer">TERMINAL WORKSPACE</span><strong>Inspect the running graph</strong><span>Schema · indexes · memory · sample</span></div></div>
-        <div class="architecture-link"><span>Bolt connection</span><span aria-hidden="true">↓</span></div>
-        <div class="architecture-engine"><span class="layer">BRAINWIRE · RUST</span><strong>Graph engine</strong><ul class="architecture-steps"><li><strong>Permissions</strong><span>Identity · graph grants · node visibility</span></li><li><strong>Queries</strong><span>Cypher · ontology · indexes · transactions</span></li><li><strong>Memory controls</strong><span>Query reservations · pressure admission</span></li></ul></div>
-        <div class="architecture-link"><span>Durable storage</span><span aria-hidden="true">↓</span></div>
-        <div class="architecture-storage"><strong>RocksDB</strong><span>WAL · memtables · SST files</span><code>Persistent local volume</code></div>
-        <figcaption id="architecture-caption">The standard deployment: one server owns each open graph store. Keep the volume when replacing or restarting its container.</figcaption>
-      </figure>
-      <aside class="replication-note"><span class="layer">OPTIONAL · EXPERIMENTAL</span><strong>Evaluate three-voter Raft separately.</strong><p>Each voter uses its own storage. Extra pods do not automatically replicate a graph; multi-machine failover remains unqualified.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/quorum-replication.md">Replication setup and boundaries →</a></aside>
-      <div class="two-column"><article><h3>When you write</h3><p>The server checks access, executes a transaction and commits changes through the storage layer. The write-ahead log supports recovery before memory buffers flush into disk tables.</p></article><article><h3>When you read</h3><p>The engine uses the query's transaction view, visibility rules and available indexes. Query budgets and timeouts bound supported work; some query shapes still scan.</p></article></div>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/architecture.md">Architecture guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/serve.md">Server configuration →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/quorum-replication.md">Experimental replication →</a></p>
-    </section>
-
-    <section id="features" class="doc-section">
-      <div class="section-head"><p class="eyebrow">CAPABILITIES</p><h2>Build with relationships.</h2><p>Use the graph as a durable data layer. Define what can connect and query the resulting nodes and relationships.</p></div>
-      <div class="feature-grid">
-        <article><span class="feature-symbol" aria-hidden="true">↗</span><h3>Graph + Cypher</h3><p>Nodes, typed relationships and properties. Read, create, merge, update and delete through the documented Cypher subset.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Query guide →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">◇</span><h3>Explicit ontology</h3><p>Declare labels, relationships and descriptions. New standalone graphs can enforce optional scalar property types.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/typed-properties.md">Typed properties →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">≋</span><h3>Application timelines</h3><p>Store explicit event nodes or keyed relationships. The Python example reads event pages by time and identity.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/temporal-data.md">Timeline model →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">∑</span><h3>Named metrics</h3><p>Define count, sum and average questions for one node type. The Python example uses the caller's permissions and rejects excess groups.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/semantic-metrics.md">Metric example →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">⇄</span><h3>Incremental writes</h3><p>Apply updates to a graph in bounded batches. The standalone ingestion examples include checkpoint and recovery workflows.</p><a href="#ingestion">DuckDB and DuckLake →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">▤</span><h3>Visible operations</h3><p>Inspect indexes, query-memory counters, persistent files and recovery. Keep a tested checkpoint outside the running volume.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup and restore →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">⌕</span><h3>Full-text search</h3><p>BM25 indexes over node properties with Neo4j's syntax. Results use the transaction's snapshot and each reader's node visibility.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Full-text guide →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">◎</span><h3>Virtual graphs</h3><p>Query tables in DuckDB, DuckLake, Parquet or Delta with Cypher, without copying them. Each transaction reads one pinned snapshot.</p><a href="#virtual">Lakehouse sources →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">⇪</span><h3>Online bulk load</h3><p>Stream a first load into a running server with <code>db.bulk.*</code> and publish it with the SST bulk loader. The database pauses for a moment; other databases keep serving.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-bulk-load.md">Bulk load guide →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">⤓</span><h3>Materialize</h3><p>Copy a virtual graph into a stored graph. A first load writes sorted RocksDB files directly: 4M nodes and 4M relationships in about 17 s. Later runs write only changed rows.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#11-materialize-into-a-stored-graph">Materialize guide →</a></article>
-      </div>
-    </section>
-
-    <section id="ingestion" class="doc-section">
-      <div class="section-head"><p class="eyebrow">INGESTION</p><h2>Load a table and keep the graph current</h2><p>Map source columns to node and relationship properties. Start with a full load, then rerun the importer when the source changes. These examples target standalone graphs.</p></div>
-      <div class="two-column">
-        <article><h3>DuckDB</h3><p>Compare snapshots of a local table. A private journal tracks batches for resuming interrupted runs. Enable deletions explicitly for an authoritative source.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/duckdb-sync.md">Sync a DuckDB table →</a></article>
-        <article><h3>DuckLake</h3><p>Read a mapped table at pinned snapshots and apply changes in batches. Each batch checks the source lease before writing.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/parallel-ingestion.md#ducklake-full-load-then-incremental">Sync a DuckLake table →</a></article>
-      </div>
-      <p>For Obsidian, preview a small Markdown vault and import its notes and wikilinks once into a dedicated empty graph. Choose graph permissions before copying notes. <a href="https://github.com/allandefraga/brainwire/blob/main/examples/obsidian/README.md">Obsidian example →</a></p>
-    </section>
-
-    <section id="virtual" class="doc-section">
-      <div class="section-head"><p class="eyebrow">VIRTUAL GRAPHS</p><h2>Query lakehouse tables as a graph</h2><p>A virtual graph maps tables to node labels and relationship types. Each Cypher statement becomes one DuckDB SQL query over the source, so no data is copied. Use the <code>-virtual</code> image of a release (<code>ghcr.io/allandefraga/brainwire:&lt;tag&gt;-virtual</code>) or build with the <code>virtual-duckdb</code> feature.</p></div>
-      <div class="two-column">
-        <article><h3>DuckDB and DuckLake</h3><p>Read a DuckDB file, a directory of DuckDB files or a DuckLake catalog, including a Postgres catalog with data in object storage. A DuckLake transaction reads one pinned snapshot.</p></article>
-        <article><h3>Parquet and Delta</h3><p>Read local files or object storage (AWS S3 or S3-compatible stores such as MinIO and R2) through the host's credential chain. Delta tables written by Databricks are read directly from storage, without SQL warehouse compute. CI tests these paths against MinIO and Postgres containers.</p></article>
-        <article><h3>Redshift and Databricks, live</h3><p>Read a Redshift cluster (PostgreSQL wire protocol, TLS) or a Databricks SQL warehouse (Statement Execution API) while the graph is queried. Filters, keys, limits and aggregates over one table go to the warehouse, and DuckDB evaluates the rest. A transaction reads one snapshot: one Redshift transaction, one pinned Delta version per Databricks table. Credentials come from the environment, and a row cap guards every scan. For large graphs, an <code>UNLOAD</code> to Parquet or a Delta table read from storage still avoids warehouse compute.</p></article>
-        <article><h3>Unity Catalog and Fabric</h3><p>Read a Databricks table's Delta files in place through Unity Catalog (temporary credentials, no SQL warehouse running), or the Delta tables of a Microsoft Fabric lakehouse from OneLake with a service principal. Each table is pinned at its Delta version per transaction. Both can take credentials per graph at run time.</p></article>
-        <article><h3>Local cache</h3><p>Enable <code>"cache": true</code> on supported sources to reuse a matching snapshot. Budget disk space for the local copy.</p></article>
-      </div>
-      <div class="code-block"><div class="code-header"><span>Terminal</span><button type="button" data-copy="virtual-code" aria-label="Copy virtual graph commands">Copy</button></div><pre><code id="virtual-code">brainwire vgraph create shop --mapping shop.json
-brainwire vgraph status shop
-brainwire serve   # Cypher over Bolt, database "shop"
-brainwire vgraph materialize shop --into shop_copy   # optional stored copy</code></pre></div>
-      <div class="two-column">
-        <article><h3>Reader access</h3><p>A matching deny overrides grants. Both endpoints must be visible to read a relationship. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/virtual-acl.md">Configure access</a></p></article>
-        <article><h3>Hybrid queries</h3><p>Join stored entities with mapped tables by key. Use <code>EXPLAIN</code> to inspect the split between local and remote work.</p></article>
-      </div>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graph guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/hybrid-graphs.md">Hybrid graphs →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#13-local-cache">Local cache →</a></p>
-    </section>
-
-    <section id="terminal" class="doc-section">
-      <div class="section-head"><p class="eyebrow">TERMINAL WORKSPACE</p><h2>See what is connected.</h2><p>Run the <a href="#python">Python example</a> to add a Customer and Segment to the Docker demo, then inspect their relationship in the read-only terminal workspace.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · repository root</span><button type="button" data-copy="tui-code" aria-label="Copy terminal workspace command">Copy</button></div><pre><code id="tui-code">docker compose -p brainwire-demo -f deploy/compose.demo.yaml exec brainwire \
-  brainwire shell --connect 127.0.0.1:7687 --graph demo \
-  --node-label Customer --entity-id customer-1 \
-  --edge-type IN_SEGMENT --target-label Segment</code></pre></div>
-      <div class="workspace-summary"><div><span>01</span><strong>Schema</strong><p>Allowed types and relationships</p></div><div><span>02</span><strong>Memory</strong><p>Query reservations, process RSS and refusals</p></div><div><span>03</span><strong>Indexes</strong><p>Declarations and readiness</p></div><div><span>04</span><strong>Graph sample</strong><p>Bounded outgoing relationships</p></div><div><span>05</span><strong>Disk</strong><p>WAL, SST files and levels</p></div></div>
-      <p><kbd>Tab</kbd> changes panes, <kbd>r</kbd> refreshes, <kbd>?</kbd> opens help and <kbd>q</kbd> exits. Add <code>--lang pt-BR</code> for Portuguese. Protected servers require credentials and grants; memory and disk telemetry require instance-admin access.</p>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/status-panel.md">Read the status panel →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/connected-status.md">Connected workspace →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/tui-demo.md">Demo and offline modes →</a></p>
-    </section>
-
-    <section id="use-cases" class="doc-section">
-      <div class="section-head"><p class="eyebrow">USE CASES</p><h2>What you can build with Brainwire</h2></div>
-      <div class="use-case-list">
-        <article><span>01</span><div><h3>Knowledge graphs</h3><p>Connect records from different sources and follow their relationships without piecing together separate lookups.</p></div><code>Document → Topic → Related document</code></article>
-        <article><span>02</span><div><h3>Company knowledge</h3><p>Find who owns a project and follow its decisions to their recorded sources.</p></div><code>Team → Project → Decision</code></article>
-        <article><span>03</span><div><h3>Dependencies and timelines</h3><p>Follow what depends on a service or model the events that changed a ticket.</p></div><code>Service → Deployment → Event</code></article>
-        <article><span>04</span><div><h3>Agent context and memory</h3><p>Let an agent retrieve connected facts, decisions and sources that its identity can read.</p><a href="#agent-memory">Try the decision example →</a></div><code>Project → Decision → Source</code></article>
-      </div>
-      <p>Use your pipeline, a connector or a model to map source data into the graph.</p>
-    </section>
-
-    <section id="agent-memory" class="doc-section">
-      <div class="section-head"><p class="eyebrow">EXAMPLE · AGENT CONTEXT</p><h2>Follow a decision to its source</h2><p>Save a decision and its source in one transaction. Recall the project's decisions and supporting records from a fresh process. Graph grants and node visibility apply to the read.</p></div>
-      <p>Follow the Docker demo to start the company graph and save a decision. Then run this command from the same shell with <code>BW_PORT</code> set.</p>
-      <div class="code-block"><div class="code-header"><span>Terminal · company example</span><button type="button" data-copy="recall-code" aria-label="Copy project recall command">Copy</button></div><pre><code id="recall-code">.venv-brainwire/bin/python -m examples.python.agent_memory --uri "bolt://$BW_PORT" \
-  recall --project project-release --limit 5</code></pre></div>
-      <div class="result"><span>EXAMPLE CONNECTION</span><code>Release → Keep a rollback window → Release review</code></div>
-      <p>The output includes the source URL recorded in the graph. Verify the source before citing it.</p>
-      <p>For protected graphs, a trusted backend can save the example's decision, source and node permissions in one transaction. Keep administrative credentials out of the agent. Use cursor-based recall to read additional pages.</p>
-      <p>Connect an MCP client with the optional read-only adapter to fetch visible nodes, neighbors and evidence, or filter explicit candidate IDs by text. It uses a reader's permissions on one configured graph. <a href="https://allandefraga.github.io/brainwire/guides/agent-mcp.html">Set up MCP →</a></p>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-context-quickstart.md">Run the Docker demo and save a decision →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/context-api.md">Context API and provider configuration →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-quickstart.md">Agent quickstart and reusable prompt →</a></p>
-    </section>
-
-    <section id="operate" class="doc-section">
-      <div class="section-head"><p class="eyebrow">OPERATIONS</p><h2>Keep data. Check recovery.</h2><p>A container restart keeps the named volume. A persistent volume is only one copy, so keep a separate backup and test restoring it. To audit one stopped graph, run <code>brainwire db check GRAPH --json</code>; it opens that graph exclusively and may replay its write-ahead log.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · Docker demo</span><button type="button" data-copy="operate-code" aria-label="Copy health and stop commands">Copy</button></div><pre><code id="operate-code"># Check that the graph can serve a request
-docker compose -p brainwire-demo -f deploy/compose.demo.yaml exec -T brainwire \
-  brainwire probe --mode ready
-
-# Stop the demo and keep its named volume
-docker compose -p brainwire-demo -f deploy/compose.demo.yaml down</code></pre></div>
-      <p>Adding <code>--volumes</code> to the stop command deletes the demo data. Start the same Compose project again to reuse its volume.</p>
-      <p>For controlled trials, <a href="https://allandefraga.github.io/brainwire/guides/standalone-requests.html">experimental request outcomes</a> help reconcile identified writes and initialize ledger storage before a new graph path is published.</p>
-      <div class="guide-row"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md"><strong>Back up and restore</strong><span>Checkpoints and independent copies →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/durability.md"><strong>Durability</strong><span>WAL, crash recovery and a SIGKILL test →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/housekeeping.md"><strong>Housekeeping</strong><span>Idle flush, compaction, orphan repair →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md"><strong>Size memory</strong><span>Budgets, pressure and measurements →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/orchestrators.md"><strong>Deploy a container</strong><span>Docker, Kubernetes and Swarm →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/status-panel.md"><strong>Read the status panel</strong><span>Memory, disk and RocksDB, field by field →</span></a></div>
-    </section>
-
-    <section id="path" class="doc-section">
-      <div class="section-head"><p class="eyebrow">YOUR PATH</p><h2>Load, keep current, query, permissions</h2><p>Four steps from data to answers a reader is allowed to see.</p></div>
-      <div class="boundary-list"><article><h3>1. Load</h3><p>First load into a running server with <code>db.bulk.*</code>, Python batches, or tables read in place as a virtual graph.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-bulk-load.md">Bulk load →</a></article><article><h3>2. Keep current</h3><p>Compare DuckDB snapshots, apply DuckLake changes between pinned versions, or materialize only what changed.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/duckdb-sync.md">DuckDB sync →</a></article><article><h3>3. Query</h3><p>Cypher over Bolt or <code>brainwire cypher</code>, scalar indexes, and one statement over stored and attached data.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher →</a></article><article><h3>4. Permissions</h3><p>Service tokens decide who may read or write. Node ACLs decide what a reader sees; a deny always wins.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/node-acl.md">Node ACL →</a></article></div>
-      <h3>Choose memory</h3>
-      <p>Set no memory option to start: the server reads the container limit and sizes itself, and <code>brainwire config show</code> prints the result. With a 1, 2 or 4 GiB limit the block cache is 256 MiB, 512 MiB or 1 GiB, and the query budget is 128, 256 or 512 MiB. These are budgets, not a guarantee against running out of memory.</p>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/BENCHMARKS.md">Measured runs →</a></p>
-    </section>
-
-    <section id="limits" class="doc-section">
-      <div class="section-head"><p class="eyebrow">DEPLOYMENT LIMITS</p><h2>Before you share a graph</h2><p>Start with rebuildable data and a tested backup.</p></div>
-      <div class="boundary-list"><article><h3>Memory</h3><p>A query waits for memory and can still be refused after the wait. The process can exceed its query budget. Grouping, DISTINCT and sorts spill to disk. Individual groups, one large <code>collect()</code> list and results still need memory. A bulk load session keeps its keys in memory and expires after 900 s without calls.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory guide →</a></article><article><h3>Queries and search</h3><p>Cypher support is a documented subset. Nodes have one fixed label. BM25 full-text indexes rank term queries over node properties; phrases, fuzzy matching and vector (ANN) search are not native features. Virtual graphs read a documented Cypher subset and are read-only. Live Redshift and Databricks sources are tested against a PostgreSQL stand-in and an API mock, not real accounts: run <code>scripts/warehouse_live_check.sh</code> on yours first. The first relationship index declaration upgrades the standalone store. Bulk loads maintain these indexes. Older binaries and quorum replicas reject the upgraded format.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Language support →</a></article><article><h3>Access and history</h3><p>Events are application-managed; native <code>AS OF</code> reads and automatic retention are unavailable. Shared deployments need authentication and verified encryption. Optional native Bolt TLS uses a server certificate and requires a restart to rotate it.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-transport.md">Protected transport →</a></article><article><h3>Replication</h3><p>Three-voter quorum is experimental. Standard deployment templates run one instance. Local synthetic tests do not qualify multi-machine failover or production performance.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/quorum-replication.md">Replication guide →</a></article></div>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/beta-operator-checklist.md">Run a controlled trial →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/SECURITY.md">Security →</a></p>
-    </section>
-
-    <section id="guides" class="doc-section">
-      <div class="section-head"><p class="eyebrow">DOCUMENTATION</p><h2>Go deeper when you need to.</h2></div>
-      <div class="guide-columns"><div><h3>Get started</h3><a href="https://github.com/allandefraga/brainwire/blob/main/docs/getting-started.md">Getting started</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/container.md">Docker and images</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/python-package.md">Python installation</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/application-pilot.md">Application pilot</a></div><div><h3>Build</h3><a href="https://github.com/allandefraga/brainwire/blob/main/docs/python-client.md">Python writes and batches</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher reference</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/context-api.md">Context for agents</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/temporal-data.md">Events and timelines</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/sparse-analytics.md">Graph algorithms</a></div><div><h3>Operate</h3><a href="https://github.com/allandefraga/brainwire/blob/main/docs/serve.md">Server configuration</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup and restore</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/orchestrators.md">Deployments</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/durability.md">Durability and the WAL</a></div><div><h3>Data in place</h3><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graphs</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/warehouse-sources.md">Warehouse sources</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/hybrid-graphs.md">Hybrid graphs</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/virtual-acl.md">ACL on virtual graphs</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Full-text search</a></div></div>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/README.md">Browse the full documentation index →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/github-pages.md">Build the documentation locally →</a></p>
-    </section>
-    <footer><span>Brainwire · v0.45.0 documentation <!-- brainwire-release-version --></span><a href="https://github.com/allandefraga/brainwire/releases">Release notes <span aria-hidden="true">↗</span></a></footer>
-  </main>
-</div>
-<p id="copy-status" class="sr-only" role="status" aria-live="polite"></p>
+  --query &quot;CREATE (c:Customer {entity_id:&#x27;customer-1&#x27;, name:&#x27;Ada&#x27;})-[r:IN_SEGMENT]-&gt;(s:Segment {entity_id:&#x27;segment-1&#x27;, name:&#x27;beta&#x27;}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment&quot;</code></pre></div>
+    <p>You should see <code>[["Ada", "IN_SEGMENT", "beta"]]</code>. Then:</p>
+    <ul class="steps"><li><a href="https://github.com/allandefraga/brainwire/blob/main/README.md#start-the-docker-server">Start a server that keeps your data</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/README.md#connect-a-python-application">Connect from Python</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/homebrew.md">Use it on a Mac without Docker</a></li></ul>
+  </section>
+  <section id="guides">
+    <h2>Guides</h2>
+    <p>The ones people need first.</p>
+    <div class="groups"><div><h3>Start</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/getting-started.md">Getting started</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-catalog.md">Define your graph</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/python-client.md">Python client</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/connected-status.md">Terminal workspace</a></li></ul></div><div><h3>Build</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/indexes.md">Indexes</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-quickstart.md">Context for AI agents</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-mcp.md">MCP server</a></li></ul></div><div><h3>Run</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-containers.md">Protected deployment</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backups</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/architecture.md">How it works</a></li></ul></div></div>
+    <p><a class="button" href="https://github.com/allandefraga/brainwire/blob/main/docs/README.md">All guides</a></p>
+  </section>
+  <section id="limits">
+    <h2>What it does not do</h2>
+    <p>Better to know now.</p>
+    <ul class="limits"><li><b>One instance.</b> No automatic failover. Replication exists and is experimental.</li><li><b>One label per node.</b></li><li><b>No time travel.</b> Model history as events.</li><li><b>Vector search compares every vector of the label,</b> so its time grows with them.</li><li><b>Virtual graphs are read-only.</b></li></ul>
+    <p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/limits.md">The full list of limits</a></p>
+  </section>
+</main>
+<footer><span>v0.45.0 documentation <!-- brainwire-release-version --></span><a href="https://github.com/allandefraga/brainwire/releases">Changelog</a><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a></footer>
 <script>
-  const navLinks = [...document.querySelectorAll('.section-nav a[href^="#"]')];
-  if ('IntersectionObserver' in window) {
-    const observer = new IntersectionObserver(entries => {
-      const visible = entries.filter(entry => entry.isIntersecting)
-        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
-      if (!visible) return;
-      navLinks.forEach(link => {
-        if (link.hash === '#' + visible.target.id) link.setAttribute('aria-current', 'location');
-        else link.removeAttribute('aria-current');
-      });
-    }, { rootMargin: '-12% 0px -65% 0px' });
-    document.querySelectorAll('main > section').forEach(section => observer.observe(section));
-  }
-  document.querySelectorAll('[data-copy]').forEach(button => {
-    button.addEventListener('click', async () => {
-      const status = document.getElementById('copy-status');
-      const code = document.getElementById(button.dataset.copy);
-      try {
-        if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-        await navigator.clipboard.writeText(code.textContent);
-        button.textContent = 'Copied';
-        status.textContent = 'Example copied to clipboard.';
-      } catch {
-        button.textContent = 'Select text';
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(code);
-        selection.removeAllRanges();
-        selection.addRange(range);
-        status.textContent = 'Clipboard unavailable. Example selected; use your system copy shortcut.';
-      }
-      window.setTimeout(() => { button.textContent = 'Copy'; }, 2500);
-    });
-  });
+document.querySelector('.code-block button').addEventListener('click', async (event) => {
+  const button = event.currentTarget, label = button.textContent
+  await navigator.clipboard.writeText(document.querySelector('#query').textContent)
+  button.textContent = button.dataset.done
+  setTimeout(() => { button.textContent = label }, 1500)
+})
 </script>
 </body>
 </html>

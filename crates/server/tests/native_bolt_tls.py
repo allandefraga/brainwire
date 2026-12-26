@@ -1,6 +1,7 @@
 """Exercise TLS-only Bolt with a synthetic CA, policy and disposable store."""
 import argparse
 from contextlib import ExitStack
+from http import client as http_client
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 
 def run(binary):
-    from neo4j import TrustCustomCAs
+    from neo4j import GraphDatabase, TrustCustomCAs
     from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
     from brainwire import connect
@@ -34,6 +35,7 @@ def run(binary):
             port = listener.getsockname()[1]
         address = f"127.0.0.1:{port}"
         env.update(BRAINWIRE_SERVER_LISTEN=address, BRAINWIRE_SERVER_DATA_DIR=str(root / "store"))
+        env["BRAINWIRE_SERVER_MAX_CONNECTIONS"] = "64"  # few enough to fill below
         (root / "policy.json").write_text(json.dumps(policy))
         (root / "auth.json").write_text(json.dumps(health))
         (root / "auth.json").chmod(0o600)
@@ -95,15 +97,25 @@ def run(binary):
             return command(settings, "probe", "--address", address, "--mode", mode,
                            "--timeout-ms", str(timeout))
 
-        def start_server(settings):
+        def start_server(settings, *arguments):
             with (root / "server.log").open("ab") as log:
                 return subprocess.Popen(
-                    [binary, "serve"], env=settings, cwd=root, stdout=subprocess.DEVNULL,
+                    [binary, "serve", *arguments], env=settings, cwd=root, stdout=subprocess.DEVNULL,
                     stderr=log,
                 )
 
         def log_tail():
             return (root / "server.log").read_text(errors="replace")[-2000:]
+
+        def replace(name, content, message):
+            """Replace a file the running server watches and wait until it says so."""
+            said = (root / "server.log").read_text(errors="replace").count(message)
+            (root / f"{name}.new").write_bytes(content)
+            (root / f"{name}.new").replace(root / name)
+            deadline = time.monotonic() + 15
+            while (root / "server.log").read_text(errors="replace").count(message) == said:
+                assert time.monotonic() < deadline, f"no {message!r}:\n{log_tail()}"
+                time.sleep(.1)
 
         def wait_for_handshake(server, settings, timeout=8):
             deadline = time.monotonic() + timeout
@@ -233,7 +245,13 @@ def run(binary):
         finally:
             stop_server(server)
 
-        server = start_server(tls_env)
+        empty = env | {"BRAINWIRE_SERVER_DATA_DIR": str(root / "unmounted")}
+        refused = subprocess.run([binary, "serve", "--refuse-empty"], env=empty, cwd=root,
+                                 timeout=4, capture_output=True, text=True)
+        assert refused.returncode != 0 and "no graph named default" in refused.stderr, refused.stderr
+        assert not (root / "unmounted").exists(), "a refused start created a store"
+
+        server = start_server(tls_env, "--refuse-empty")
         try:
             wait_for_handshake(server, client_tls)
             with open_python() as graph:
@@ -241,6 +259,52 @@ def run(binary):
                     "MATCH (c:Customer {entity_id: 'tls-committed'}) RETURN c.name AS name"
                 )
                 assert result == [{"name": "TLS canary"}], result
+
+            # The certificate and the logins change under the open connections.
+            with open_python() as reader, open_python(principal="writer") as writer:
+                one = "RETURN 1 AS ok"
+                assert reader.run_cypher(one) == writer.run_cypher(one) == [{"ok": 1}]
+                good = Path(cert).read_bytes()
+                replace("server.crt", (root / "wrong-san.crt").read_bytes(), "certificate reloaded")
+                expect_python_certificate_error()
+                assert reader.run_cypher(one) == [{"ok": 1}], "an open connection was dropped"
+                replace("server.crt", good[:100], "Bolt TLS certificate not reloaded")
+                replace("server.crt", good, "certificate reloaded")
+
+                whole = json.dumps(policy).encode()
+                replace("policy.json", whole[:-20], "authentication policy not reloaded")
+                assert probe("live", read_client_tls).returncode == 0
+                with writer.driver.session(database="default") as session:
+                    transaction = session.begin_transaction()
+                    transaction.run("CREATE (:Customer {entity_id: 'revoked'})").consume()
+                    rest = [p for p in policy["principals"] if p["id"] != "writer"]
+                    replace("policy.json", json.dumps({"principals": rest}).encode(),
+                            "authentication policy reloaded")
+                    try:
+                        transaction.commit()
+                    except Neo4jError as error:
+                        assert error.code.endswith("Security.AuthorizationExpired"), error.code
+                    else:
+                        raise AssertionError("a removed login committed")
+                try:
+                    writer.run_cypher(one)
+                except Neo4jError as error:
+                    assert error.code.endswith("Security.Unauthorized"), error.code
+                else:
+                    raise AssertionError("a removed login came back")
+                find = "MATCH (c:Customer {entity_id: 'revoked'}) RETURN c.entity_id AS id"
+                assert reader.run_cypher(find) == [], "the transaction of a removed login stayed"
+
+                for principal in rest:
+                    if principal["id"] == "reader":
+                        principal["graphs"]["default"] = "write"
+                replace("policy.json", json.dumps({"principals": rest}).encode(),
+                        "authentication policy reloaded")
+                try:  # the old connection is told once, and the driver opens another
+                    reader.run_cypher(one)
+                except Neo4jError as error:
+                    assert error.code.endswith("Security.AuthorizationExpired"), error.code
+                reader.run_cypher("CREATE (:Customer {entity_id: 'granted'})")
         finally:
             stop_server(server)
 
@@ -261,13 +325,60 @@ def run(binary):
         finally:
             stop_server(server)
 
-        server = start_server(env)
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            metrics_at = reserved.getsockname()
+        server = start_server(env | {"BRAINWIRE_SERVER_METRICS_LISTEN": "%s:%s" % metrics_at})
         try:
             wait_for_handshake(server, {})
             assert probe("handshake", client_tls).returncode != 0
+
+            def http(method, path):
+                connection = http_client.HTTPConnection(*metrics_at, timeout=5)
+                connection.request(method, path)
+                answer = connection.getresponse()
+                return answer.status, answer.read().decode()
+
+            def metrics():
+                status, body = http("GET", "/metrics")
+                assert status == 200, status
+                samples = (line.rsplit(" ", 1) for line in body.splitlines() if line[0] != "#")
+                return body, {name: float(value) for name, value in samples}
+
+            _, before = metrics()
+            login = ("reader", tokens["reader"])
+            with GraphDatabase.driver(f"bolt://{address}", auth=login) as driver:
+                for _ in range(3):
+                    driver.execute_query("MATCH (c:Customer) RETURN c.entity_id AS id")
+                try:
+                    driver.execute_query("RETURN nowhere")
+                except Neo4jError:
+                    pass
+                with GraphDatabase.driver(f"bolt://{address}", auth=("reader", "wrong")) as stranger:
+                    try:
+                        stranger.verify_connectivity()
+                    except Neo4jError:
+                        pass
+                body, after = metrics()
+            grown = lambda name: after[name] - before[name]
+            assert grown("brainwire_statement_seconds_count") == 3, body
+            assert after['brainwire_statement_seconds_bucket{le="+Inf"}'] == after["brainwire_statement_seconds_count"]
+            assert grown("brainwire_statement_seconds_sum") > 0
+            assert grown('brainwire_failures_total{class="client"}') == 1, body
+            assert grown("brainwire_logins_refused_total") == 1, body
+            assert after["brainwire_connections_open"] >= 1 and after["brainwire_connections_max"] == 64
+            assert after["brainwire_graphs"] == len(list((root / "store").glob("*/CURRENT"))) and after["brainwire_graphs_damaged"] == 0
+            assert 0 < after["brainwire_disk_free_bytes"] < after["brainwire_disk_total_bytes"]
+            assert not any(name in body for name in ("reader", "default", "Customer")), body
+            assert http("GET", "/")[0] == 404 and http("POST", "/metrics")[0] == 405
+            silent = [socket.create_connection(metrics_at) for _ in range(7)]
+            metrics()  # still a place for the monitor
+            for connection in silent:
+                connection.close()
         finally:
             stop_server(server)
-    print("PASS: TLS-only Bolt, Python/agent CLI/probe/TUI verification, auth, restart, connection cap and drain")
+    print("PASS: TLS-only Bolt, Python/agent CLI/probe/TUI verification, auth, restart, connection cap, drain, "
+          "logins and certificate replaced while serving, refusal of an empty disk, metrics")
 
 
 if __name__ == "__main__":

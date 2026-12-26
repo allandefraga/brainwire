@@ -9,6 +9,7 @@
 //! Conservative guards and an optional shared pool are not process RSS caps.
 mod budget;
 mod eval;
+mod fair;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
 pub use eval::float_text;
@@ -37,7 +38,7 @@ use brainwire_core::{
 use brainwire_store::{
     db::{Database, StoreError},
     graph::GraphError,
-    txn::{Cf, Txn, TxnError},
+    txn::{Cf, Changes, Txn, TxnError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -137,6 +138,10 @@ pub enum ExecError {
     Unsupported(String),
     #[error("semantic error: {0}")]
     Semantic(String),
+    /// A mistake in the query's text or values that has its own Bolt code, as in Neo4j. The
+    /// message names types and variables, never a stored value.
+    #[error("{message}")]
+    Statement { code: &'static str, message: String },
     #[error("missing parameter: {0}")]
     ParameterMissing(String),
     #[error("constraint violation: {0}")]
@@ -177,6 +182,44 @@ pub enum ExecError {
     #[error("{message}")]
     External { code: &'static str, message: String },
 }
+
+/// The Bolt codes of [`ExecError::Statement`].
+pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
+pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";
+pub(crate) const SEMANTIC: &str = "Neo.ClientError.Statement.SemanticError";
+pub(crate) const ARGUMENT: &str = "Neo.ClientError.Statement.ArgumentError";
+pub(crate) const ARITHMETIC: &str = "Neo.ClientError.Statement.ArithmeticError";
+
+impl ExecError {
+    pub(crate) fn statement(code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self::Statement { code, message }
+    }
+
+    fn unknown_procedure(name: &str) -> Self {
+        Self::statement(
+            "Neo.ClientError.Procedure.ProcedureNotFound",
+            format!("unknown procedure {name}: CALL dbms.procedures() lists them"),
+        )
+    }
+
+    /// A refusal of a procedure, which reads the database before the first row: an index that
+    /// does not exist or a checkpoint name that is taken is not a mistake in the text.
+    fn at_procedure(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SEMANTIC, message),
+            e => e,
+        }
+    }
+
+    /// A mistake found while planning: the text of the query is wrong, whatever its rows.
+    fn at_compile_time(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SYNTAX, message),
+            e => e,
+        }
+    }
+}
 impl From<brainwire_store::replicated_apply::ApplyError> for ExecError {
     fn from(error: brainwire_store::replicated_apply::ApplyError) -> Self {
         match error {
@@ -190,17 +233,21 @@ impl From<GraphError> for ExecError {
     fn from(e: GraphError) -> Self {
         match e {
             GraphError::Txn(TxnError::Conflict) => Self::Conflict,
-            GraphError::UnknownLabel(s)
-            | GraphError::UnknownEdgeType(s)
-            | GraphError::Catalog(s) => Self::Semantic(s),
+            GraphError::Catalog(s) => Self::Semantic(s),
             e @ GraphError::PropertyType { .. } => Self::ConstraintViolation(e.to_string()),
             // Caller mistakes, not storage failures: surface as client errors.
-            e @ (GraphError::BadSignature(_)
+            e @ (GraphError::UnknownLabel(_)
+            | GraphError::UnknownEdgeType(_)
+            | GraphError::BadSignature(_)
             | GraphError::ReservedProperty(_)
+            | GraphError::UnstorableProperty(..)
             | GraphError::Acl(_)
-            | GraphError::NodeNotFound(_)
             | GraphError::Id(brainwire_core::ids::IdError::BadElementId)) => {
                 Self::Semantic(e.to_string())
+            }
+            // Read after the same query deleted it.
+            e @ GraphError::NodeNotFound(_) => {
+                Self::statement("Neo.ClientError.Statement.EntityNotFound", e.to_string())
             }
             e => Self::Graph(e),
         }
@@ -233,21 +280,23 @@ impl Relationship {
     }
     /// A stable nonnegative integer id (FNV-1a over the identity).
     fn legacy_id(&self) -> i64 {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in self
-            .source
-            .0
-            .to_be_bytes()
-            .into_iter()
-            .chain(self.edge_type.0.to_be_bytes())
-            .chain(self.target.0.to_be_bytes())
-            .chain(self.id.0.to_be_bytes())
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        (hash >> 1) as i64
+        let ty = self.edge_type.0.to_be_bytes();
+        fnv(self.source.0, &ty, self.target.0, self.id.0)
     }
+}
+fn fnv(source: u64, ty: &[u8], target: u64, id: u64) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source
+        .to_be_bytes()
+        .iter()
+        .chain(ty)
+        .chain(&target.to_be_bytes())
+        .chain(&id.to_be_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash >> 1) as i64
 }
 struct Context<'a, 'db> {
     txn: &'a Txn<'db>,
@@ -411,7 +460,9 @@ impl QueryAccess {
                     // Refused with a hint by `procedures::fields`.
                     "db.index.fulltext.createNodeIndex"
                     | "db.index.fulltext.createRelationshipIndex"
-                    | "db.index.fulltext.queryRelationships" => {}
+                    | "db.index.fulltext.queryRelationships"
+                    | "db.index.vector.createNodeIndex"
+                    | "db.index.vector.queryRelationships" => {}
                     "db.setNodeAcl" | "db.setNodeAcls" => {
                         if !self.write || !self.instance_admin {
                             return Err(ExecError::Forbidden(
@@ -426,6 +477,7 @@ impl QueryAccess {
                     }
                     "db.createIndex"
                     | "db.createFulltextIndex"
+                    | "db.createVectorIndex"
                     | "db.dropIndex"
                     | "db.createLabel"
                     | "db.createRelationshipType"
@@ -449,7 +501,9 @@ impl QueryAccess {
                             ));
                         }
                     }
-                    _ => return Err(ExecError::Forbidden("procedure is not authorized")),
+                    _ => {
+                        return Err(ExecError::unknown_procedure(name));
+                    }
                 },
                 Clause::Match { .. }
                 | Clause::Unwind { .. }
@@ -501,10 +555,15 @@ pub struct QueryTransaction<'db> {
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Opened for reading only.
     read_only: bool,
+    /// The transaction of one query sent without BEGIN: it may commit in batches.
+    autocommit: bool,
+    /// A first statement that writes waits for others that write the same nodes.
+    takes_turns: bool,
     /// No RUN executed yet.
     fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
     text: u64,
+    kind: &'static str,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -525,10 +584,10 @@ impl<'db> QueryTransaction<'db> {
                 "query allocation limit must be positive".into(),
             ));
         }
-        let mut txn = db.begin();
+        let txn = db.begin();
         // A plain read: read-only transactions must not join the committer's
         // writer set. Writers add the catalog dependency before commit.
-        let catalog = load_catalog(&mut txn)?;
+        let catalog = load_catalog(&txn)?;
         Ok(Self {
             txn: Some(txn),
             catalog,
@@ -550,8 +609,11 @@ impl<'db> QueryTransaction<'db> {
             attachments: None,
             cancellation: None,
             read_only: false,
+            autocommit: false,
+            takes_turns: false,
             fresh: true,
             text: 0,
+            kind: "r",
         })
     }
 
@@ -646,12 +708,29 @@ impl<'db> QueryTransaction<'db> {
         Ok(self)
     }
 
-    /// `gone` turns true when the client that would read the results has left: a query of this
-    /// transaction that waits for memory then stops waiting.
+    /// `gone` turns true when the client that would read the results has left or sent RESET: a
+    /// RUN of this transaction then ends, waiting or working. A commit that began writing does not.
     pub fn watch_client(&self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         if let Some(reservation) = &self.reservation {
             reservation.watch_client(gone);
         }
+    }
+
+    /// This is the implicit transaction of a single query, so `CALL { } IN TRANSACTIONS` may
+    /// commit parts of it.
+    pub fn autocommit(mut self) -> Self {
+        self.autocommit = true;
+        self
+    }
+
+    /// Writers of the same nodes take turns. If the first statement of this transaction meets
+    /// one that did not finish, or that committed since this began, it waits (at most
+    /// [`brainwire_store::txn::TURN`]) and runs again on a fresh snapshot before it is answered.
+    /// Whoever begins this way reads the graph as of its first statement, not of its beginning,
+    /// and should end soon after it: others wait.
+    pub fn taking_turns(mut self) -> Self {
+        self.takes_turns = true;
+        self
     }
 
     /// This transaction only reads. Any RUN of it that must give its memory to others starts
@@ -659,6 +738,13 @@ impl<'db> QueryTransaction<'db> {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
+    /// and returns rows, `s` changes the schema), and what it wrote.
+    pub fn take_summary(&mut self) -> (&'static str, Changes) {
+        let changes = self.txn.as_mut().map(Txn::take_changes);
+        (self.kind, changes.unwrap_or_default())
     }
 
     /// Every result of earlier RUNs is gone (pulled or discarded, and dropped): if nothing was
@@ -701,6 +787,12 @@ impl<'db> QueryTransaction<'db> {
 
     pub fn state(&self) -> QueryTransactionState {
         self.state
+    }
+
+    /// The commit this transaction reads up to; it says when others wrote, so it is not for a
+    /// restricted reader.
+    pub fn snapshot_sequence(&self) -> Option<u64> {
+        self.txn.as_ref().and_then(Txn::snapshot_commit_sequence)
     }
 
     fn require_active(&self) -> Result<(), ExecError> {
@@ -1058,16 +1150,9 @@ impl<'db> QueryTransaction<'db> {
             ));
         }
         if self.wrote
-            || query.clauses.iter().any(|clause| {
-                matches!(
-                    clause,
-                    Clause::Create(_)
-                        | Clause::Merge { .. }
-                        | Clause::Set(_)
-                        | Clause::Remove(_)
-                        | Clause::Delete { .. }
-                        | Clause::Call { .. }
-                ) && !matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            || query.deep_clauses().iter().any(|clause| {
+                clause.writes()
+                    || matches!(clause, Clause::Call { name, .. } if name != "db.checkpoint")
             })
         {
             return Err(ExecError::Semantic(
@@ -1104,9 +1189,8 @@ impl<'db> QueryTransaction<'db> {
         self.ran = true;
         if self.identified_write
             && query
-                .clauses
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
                 .any(|clause| matches!(clause, Clause::Call { .. }))
         {
             self.fail();
@@ -1114,6 +1198,21 @@ impl<'db> QueryTransaction<'db> {
                 "procedures are unavailable in identified transactions; execute transactional Cypher only",
             ));
         }
+        let batched = |clause: &&Clause| matches!(clause, Clause::Subquery { batches, .. } if batches.is_some());
+        if !explain && query.deep_clauses().iter().any(batched) {
+            let refusal = if !self.autocommit {
+                Some("CALL { } IN TRANSACTIONS commits as it goes: send it alone, outside an explicit or managed transaction")
+            } else if self.replicated_mode || self.identified_write || self.visibility.is_some() {
+                Some("CALL { } IN TRANSACTIONS needs an unrestricted transaction of a standalone server")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                self.fail();
+                return Err(ExecError::Forbidden(refusal));
+            }
+        }
+        self.kind = kind(query);
         if let Err(error) = self.checkpoint_preconditions(query) {
             self.fail();
             return Err(error);
@@ -1141,10 +1240,15 @@ impl<'db> QueryTransaction<'db> {
             .any(|clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name)));
         if changes_catalog && self.replicated_mode {
             self.fail();
-            let fulltext = query.clauses.iter().any(
-                |clause| matches!(clause, Clause::Call { name, .. } if name == "db.createFulltextIndex"),
-            );
-            return Err(ExecError::Forbidden(if fulltext {
+            let creates = |procedure: &str| {
+                query
+                    .clauses
+                    .iter()
+                    .any(|clause| matches!(clause, Clause::Call { name, .. } if name == procedure))
+            };
+            return Err(ExecError::Forbidden(if creates("db.createVectorIndex") {
+                "vector indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
+            } else if creates("db.createFulltextIndex") {
                 "full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
             } else {
                 "catalog changes are not replicated; apply them to a standalone server"
@@ -1182,27 +1286,33 @@ impl<'db> QueryTransaction<'db> {
             && !self.wrote
             && run.is_none()
             && !explain
-            && query
-                .clauses
+            && !query
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
-                .all(|clause| {
-                    matches!(
-                        clause,
-                        Clause::Match { .. }
-                            | Clause::Unwind { .. }
-                            | Clause::With(_)
-                            | Clause::Return(_)
-                            | Clause::Subquery { .. }
-                    )
-                });
+                .any(|clause| clause.writes() || matches!(clause, Clause::Call { .. }));
+        // Nothing outside the transaction happens in it, so it may run more than once.
+        let takes_turns = first
+            && self.takes_turns
+            && !self.replicated_mode
+            && run.is_none()
+            && !query.deep_clauses().iter().any(|clause| {
+                matches!(clause, Clause::Call { name, .. }
+                    if !plan::is_admin_call(name) && !sets_acl(name))
+                    || batched(clause)
+            });
+        // Until when it may wait for its turn, and run.
+        let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
+        // What wrote holds its keys until COMMIT, so it never pauses for others.
+        let reads = !self.wrote && !query.deep_clauses().iter().any(|clause| clause.writes());
         reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
+        reservation.may_pause(reads);
         let until = std::time::Instant::now() + reservation.patience();
         let cancelled = || {
             self.cancellation
                 .as_ref()
                 .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire))
+                || reservation.is_gone()
         };
         let result = loop {
             if let Err(error) = reservation.wait_turn(until, &cancelled) {
@@ -1245,10 +1355,45 @@ impl<'db> QueryTransaction<'db> {
                         )
                     }),
             };
-            if !reservation.start_again(until) {
+            if reservation.start_again(until) {
+                continue;
+            }
+            if !takes_turns || !matches!(result, Ok((_, true))) {
                 break result;
             }
+            let txn = self.txn.as_mut().expect("active transaction");
+            txn.depend(Cf::Meta, b"catalog");
+            if txn.claim() {
+                break result;
+            }
+            let now = std::time::Instant::now();
+            let (turn, end) = *ends.get_or_insert_with(|| {
+                let end = limits.timeout.and_then(|timeout| now.checked_add(timeout));
+                let turn = now + brainwire_store::txn::TURN;
+                (end.map_or(turn, |end| turn.min(end)), end)
+            });
+            if now >= turn {
+                // Answered all the same: COMMIT says whether it lost.
+                break result;
+            }
+            // Nobody saw this result, and what it read is old or about to be.
+            drop(result);
+            reservation.release_kept();
+            let txn = self.txn.take().expect("active transaction");
+            let txn = self.txn.insert(txn.restart(turn, &cancelled));
+            if cancelled() || end.is_some_and(|end| std::time::Instant::now() >= end) {
+                break Err(ExecError::TimedOut);
+            }
+            limits.timeout =
+                end.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+            match load_catalog(txn) {
+                Ok(catalog) => self.catalog = catalog,
+                Err(error) => break Err(error),
+            }
         };
+        if let Some(txn) = &mut self.txn {
+            txn.answered();
+        }
         let whole = reservation.end_run(result.is_ok());
         let result = result.and_then(|output| whole.map(|()| output));
         drop(reservation);
@@ -1465,7 +1610,7 @@ impl<'db> QueryTransaction<'db> {
 
 /// The transaction's catalog. Reading it for update makes a write transaction
 /// conflict with any catalog change that commits first.
-fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
+fn load_catalog(txn: &Txn<'_>) -> Result<Catalog, ExecError> {
     Ok(match txn.get(Cf::Meta, b"catalog")? {
         Some(bytes) => {
             serde_json::from_slice(&bytes).map_err(|e| StoreError::Catalog(e.to_string()))?
@@ -1536,7 +1681,7 @@ pub fn execute_with_limits(
     // Preserve syntax-error precedence over catalog loading for this API.
     let source_bytes = query.len();
     let query = parse(query)?;
-    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?;
+    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?.autocommit();
     let output = transaction.run_parsed(&query, params, source_bytes)?;
     transaction.commit()?;
     Ok(output)
@@ -1579,6 +1724,31 @@ fn finish_rows(
     ))
 }
 
+fn sets_acl(procedure: &str) -> bool {
+    matches!(procedure, "db.setNodeAcl" | "db.setNodeAcls")
+}
+
+fn mutates(clause: &Clause) -> bool {
+    clause.writes()
+        || matches!(clause, Clause::Call { name, .. } if sets_acl(name) || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+}
+
+/// The Bolt query type.
+fn kind(query: &Query) -> &'static str {
+    let clauses = query.deep_clauses();
+    if clauses.iter().any(
+        |clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) || name == "db.checkpoint"),
+    ) {
+        "s"
+    } else if !clauses.into_iter().any(mutates) {
+        "r"
+    } else if matches!(query.clauses.last(), Some(Clause::Return(_))) {
+        "rw"
+    } else {
+        "w"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_clauses_with<T: FromOutput>(
     txn: &mut Txn<'_>,
@@ -1597,32 +1767,19 @@ fn execute_clauses_with<T: FromOutput>(
     ),
     finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
 ) -> Result<(T, bool), ExecError> {
-    let clauses = query
-        .clauses
-        .iter()
-        .chain(query.unions.iter().flat_map(|(_, part)| part));
-    let mutates = |clause: &Clause| {
-        matches!(
-            clause,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
-    };
-    if visibility.is_some() && clauses.clone().any(mutates) {
+    let clauses = query.deep_clauses();
+    if visibility.is_some() && clauses.iter().copied().any(mutates) {
         return Err(ExecError::Forbidden(
             "read visibility transactions cannot mutate the graph or ACL metadata",
         ));
     }
     // Keep procedure-level metadata restrictions even when row visibility is open.
     let calls_procedure = clauses
-        .clone()
+        .iter()
         .any(|clause| matches!(clause, Clause::Call { .. }));
     // `db.labels()` / `db.relationshipTypes()` / `db.schema()` also list the readable attached
     // graphs' names.
-    let lists_names = clauses.clone().any(|clause| {
+    let lists_names = clauses.iter().any(|clause| {
         matches!(clause, Clause::Call { name, .. }
             if name == "db.labels" || name == "db.relationshipTypes" || name == "db.schema")
     });
@@ -1660,7 +1817,8 @@ fn execute_clauses_with<T: FromOutput>(
             partition: None,
             hybrid,
         },
-    )?;
+    )
+    .map_err(ExecError::at_compile_time)?;
     let remotes = plan
         .parts
         .iter()
@@ -1705,7 +1863,8 @@ fn execute_clauses_with<T: FromOutput>(
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
         .collect();
     let env = run::Env {
-        catalog,
+        planned: catalog,
+        newer: Default::default(),
         params,
         budget: &budget,
         visibility,
@@ -1883,7 +2042,7 @@ pub const RESULT_TOO_LARGE: &str =
     "result too large; add a selective filter, or aggregate with SQL on the source";
 
 /// `EXPLAIN` (any case) and the rest of the statement.
-fn explain_prefix(q: &str) -> Option<&str> {
+pub fn explain_prefix(q: &str) -> Option<&str> {
     let q = q.trim_start();
     let head = q.get(..7)?;
     let rest = &q[7..];

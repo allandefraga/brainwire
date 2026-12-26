@@ -57,14 +57,14 @@ DROP INDEX event_at IF EXISTS
 ```
 
 Drop removes the declaration on commit and cleans up index entries in
-background batches. Wait for cleanup before recreating an index on the same
-property.
+background batches. An index on the same property can be created right away: it
+starts building when the cleanup of the old one ends.
 
 ## Query a timeline
 
-Pass consistently formatted, sortable timestamps or use numeric timestamps.
-For example, use UTC strings in one fixed format and precision for both the
-data and the parameters:
+Store a `datetime`, which compares by instant whatever its offset. Timestamps kept as
+text must be sortable: UTC, in one fixed format and precision. Keep one form for the data
+and the parameters: text does not compare with a datetime.
 
 ```cypher
 MATCH ()-[r:EVENT]->()
@@ -77,8 +77,8 @@ MATCH ()-[r:EVENT]->() WHERE r.at = $at
 RETURN count(r)
 ```
 
-A ready index can provide candidates for string, numeric and Boolean
-equality, or string and numeric ranges with literal or parameter bounds.
+A ready index can provide candidates for string, numeric, Boolean, date, time and
+duration equality, or string, numeric, date and time ranges with literal or parameter bounds.
 Brainwire evaluates the full predicate and checks visibility of both
 endpoints before returning a match. Large integers and strings with a long
 common prefix can share candidate keys. They are still compared using their

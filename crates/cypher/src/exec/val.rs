@@ -11,6 +11,7 @@ pub(crate) enum Val {
     Int(i64),
     Float(f64),
     Str(String),
+    Bytes(Vec<u8>),
     List(Vec<Val>),
     Map(BTreeMap<String, Val>),
     Node(NodeId),
@@ -34,6 +35,7 @@ impl From<Value> for Val {
             Value::Int(i) => Val::Int(i),
             Value::Float(f) => Val::Float(f),
             Value::Str(s) => Val::Str(s),
+            Value::Bytes(b) => Val::Bytes(b),
             Value::List(items) => Val::List(items.into_iter().map(Val::from).collect()),
             Value::Map(map) => Val::Map(map.into_iter().map(|(k, v)| (k, Val::from(v))).collect()),
             Value::Temporal(t) => Val::Temporal(t),
@@ -52,7 +54,7 @@ impl Val {
         matches!(self, Val::Null)
     }
 
-    /// The plain value; graph entities have none. To write a property use [`Self::into_stored`].
+    /// The plain value, as a property or a procedure takes it; graph entities have none.
     pub fn into_value(self) -> Result<Value, ExecError> {
         Ok(match self {
             Val::Null => Value::Null,
@@ -60,6 +62,7 @@ impl Val {
             Val::Int(i) => Value::Int(i),
             Val::Float(f) => Value::Float(f),
             Val::Str(s) => Value::Str(s),
+            Val::Bytes(b) => Value::Bytes(b),
             Val::List(items) => Value::List(
                 items
                     .into_iter()
@@ -80,18 +83,6 @@ impl Val {
         })
     }
 
-    /// A value a property or a procedure takes: the disk format has no temporal types.
-    pub fn into_stored(self) -> Result<Value, ExecError> {
-        let value = self.into_value()?;
-        match value.temporal() {
-            Some(t) => Err(ExecError::Semantic(format!(
-                "a {} cannot be stored in a property or passed to a procedure: use its ISO text, toString(...)",
-                t.type_name()
-            ))),
-            None => Ok(value),
-        }
-    }
-
     pub fn has_entity(&self) -> bool {
         match self {
             Val::Node(_) | Val::Rel(_) | Val::Path(_) => true,
@@ -105,6 +96,7 @@ impl Val {
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Val>().saturating_add(match self {
             Val::Str(s) => s.len(),
+            Val::Bytes(b) => b.len(),
             Val::List(items) => items
                 .iter()
                 .fold(0usize, |sum, v| sum.saturating_add(v.bytes())),
@@ -129,6 +121,7 @@ impl Val {
             Val::Int(_) => "integer",
             Val::Float(_) => "float",
             Val::Str(_) => "string",
+            Val::Bytes(_) => "byte array",
             Val::List(_) => "list",
             Val::Map(_) => "map",
             Val::Node(_) => "node",
@@ -148,6 +141,7 @@ pub(crate) fn compare(a: &Val, b: &Val) -> Option<Ordering> {
         (Val::Float(a), Val::Int(b)) => int_float(*b, *a).map(Ordering::reverse),
         (Val::Float(a), Val::Float(b)) => a.partial_cmp(b),
         (Val::Str(a), Val::Str(b)) => Some(a.cmp(b)),
+        (Val::Bytes(a), Val::Bytes(b)) => Some(a.cmp(b)),
         (Val::Bool(a), Val::Bool(b)) => Some(a.cmp(b)),
         (Val::Node(a), Val::Node(b)) => Some(a.cmp(b)),
         (Val::Rel(a), Val::Rel(b)) => Some(a.cmp(b)),
@@ -235,7 +229,7 @@ fn int_float(i: i64, f: f64) -> Option<Ordering> {
 }
 
 /// `ORDER BY` order across types: map < node < relationship < list < path <
-/// temporal < string < boolean < number, and null last ascending.
+/// temporal < string < boolean < number < bytes, and null last ascending.
 fn rank(v: &Val) -> u8 {
     match v {
         Val::Map(_) => 0,
@@ -247,7 +241,8 @@ fn rank(v: &Val) -> u8 {
         Val::Str(_) => 6,
         Val::Bool(_) => 7,
         Val::Int(_) | Val::Float(_) => 8,
-        Val::Null => 9,
+        Val::Bytes(_) => 9,
+        Val::Null => 10,
     }
 }
 
@@ -328,6 +323,7 @@ fn hash_val<H: Hasher>(v: &Val, state: &mut H) {
         }
         Val::Float(f) => (3u8, f.to_bits()).hash(state),
         Val::Str(s) => (4u8, s).hash(state),
+        Val::Bytes(b) => (11u8, b).hash(state),
         Val::List(items) => {
             (5u8, items.len()).hash(state);
             for item in items {

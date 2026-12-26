@@ -1,16 +1,15 @@
 //! Durable Bolt entry point for the named database registry.
 
-use brainwire_bolt::auth::{AuthMode, AuthPolicy};
+use brainwire_bolt::auth::AuthMode;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 use crate::config;
+use crate::credentials::Credentials;
 use crate::databases::Databases;
 use crate::disk_reserve;
 use crate::engine::DbEngine;
@@ -19,6 +18,7 @@ pub fn run(
     explicit_config: Option<&Path>,
     cluster_config: Option<&Path>,
     allow_unauthenticated_remote: bool,
+    refuse_empty: bool,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
     let implicit = config::find_file(&cwd);
@@ -32,7 +32,7 @@ pub fn run(
     if let Some(warning) = config::small_memory_warning(&loaded) {
         eprintln!("{warning}");
     }
-    let tls = tls_acceptor(&loaded.config.server)?;
+    let mut credentials = Credentials::load(&loaded.config)?;
     let memory_pressure = crate::memory_pressure::PressureGuard::shared();
     eprintln!(
         "memory pressure admission: {:?} {:?} (sampled cgroup usage; not an RSS ceiling)",
@@ -45,33 +45,21 @@ pub fn run(
     if cluster_config.is_some() && loaded.config.server.request_ledger {
         return Err("experimental request ledger is standalone only".into());
     }
-    let auth = match &loaded.config.server.auth_file {
-        None => {
-            eprintln!("warning: development mode, Bolt authentication is disabled; use an isolated network");
-            AuthMode::AllowAll
-        }
-        Some(path) => {
-            let file =
-                std::fs::File::open(path).map_err(|_| "cannot open authentication policy file")?;
-            let mut bytes = Vec::new();
-            file.take(1_048_577)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "cannot read authentication policy file")?;
-            let policy =
-                AuthPolicy::from_json(&bytes).map_err(|_| "invalid authentication policy file")?;
-            AuthMode::Required(Arc::new(policy))
-        }
-    };
-    let protected = matches!(auth, AuthMode::Required(_));
+    let protected = matches!(credentials.auth, AuthMode::Required(_));
     let max_message = usize::try_from(loaded.config.server.max_message.0)
         .map_err(|_| "server.max_message exceeds platform address size")?;
     let max_decoded_message = usize::try_from(loaded.config.server.max_decoded_message.0)
         .map_err(|_| "server.max_decoded_message exceeds platform address size")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // A statement holds a thread while it runs or waits for memory; the COMMIT that
+        // frees the memory must still find one.
+        .max_blocking_threads(loaded.config.server.max_connections.max(448) + 64)
         .build()
         .map_err(|e| format!("cannot start server runtime: {e}"))?;
     let grace = std::time::Duration::from_millis(loaded.config.server.shutdown_grace_ms);
+    let mut log = None;
+    let started_log = &mut log;
     let result = runtime.block_on(async move {
         // Bind before opening the stores, so a port conflict does not leave a
         // partly initialized server that appears to be accepting queries.
@@ -79,8 +67,24 @@ pub fn run(
             .await
             .map_err(|e| format!("cannot bind {}: {e}", loaded.config.server.listen))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let metrics = match loaded.config.server.metrics_listen.as_str() {
+            "" => None,
+            at => Some(TcpListener::bind(at).await.map_err(|e| format!("cannot bind server.metrics_listen {at}: {e}"))?),
+        };
         validate_listener_security(address, protected, allow_unauthenticated_remote)?;
         let data_dir = &loaded.config.server.data_dir;
+        if refuse_empty {
+            has_default(data_dir, &loaded.config.server.default_database)?;
+        }
+        let audit = loaded
+            .config
+            .audit
+            .options(&loaded.config.server.default_database)
+            .map(|options| brainwire_bolt::audit::Log::start(options).map(Arc::new))
+            .transpose()?;
+        *started_log = audit.clone();
+        credentials.watch(audit.clone())?;
+        let Credentials { auth, tls, .. } = credentials;
         // Unknown on other systems: neither released nor kept.
         let free_bytes = || brainwire_store::db::volume_bytes(data_dir).map(|(free, _)| free);
         disk_reserve::release(data_dir, free_bytes());
@@ -115,6 +119,7 @@ pub fn run(
                 loaded.config.server.admission_wait_ms,
             ));
         crate::housekeeping::start(&databases);
+        warm_up(&databases);
         if !crate::process_memory::init_allocator() {
             eprintln!("warning: allocator background decay unavailable; idle memory returns only on activity");
         }
@@ -160,7 +165,9 @@ pub fn run(
                     None => {
                         if databases.resources().shed_bytes() > 0 {
                             databases.resources().restore_cache();
-                            eprintln!("brainwire memory: pressure cleared; block cache capacity restored");
+                            if databases.resources().shed_bytes() == 0 {
+                                eprintln!("brainwire memory: pressure cleared; block cache capacity restored");
+                            }
                         }
                     }
                 }
@@ -172,6 +179,19 @@ pub fn run(
             }
             None
         };
+        if let Some(listener) = metrics {
+            let at = listener.local_addr().map_err(|e| e.to_string())?;
+            let warning = if at.ip().is_loopback() { "" } else { "; it has no login, keep it on a private network" };
+            eprintln!("brainwire: metrics at http://{at}/metrics{warning}");
+            tokio::spawn(crate::metrics::serve(listener, crate::metrics::Source {
+                databases: Arc::downgrade(&databases),
+                data_dir: data_dir.clone(),
+                max_connections: loaded.config.server.max_connections,
+                memory_limit: loaded.config.memory.limit.0,
+                started: std::time::Instant::now(),
+                audit: audit.clone(),
+            }));
+        }
         // Registered after the stores open, so a signal during recovery still
         // stops at once (crash-safe), and before the first accept.
         let stop = termination().map_err(|e| format!("cannot install signal handlers: {e}"))?;
@@ -205,6 +225,7 @@ pub fn run(
                 max_decoded_message_bytes: max_decoded_message,
                 ingress_memory_bytes: usize::try_from(loaded.config.memory.ingress.0).map_err(|_| "memory.ingress exceeds platform address size")?,
                 io_timeout: std::time::Duration::from_millis(loaded.config.server.io_timeout_ms),
+                max_connections: loaded.config.server.max_connections,
             },
             auth,
             stop,
@@ -213,6 +234,7 @@ pub fn run(
                 ledger: shared_admission,
                 tls,
                 ingress_wait: std::time::Duration::from_millis(loaded.config.server.admission_wait_ms),
+                audit,
             },
         )
         .await
@@ -222,6 +244,9 @@ pub fn run(
     // Abandoned sessions roll back when their tasks drop; a running engine
     // call is not awaited past this bound.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    if let Some(log) = log {
+        log.stop();
+    }
     let (open, stores) = result?;
     close_stores(stores);
     if open == 0 {
@@ -235,45 +260,51 @@ pub fn run(
     }
 }
 
+/// Reads the table files once, in the background, so the first queries after a start find them
+/// in the file cache of the system. At most the size of the block cache: a larger graph is not
+/// read whole, and the pages are the first thing the system gives back.
+fn warm_up(databases: &Databases) {
+    let mut files: Vec<_> = databases
+        .names()
+        .iter()
+        .filter_map(|name| databases.get(name)?.table_files().ok())
+        .flatten()
+        .collect();
+    files.sort_by_key(|(_, size)| *size);
+    let mut left = databases.resources().cache_bytes() as u64;
+    let read = move || {
+        for (path, size) in files {
+            if size > left {
+                break;
+            }
+            left -= size;
+            // A file a compaction has just replaced is not missed.
+            if let Ok(mut file) = std::fs::File::open(path) {
+                let _ = std::io::copy(&mut file, &mut std::io::sink());
+            }
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("brainwire-warm-up".into())
+        .spawn(read);
+}
+
+/// `--refuse-empty`: a disk that lost its graphs, or was not mounted, would otherwise be served
+/// as a new, empty database that looks healthy.
+fn has_default(data_dir: &Path, name: &str) -> Result<(), String> {
+    if data_dir.join(name).join("CURRENT").is_file() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to start: {} holds no graph named {name}. Check that the data disk is mounted, \
+         restore a backup, or start once without --refuse-empty to create it",
+        data_dir.display()
+    ))
+}
+
 /// Engine worker threads release their store handles after their sessions
 /// end. Close RocksDB on this thread before `exit()` runs C++ static
 /// destructors: a store closing concurrently with them aborts the process.
-fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, String> {
-    let Some(cert_path) = &server.tls_cert_file else {
-        return Ok(None);
-    };
-    let key_path = server
-        .tls_key_file
-        .as_ref()
-        .ok_or("missing Bolt TLS private key file")?;
-    let mut cert_pem =
-        config::read_tls_pem(cert_path).map_err(|e| format!("Bolt TLS certificate file: {e}"))?;
-    let certs = rustls_pemfile::certs(&mut cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "invalid Bolt TLS certificate PEM")?;
-    if certs.is_empty()
-        || certs
-            .iter()
-            .any(|cert| rustls::server::ParsedCertificate::try_from(cert).is_err())
-    {
-        return Err("invalid Bolt TLS certificate chain".into());
-    }
-    let mut key_pem =
-        config::read_tls_pem(key_path).map_err(|e| format!("Bolt TLS private key file: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut key_pem)
-        .map_err(|_| "invalid Bolt TLS private key PEM")?
-        .ok_or("missing Bolt TLS private key in PEM")?;
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "invalid Bolt TLS protocol configuration")?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|_| "invalid Bolt TLS certificate chain or mismatched private key")?;
-    Ok(Some(TlsAcceptor::from(Arc::new(tls))))
-}
-
 fn close_stores(stores: Arc<Databases>) {
     // A running housekeeping pass stops at its next step and lets the stores go.
     stores.housekeeping().stop();

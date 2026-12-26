@@ -34,12 +34,11 @@ fn check_audits_only_the_named_existing_graph() {
     assert!(!Database::open(&target, &resources)
         .unwrap()
         .has_relationship_index_format());
-    let startup = command(&dir).args(["db", "list"]).output().unwrap();
-    assert!(
-        !startup.status.success(),
-        "opening all graphs must still reject corruption"
-    );
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("broken"));
+    // Listed without the damaged one, and never as if nothing were wrong.
+    let listed = command(&dir).args(["db", "list"]).output().unwrap();
+    assert!(!listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("healthy"));
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("damaged, not listed: broken"));
 }
 
 #[test]
@@ -300,6 +299,73 @@ fn applying_an_ontology_without_a_previous_label_preserves_existing_graph_data()
     assert!(stats.status.success(), "{stats:?}");
     let stats: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
     assert_eq!(stats["nodes"], 1);
+}
+
+#[test]
+fn a_dry_run_lists_what_an_ontology_changes_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ontology = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+    ontology(
+        "one.json",
+        r#"{"version":"1","nodes":[{"label":"Customer","properties":["name","city"],
+            "indexed_fields":["name"]}]}"#,
+    );
+    ontology(
+        "two.json",
+        r#"{"version":"2","nodes":[
+            {"label":"Customer","properties":["name","city","email"],"indexed_fields":["email"],
+             "description":"Someone who buys"},
+            {"label":"Order","properties":["total"]}],
+            "edges":[{"type":"PLACED","from":{"label":"Customer"},"to":{"label":"Order"}}]}"#,
+    );
+    ontology(
+        "wrong.json",
+        r#"{"version":"3","nodes":[],"edges":[{"type":"X","from":{"label":"A"},"to":{"label":"B"}}]}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = command(&dir).args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (out.status.success(), text)
+    };
+    let schema = || run(&["db", "schema", "research", "--json"]).1;
+    let plan = |file| run(&["db", "apply-ontology", "research", file, "--dry-run"]);
+    assert!(run(&["db", "create", "research", "--ontology", "one.json"]).0);
+    let before = schema();
+    assert_eq!(
+        plan("one.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "\
++ Customer: property email
++ Customer: index on email
++ Customer: description \"Someone who buys\"
+- Customer: index on name
++ label Order
++ Order: property total
++ relationship type PLACED
++ PLACED: (Customer)-->(Order)
+8 change(s) to research; nothing was written
+"
+            .into()
+        )
+    );
+    assert!(!plan("wrong.json").0);
+    assert_eq!(schema(), before);
+    assert!(run(&["db", "apply-ontology", "research", "two.json"]).0);
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
 }
 
 #[test]

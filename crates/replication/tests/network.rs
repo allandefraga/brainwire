@@ -3,6 +3,7 @@ use brainwire_replication::network::{
     MAX_BODY_BYTES,
 };
 use brainwire_replication::{Application, BasicNode, Command, Raft, Reply, Storage};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::{
     collections::BTreeMap, path::Path, process::Command as Process, sync::Arc, time::Duration,
 };
@@ -569,7 +570,7 @@ async fn mutual_tls_and_claimed_sender_hostname_required() {
     assert!(request(&plaintext, 2, RpcRequest::Status).await.is_err());
     // A trusted client certificate is mandatory, even with the valid shared token.
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(
+    for cert in CertificateDer::pem_reader_iter(&mut std::io::BufReader::new(
         std::fs::File::open(fixture.dir.path().join("ca.crt")).unwrap(),
     )) {
         roots.add(cert.unwrap()).unwrap();
@@ -597,16 +598,12 @@ async fn mutual_tls_and_claimed_sender_hostname_required() {
     .unwrap();
     assert!(matches!(attempt, Ok(0) | Err(_)));
     // Outgoing TLS also checks the configured destination hostname.
-    let wrong_chain = rustls_pemfile::certs(&mut std::io::BufReader::new(
+    let wrong_chain = CertificateDer::pem_reader_iter(&mut std::io::BufReader::new(
         std::fs::File::open(fixture.dir.path().join("wrong.crt")).unwrap(),
     ))
     .collect::<Result<Vec<_>, _>>()
     .unwrap();
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-        std::fs::File::open(fixture.dir.path().join("wrong.key")).unwrap(),
-    ))
-    .unwrap()
-    .unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixture.dir.path().join("wrong.key")).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

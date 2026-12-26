@@ -38,7 +38,7 @@ commit, without publishing that transaction's writes.
 
 Commit returns an optional storage sequence: a write commit returns `Some`,
 while a read-only completion returns `None`. The sequence is now durable within
-one store and continues after reopening; it is not a causal bookmark or a global
+one store and continues after reopening; it is not a global
 replication position. See [durable commit state](commit-state.md). Allocated ID gaps can remain after abort;
 ID allocation intentionally reserves durable blocks independently of graph writes.
 
@@ -69,6 +69,75 @@ database is dropped. Do not create a self-referential owner/borrower struct or
 extend the snapshot lifetime artificially. The production Bolt worker follows
 this ownership path; Bolt request handling runs outside Tokio's IO workers.
 
+## Writers of the same nodes
+
+The first transaction to commit wins, always: one that read or changed something another
+changed meanwhile fails at COMMIT with `Neo.TransientError.Transaction.Outdated`. Drivers then
+sleep about a second and try again, which is slow when many clients write the same few nodes.
+So the server puts them in line before that happens:
+
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant S as Server
+  participant B as Client B
+  A->>S: RUN (writes node 7)
+  S-->>A: result; A holds node 7
+  B->>S: RUN (writes node 7)
+  Note over S: B waits
+  A->>S: COMMIT
+  S-->>A: done
+  Note over S: B's statement runs again on a new snapshot
+  S-->>B: result, with what A wrote
+  B->>S: COMMIT
+```
+
+- It covers the **first statement** of a transaction when it writes: a query sent on its own, and
+  BEGIN, RUN, COMMIT with one write (what `execute_write` sends). Nothing of the statement was sent
+  when it runs again, so a client never reads a result that differs from what it commits.
+  Such a transaction then reads the graph as of that statement, not as of BEGIN.
+- A client that is silent for **500 ms** after its result no longer makes others wait. It may still
+  commit, if nobody was faster.
+- A statement waits at most **5 s**, and never past its timeout. RESET and a closed connection end
+  the wait. After 5 s it is answered as before, and COMMIT says if it lost.
+- There is no deadlock: a statement takes its place for all its nodes at once, and a
+  transaction that holds nodes never waits for more.
+
+These behave as before, and may still get `Outdated`, so keep the driver's retry:
+
+- the second and later statements of a transaction, and the first if it only reads (read a balance,
+  then write it). One statement that does both, such as `SET a.balance = a.balance - $x`, waits;
+- statements that call a procedure (other than a schema change, `db.setNodeAcl` and
+  `db.setNodeAcls`), that touch more than 200,000 keys (about 10,000 rows that each merge two nodes
+  and a relationship), or that run on a graph with an attached virtual graph;
+- quorum mode, where one writer at a time is admitted anyway, and bulk sessions;
+- the embedded API, unless the transaction is begun with `taking_turns()`.
+
+A batch of `CALL { } IN TRANSACTIONS` waits in the same line. So do
+[schema changes](online-catalog.md#how-a-change-commits), such as `CREATE INDEX`, and the
+background job that builds the indexes.
+
+## Several results in one transaction
+
+A transaction may run a query while an earlier result is only partly read. PULL and
+DISCARD take the result's `qid`; without one they mean the last RUN. Before the next
+statement runs, the server reads the rest of the open result into memory, so it shows
+the graph as it was when its query ran, whatever is written since. Those rows count
+against `memory.query`; if they do not fit, the transaction fails and rolls back. Read or
+discard large results first. At most 64 results may be open at once.
+
+## What RESET, GOODBYE and a closed connection do
+
+The server reads the connection while it works. RESET ends the running query, a wait for
+memory or the sending of records, normally well within a second. Requests queued before it
+are answered with IGNORED. GOODBYE and a closed connection do the same and end the session.
+The open transaction rolls back and its memory is free again.
+
+A COMMIT the server has reached is always carried out, all or nothing. A client that closes
+only its sending side counts as gone: keep it open until the answers are read. After a lost connection the
+client cannot know how it ended: look for the data before writing it again. A RESET behind
+more than about 64 KiB of queued requests is seen once the server gets that far.
+
 ## Bolt session boundary
 
 An engine implements begin, run, commit and idempotent abort operations.
@@ -82,20 +151,44 @@ transaction ownership. Cleanup failure must not acknowledge success or leave a
 reusable connection. Disconnect/fatal network paths need cleanup even if the
 peer cannot receive the failure response. The session returns to a reusable state only after successful cleanup.
 
-Bookmarks are optional engine-provided output; the session no longer invents
-commit counters. The development stub has no durable graph state and does not
+### Query summary and bookmarks
+
+The last SUCCESS of a result carries the summary drivers show:
+
+| Key | What it holds |
+|---|---|
+| `type` | `r` read, `w` write, `rw` write that returns rows, `s` index and administration procedures |
+| `db` | The graph the query ran on |
+| `stats` | What a write changed: `nodes-created`, `nodes-deleted`, `relationships-created`, `relationships-deleted`, `properties-set`, `labels-added` and `contains-updates`. Only what is not zero. Absent when nothing changed |
+| `t_first`, `t_last` | Milliseconds until RUN answered, and spent reading the result |
+| `plan` | For `EXPLAIN`, the tree of operators. The rows of `EXPLAIN` stay as they were. Absent when operators are nested more than 100 deep |
+| `bookmark` | For a query outside an explicit transaction. Inside one, COMMIT returns it |
+
+`properties-set` counts each value written, also when it was the same before,
+and each property removed. An `entity_id` the server made up is not counted. Permissions
+written with `db.setNodeAcl` are not counted.
+
+A bookmark is `brainwire:<graph>:<number>`: the commit a write made, or the last
+commit a read saw. A reader under node permissions gets none after a read,
+because the number says when others write. In quorum mode the number is the
+position in the shared log, and only writes return one.
+
+A client may send bookmarks back on BEGIN, RUN and ROUTE. A transaction on one
+server always sees every commit made before it, so nothing waits for them and
+the number is not compared. Text that is not a Brainwire bookmark is refused with
+`Neo.ClientError.Transaction.InvalidBookmark`.
+
+The development stub has no durable graph state and does not
 promise causal progress. A test-only adapter verifies session lifecycle with a
 real temporary store. The production adapter in `brainwire serve` adds value
 conversion and named-database selection.
 
 ## Remaining work
 
-- Define a restart-stable causal bookmark, if the replication model needs it.
+- Wait for a bookmark on a replica, if followers come to serve reads.
 - Expand driver concurrency and fault tests beyond the current 10K-record
   write/SIGKILL/restart/read check with Python drivers 5.28.6 and 6.3.0.
-- Jump-ahead cancellation while synchronous query work is running; processed
-  RESET cleanup alone does not implement that guarantee.
-- Multiple concurrent result streams, full protocol metadata, allocator-level
+- Allocator-level
   memory enforcement, bounded Bolt cursors, authorization and the connected TUI.
   Per-RUN guards, a shared reservation pool and cooperative execution deadlines
   are implemented; see [query limits](query-allocation-guards.md).

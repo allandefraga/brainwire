@@ -7,19 +7,37 @@ owned decoded storage. `server.max_message` bounds payload bytes; chunk framing
 and NOOPs do not consume that payload budget. `server.max_decoded_message`
 bounds owned strings/bytes and container backing storage during decoding before
 request dispatch. A compact NULL list can cost substantially more decoded
-storage than its wire representation. Invalid, trailing or over-budget decoded
-messages are fatal `Neo.ClientError.Request.Invalid` failures and close the
-session, including pending transaction cleanup.
+storage than its wire representation. A message over the decoded limit fails like
+a query, with `Neo.ClientError.Statement.MemoryLimitExceeded` and a text that names
+the limit and the size: the open transaction rolls back and the session goes on
+after RESET. Invalid or trailing bytes, and a message over `server.max_message`,
+are fatal `Neo.ClientError.Request.Invalid` failures and close the session,
+including pending transaction cleanup. A value nested deeper than 400 levels is a
+failure of its query only.
 
-The decoded default is 64 MiB per request. It is independent of the encoded
-256 MiB default and the query memory pool; it does not define RSS or an aggregate
-server memory ceiling. Up to 64 admitted connections can each have their own
-request allocation allowance, plus encoded buffers, query data and storage
-caches. Choose smaller message/batch limits for a constrained pilot.
+Both defaults are 256 MiB per request. They say how large one request may be, not how
+much memory the server uses: every byte of a request past its first 16 KiB, as it arrives
+and decoded, comes from the shared `memory.ingress` pool, which all connections divide.
 
-Before a client logs on, each of its messages is limited to 64 KiB. When all 64
-places are taken, the oldest connection that has not logged on is closed to make
-room for a new one; a session that logged on is never closed for that. Many new
+### One very large text
+
+A property can hold a text of 100 MB or more. Three settings bound it:
+
+| Setting | Why |
+| --- | --- |
+| `server.max_message`, `server.max_decoded_message` | The request that carries it (256 MiB each) |
+| `memory.ingress` | Holds the request twice, as it arrived and decoded |
+| `memory.query` | One statement that writes or returns it needs several times its size |
+
+For texts of 100 MB, 1 GiB of `memory.query` and 512 MiB of `memory.ingress` are enough.
+
+Before a client logs on, each of its messages is limited to 64 KiB. When all
+`server.max_connections` places (256 by default, up to 10,000) are taken, the oldest connection that has not logged on is closed to make
+room for a new one; a session that logged on is never closed for that. When all
+of them are logged on, a new client gets the retryable failure
+`Neo.TransientError.Request.NoThreadsAvailable` after the handshake, then the
+connection closes. At most 16 clients at a time are told so, for up to 5 seconds
+each; the others are closed at once. Many new
 connections at once can still fill the server: keep the port on a trusted network.
 
 ```sh

@@ -287,13 +287,14 @@ impl Write for DeadlineSocket {
 }
 
 fn client_tls() -> Result<Option<Arc<rustls::ClientConfig>>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
     let Some(path) = std::env::var_os("BRAINWIRE_BOLT_TLS_CA_FILE") else {
         return Ok(None);
     };
     let mut pem = crate::config::read_tls_pem(std::path::Path::new(&path))
         .map_err(|e| format!("Bolt TLS CA file: {e}"))?;
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut pem) {
+    for cert in CertificateDer::pem_reader_iter(&mut pem) {
         roots
             .add(cert.map_err(|_| "invalid Bolt TLS CA PEM")?)
             .map_err(|_| "invalid Bolt TLS CA certificate")?;

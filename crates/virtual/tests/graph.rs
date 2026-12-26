@@ -422,7 +422,7 @@ fn query_errors_from_the_source_are_client_errors() {
         "{e:?}"
     );
     let e = err("MATCH (c:Customer) RETURN c, count(*) ORDER BY c.name");
-    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError", "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SyntaxError", "{e:?}");
     // Not blamed on a table that is there.
     assert!(!e.to_string().contains("missing"), "{e}");
 }
@@ -994,7 +994,12 @@ fn name_listings_and_empty_index_inventories() {
         "CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey STARTS WITH 'c' RETURN propertyKey",
     ));
     assert_eq!(keys, ["code", "country", "customer_id"]);
-    for q in ["SHOW INDEXES", "CALL db.showIndexes()", "CALL db.indexes()"] {
+    for q in [
+        "SHOW INDEXES",
+        "SHOW CONSTRAINTS",
+        "CALL db.showIndexes()",
+        "CALL db.indexes()",
+    ] {
         assert!(rows(&g, q).is_empty(), "{q}");
     }
 }
@@ -1032,7 +1037,7 @@ fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
     )
     .err()
     .unwrap();
-    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SyntaxError");
 }
 
 #[test]
@@ -2002,6 +2007,21 @@ fn an_interrupt_from_outside_leaves_the_transaction_usable() {
 }
 
 #[test]
+fn vector_indexes_are_refused_on_virtual_graphs() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for q in [
+        "CALL db.index.vector.queryNodes('x', 1, [1.0]) YIELD node RETURN node",
+        "CALL db.idx.vector.queryNodes('L', 'p', 1, vecf32([1.0])) YIELD node RETURN node",
+        "CREATE VECTOR INDEX x FOR (n:L) ON (n.p) OPTIONS {dimension: 1}",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).unwrap_err();
+        assert!(matches!(e, VirtualError::VectorUnavailable), "{q}: {e:?}");
+        assert_eq!(e.code(), "Neo.ClientError.Statement.NotSupported");
+    }
+}
+
+#[test]
 fn fulltext_is_refused_on_virtual_graphs() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());
@@ -2658,6 +2678,103 @@ fn a_user_expression_never_runs_on_a_hidden_row() {
     }
 }
 
+/// A live table answers a restricted reader as a table without the hidden rows does: rows, their
+/// order when asked for, ids and errors. Every hidden row holds values that fail (a zero, a text
+/// that is no number, a product that overflows), and so does one visible row of `t`.
+#[test]
+fn a_hidden_row_changes_no_answer_and_no_error() {
+    let setup = |prune: &str| {
+        format!(
+            "{SETUP} DELETE FROM customers; DELETE FROM order_lines;
+             ALTER TABLE customers ADD COLUMN amount BIGINT; ALTER TABLE customers ADD COLUMN t VARCHAR;
+             INSERT INTO customers SELECT i, 'é' || (i % 7), CASE i % 5 WHEN 0 THEN 'SMB' ELSE 'ação' END,
+                CASE i % 6 WHEN 0 THEN ['user:a'] WHEN 1 THEN ['user:b'] WHEN 2 THEN NULL
+                  WHEN 3 THEN [NULL, 'user:a'] WHEN 4 THEN [''] ELSE ['user:a', 'user:b'] END,
+                CASE WHEN i % 12 = 0 THEN ['user:a'] END, CASE WHEN i % 4 = 0 THEN ['c1'] END, 1 + i % 9, i::VARCHAR
+              FROM range(6000) r(i);
+             CREATE TEMP TABLE hid AS SELECT customer_id AS id FROM customers
+              WHERE NOT (coalesce(list_contains(acl_allow, 'user:a'), false)
+                AND NOT coalesce(list_contains(acl_deny, 'user:a'), false));
+             UPDATE customers SET t = 'x', amount = CASE customer_id % 2 WHEN 0 THEN 0 ELSE 4611686018427387904 END
+              WHERE customer_id IN (SELECT id FROM hid);
+             INSERT INTO order_lines SELECT i, i % 6000, 'A-1', CASE WHEN i % 6000 IN (SELECT id FROM hid) THEN 0 ELSE 2 END
+              FROM range(12000) r(i);
+             {prune}"
+        )
+    };
+    let json = mapping_json(true, r#","amount":"amount","t":"t""#);
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let full = graph_in(d1.path(), &setup(""), &json);
+    let left = graph_in(
+        d2.path(),
+        &setup(
+            "DELETE FROM customers WHERE customer_id IN (SELECT id FROM hid);
+             DELETE FROM order_lines WHERE customer_id IN (SELECT id FROM hid);",
+        ),
+        &json,
+    );
+    let a = vis(&["user:a"], None);
+    let mut answered = 0;
+    for q in [
+        "MATCH (c:Customer) RETURN count(c), sum(100 / c.amount), max(c.amount * 4), min(toInteger(c.t))",
+        "MATCH (c:Customer) RETURN sum(c.amount * 0.1), avg(1.0 / c.amount), stDev(c.amount)",
+        "MATCH (c:Customer) RETURN 100 / c.amount AS x, count(*) AS n ORDER BY x",
+        "MATCH (c:Customer) RETURN c.name AS n, sum(100 / c.amount) AS s ORDER BY s, n",
+        "MATCH (c:Customer) RETURN c.customer_id AS c ORDER BY 100 / c.amount, c LIMIT 20",
+        "MATCH (c:Customer) RETURN DISTINCT 100 / c.amount AS x ORDER BY x DESC SKIP 1 LIMIT 3",
+        "MATCH (c:Customer) WHERE 100 / c.amount > 20 RETURN c.customer_id AS c ORDER BY c",
+        "MATCH (c:Customer) WHERE c.segment = 'SMB' AND 100 / c.amount > 20 RETURN count(*)",
+        "MATCH (c:Customer) WHERE toUpper(c.segment) = 'AÇÃO' AND toLower(c.name) = 'é1' RETURN count(*)",
+        "MATCH (c:Customer) WHERE toInteger(c.t) > 3000 RETURN count(*)",
+        "MATCH (c:Customer) WITH 100 / c.amount AS x WHERE x > 20 RETURN x, count(*) AS n ORDER BY x",
+        "MATCH (c:Customer) WITH c, 100 / c.amount AS x ORDER BY x, c.customer_id LIMIT 9 RETURN c.customer_id, x",
+        "MATCH (c:Customer) WITH c.segment AS s, sum(100 / c.amount) AS x WHERE x > 1 RETURN s, x ORDER BY s",
+        "MATCH (c:Customer) WITH c WHERE CASE WHEN 100 / c.amount > 20 THEN true ELSE false END RETURN count(*)",
+        "MATCH (c:Customer) RETURN CASE WHEN c.amount * 4 > 8 THEN 'a' ELSE 'b' END AS k, count(*) AS n ORDER BY k",
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN sum(100 / b.quantity), sum(100 / c.amount), count(*)",
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WHERE 100 / b.quantity > 1 AND 100 / c.amount > 20 RETURN count(*)",
+        "MATCH ()-[b:BOUGHT]->() RETURN sum(100 / b.quantity)",
+        "MATCH (p:Product) OPTIONAL MATCH (p)<-[b:BOUGHT]-(c:Customer) WHERE 100 / b.quantity > 1 AND 100 / c.amount > 20 \
+         RETURN p.sku AS p, count(c) AS n, sum(100 / c.amount) AS s ORDER BY p",
+        "MATCH (p:Product) OPTIONAL MATCH (p)<-[b:BOUGHT]-(c:Customer) RETURN p.sku AS p, max(100 / b.quantity) AS m ORDER BY p",
+        "MATCH (n) RETURN labels(n) AS l, count(*) AS n ORDER BY n, l",
+        "MATCH (c:Customer {customer_id: 1}) RETURN 100 / c.amount",
+        "MATCH (c:Customer {customer_id: 3}) RETURN 100 / c.amount",
+        "MATCH (c:Customer) RETURN c.customer_id AS k, id(c) AS i ORDER BY k LIMIT 30",
+        "MATCH (c:Customer) RETURN c ORDER BY c.customer_id LIMIT 30",
+        // Errors: the same one, and only when a visible row fails.
+        "MATCH (c:Customer) RETURN sum(c.amount / (c.amount - 1))",
+        "MATCH (c:Customer) WHERE c.amount / (c.amount - 4) > 0 RETURN count(*)",
+        "MATCH (c:Customer) RETURN c.customer_id AS c ORDER BY c / (c - 3)",
+        "MATCH (c:Customer) RETURN sum(c.amount * 4611686018427387904)",
+    ] {
+        let ask = |g: &VirtualGraph| {
+            go(&mut g.begin(Some(&a)).unwrap(), q, &[])
+                .map(|out| out.rows)
+                .map_err(|e| e.to_string())
+        };
+        let (got, want) = (ask(&full), ask(&left));
+        answered += want.is_ok() as usize;
+        assert_eq!(got, want, "{q}");
+    }
+    assert!(answered >= 23, "{answered}");
+}
+
+/// The absent node of an `OPTIONAL MATCH` hides nothing: an expression that could fail holds or not
+/// on it as for a reader without restrictions.
+#[test]
+fn an_absent_node_answers_a_restricted_reader_as_any_other() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    // Nobody bought the third product.
+    let bought = "MATCH (p:Product) OPTIONAL MATCH (p)<-[:BOUGHT]-(c:Customer) WITH p, c";
+    let a = vis(&["user:a"], None);
+    let absent = format!("{bought} WHERE 1 / c.customer_id > 5 OR c.name IS NULL RETURN count(p)");
+    assert_eq!(count(&g, &a, &absent), 1);
+    let absent = format!("{bought} WITH coalesce(1 / c.customer_id, 7) AS x RETURN sum(x)");
+    assert_eq!(count(&g, &a, &absent), 3 + 7);
+}
+
 /// H2: an edge table that declares its `sources` is judged by the reader's table axis.
 #[test]
 fn an_edge_table_from_a_blocked_table_reads_nothing() {
@@ -2694,6 +2811,48 @@ fn an_edge_table_from_a_blocked_table_reads_nothing() {
         ),
         2
     );
+}
+
+/// The same for a relationship kept in a column of its node's own table, which is read without a
+/// join: the node stays, the relationship goes.
+#[test]
+fn a_relationship_in_its_nodes_own_table_is_judged_by_its_own_sources() {
+    let setup = "CREATE TABLE cities(id INTEGER, acl VARCHAR[]);
+        INSERT INTO cities VALUES (1, ['user:a']);
+        CREATE TABLE people(id INTEGER, city INTEGER, acl VARCHAR[]);
+        INSERT INTO people VALUES (1, 1, ['user:a']), (2, NULL, ['user:a']);";
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},"governed":true,
+        "nodes":[{"label":"City","table":"cities","key":["id"],
+                  "acl":{"allow":"acl","sources":{"const":["crm.cities"]}}},
+                 {"label":"Person","table":"people","key":["id"],
+                  "acl":{"allow":"acl","sources":{"const":["crm.people"]}}}],
+        "edges":[{"type":"LIVES","table":"people","key":["id"],"sources":["hr.homes"],
+                  "source":{"label":"Person","columns":["id"]},
+                  "target":{"label":"City","columns":["city"]}}]}"#;
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), setup, json);
+    let ask = |blocked: &str, q: &str| {
+        let v = ReadVisibility {
+            table_scope: Some(brainwire_core::acl::TableScope {
+                names: vec![blocked.into()],
+                allow: false,
+            }),
+            ..vis(&["user:a"], None)
+        };
+        count(&g, &v, q)
+    };
+    for (q, linked) in [
+        ("MATCH (:Person)-[r:LIVES]->(:City) RETURN count(r)", 1),
+        ("MATCH (:City)<-[r]-(:Person) RETURN count(r)", 1),
+        (
+            "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES]->(c) RETURN count(c)",
+            1,
+        ),
+    ] {
+        assert_eq!(ask("other.table", q), linked, "{q}");
+        assert_eq!(ask("hr.homes", q), 0, "{q}");
+    }
+    assert_eq!(ask("hr.homes", "MATCH (p:Person) RETURN count(p)"), 2);
 }
 
 #[test]

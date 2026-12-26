@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 
+use crate::records::Records;
 use brainwire_core::codec::CodecError;
 use brainwire_core::keys::KeyError;
 use brainwire_core::schema::GraphMapping;
@@ -36,7 +38,12 @@ pub(crate) fn load_commit_sequence(db: &DB) -> Result<Option<u64>, StoreError> {
 }
 
 pub(crate) const RELATIONSHIP_INDEX_FAMILY: &str = "relationship_index_v1";
+/// Codes of the vector indexes (`vector.rs`).
+pub(crate) const VECTOR_INDEX_FAMILY: &str = "vector_index_v1";
 const TYPED_PROPERTY_FAMILY: &str = "typed_properties_v1";
+/// Holds nothing: it is there once a row may hold a date, a time or a duration, so that a
+/// server that cannot read those refuses to open the store.
+const TEMPORAL_FAMILY: &str = "temporal_values_v1";
 
 pub const COLUMN_FAMILIES: [&str; 11] = [
     "meta", "node", "pk", "out", "in", "lbl", "idx", "ident", "event", "acl", "note",
@@ -101,8 +108,15 @@ pub struct Resources {
     /// before it rotates (docs/guides/housekeeping.md).
     info_log: (usize, usize),
     /// Bytes the cache currently gives back to relieve process memory pressure (0: none).
-    shed: std::sync::atomic::AtomicUsize,
+    /// Every database reads it, so `db.memory()` reports the capacity in force.
+    shed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Hot rows and adjacency lists of every open database, inside `cache_bytes`.
+    records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
+    record_pool: std::sync::Arc<crate::records::Pool>,
 }
+
+/// The part of the configured cache that holds records (`crate::records`), one in this many.
+const RECORD_SHARE: usize = 4;
 
 /// The block cache never shrinks below this while shedding under pressure: index and filter
 /// partitions and the memtable reservations keep a floor.
@@ -116,14 +130,18 @@ pub const DEFAULT_INFO_LOG_MAX_BYTES: usize = 16 << 20;
 impl Resources {
     /// Process-wide accounting; memtable reservations are included in cache usage.
     pub fn memory_usage(&self) -> (usize, usize) {
-        (self.cache.get_usage(), self.write_buffers.get_usage())
+        (
+            self.cache.get_usage() + self.record_pool.used.load(Relaxed),
+            self.write_buffers.get_usage(),
+        )
     }
 
     pub fn new(config: StoreConfig) -> Resources {
         // LRU, not HyperClockCache: lowering an LRU cache's capacity evicts at once, so the
         // process can give memory back under pressure while idle (a clock cache evicts only
         // on its next insert, which an idle or refusing server never makes).
-        let cache = Cache::new_lru_cache(config.cache_bytes);
+        let records = config.cache_bytes / RECORD_SHARE;
+        let cache = Cache::new_lru_cache(config.cache_bytes - records);
         // allow_stall = false: one full family must not stall the other databases (spec 1.5).
         let write_buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
             config.memtable_bytes,
@@ -135,39 +153,75 @@ impl Resources {
             cache,
             write_buffers,
             info_log: (DEFAULT_INFO_LOG_KEEP, DEFAULT_INFO_LOG_MAX_BYTES),
-            shed: std::sync::atomic::AtomicUsize::new(0),
+            shed: Default::default(),
+            records: Default::default(),
+            record_pool: std::sync::Arc::new(crate::records::Pool {
+                limit: records.into(),
+                used: 0.into(),
+            }),
         }
     }
 
-    /// Gives `bytes` more of the block cache back to the allocator now, evicting
+    /// The configured size of the cache: the block cache and the records.
+    pub fn cache_bytes(&self) -> usize {
+        self.config.cache_bytes
+    }
+
+    /// The configured capacity of the block cache.
+    fn block_bytes(&self) -> usize {
+        self.config.cache_bytes - self.config.cache_bytes / RECORD_SHARE
+    }
+
+    /// The records of one more database.
+    fn records(&self) -> std::sync::Arc<Records> {
+        let records = std::sync::Arc::new(Records::new(self.record_pool.clone()));
+        let mut open = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|records| records.strong_count() > 0);
+        open.push(std::sync::Arc::downgrade(&records));
+        records
+    }
+
+    /// Gives every record and `bytes` more of the block cache back to the allocator now, evicting
     /// unpinned blocks, down to [`MIN_SHED_CACHE_BYTES`]. Returns the new capacity.
     /// The cache is the one large reclaimable consumer of process memory; a server near
     /// its memory limit sheds it instead of refusing every request until restart.
     pub fn shed_cache(&self, bytes: usize) -> usize {
-        use std::sync::atomic::Ordering;
-        let configured = self.config.cache_bytes;
+        self.record_pool.limit.store(0, Relaxed);
+        for records in &*self.records.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(records) = records.upgrade() {
+                records.clear(0);
+            }
+        }
+        let configured = self.block_bytes();
         let floor = MIN_SHED_CACHE_BYTES.min(configured);
-        let current = configured - self.shed.load(Ordering::Relaxed);
+        let current = configured - self.shed.load(Relaxed);
         let target = current
             .min(self.cache.get_usage())
             .saturating_sub(bytes)
             .max(floor);
-        self.shed.store(configured - target, Ordering::Relaxed);
+        self.shed.store(configured - target, Relaxed);
         self.cache.clone().set_capacity(target);
         target
     }
 
-    /// Restores the configured cache capacity after [`Resources::shed_cache`].
+    /// Gives an eighth of the configured capacity back to the cache after
+    /// [`Resources::shed_cache`]. In steps: the pressure that shrank it may still be there,
+    /// and a cache that grows back whole refills and is shed again.
     pub fn restore_cache(&self) {
-        use std::sync::atomic::Ordering;
-        if self.shed.swap(0, Ordering::Relaxed) != 0 {
-            self.cache.clone().set_capacity(self.config.cache_bytes);
-        }
+        let configured = self.block_bytes();
+        let step = (configured / 8).max(MIN_SHED_CACHE_BYTES);
+        let shed = self.shed.load(Relaxed).saturating_sub(step);
+        self.shed.store(shed, Relaxed);
+        self.cache.clone().set_capacity(configured - shed);
+        let records = self.config.cache_bytes / RECORD_SHARE;
+        let kept = self.record_pool.limit.load(Relaxed) + records / 8 + 1;
+        self.record_pool.limit.store(kept.min(records), Relaxed);
     }
 
-    /// Bytes of block cache currently given back by [`Resources::shed_cache`].
+    /// Bytes of cache currently given back by [`Resources::shed_cache`].
     pub fn shed_bytes(&self) -> usize {
-        self.shed.load(std::sync::atomic::Ordering::Relaxed)
+        let records = self.config.cache_bytes / RECORD_SHARE;
+        self.shed.load(Relaxed) + records - self.record_pool.limit.load(Relaxed)
     }
 
     /// Keep at most `keep` RocksDB info logs per database (at least 1), each rotated at
@@ -204,6 +258,23 @@ pub enum StoreError {
     DiskFull { free: u64, needed: u64 },
 }
 
+/// Tells files that are damaged, missing or unreadable from what passes by itself (a lock, a
+/// full disk), which must not be taken for damage.
+fn open_error(e: rocksdb::Error) -> StoreError {
+    let text = e.to_string();
+    let lost = e.kind() == rocksdb::ErrorKind::IOError
+        && ["No such file or directory", "Input/output error"]
+            .iter()
+            .any(|cause| text.contains(cause));
+    if lost || e.kind() == rocksdb::ErrorKind::Corruption {
+        StoreError::Corrupt(format!(
+            "{e} A database file is damaged or missing: put it back, or restore a checkpoint"
+        ))
+    } else {
+        e.into()
+    }
+}
+
 /// Bytes the WAL may reach before the families pinning it are flushed.
 fn wal_limit(res: &Resources) -> u64 {
     u64::try_from(res.config.memtable_bytes)
@@ -214,10 +285,15 @@ fn wal_limit(res: &Resources) -> u64 {
 
 pub struct Database {
     pub(crate) db: DB,
-    relationship_format: std::sync::Mutex<Options>,
+    /// Options of a family added to an open store; the lock lets one thread add it.
+    family_format: std::sync::Mutex<Options>,
+    /// The vector family has options of its own.
+    vector_format: std::sync::Mutex<Options>,
     pub(crate) committer: crate::txn::Committer,
+    pub(crate) intents: crate::intents::Intents,
     pub(crate) alloc: crate::alloc::IdAllocator,
     pub(crate) id_block: u64,
+    pub(crate) id_key: std::sync::OnceLock<brainwire_core::ids::IdKey>,
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
     pub(crate) fulltext: crate::fulltext::StatsTable,
     pub(crate) build_threads: usize,
@@ -226,9 +302,11 @@ pub struct Database {
     /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
     /// hits and misses for `db.memory()`); `None` for a database opened by `for_test`.
     pub(crate) statistics: Option<Options>,
-    /// The process-wide block cache this database reads through, and its configured size.
-    cache: Option<(Cache, usize)>,
-    /// Relationship types written while a bulk load is open, see [`crate::bulk::BulkWatch`].
+    /// The process-wide block cache this database reads through, its configured size and the
+    /// bytes of it given back for now.
+    cache: Option<(Cache, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
+    pub(crate) records: std::sync::Arc<Records>,
+    /// What commits changed while a bulk load is open, see [`crate::bulk::BulkWatch`].
     pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
 }
 
@@ -244,8 +322,8 @@ pub struct BlockCacheStats {
     pub capacity_bytes: usize,
 }
 
-fn family_options(res: &Resources) -> Options {
-    let mut opts = table_options(Some(&res.cache));
+fn family_options(res: &Resources, name: &str) -> Options {
+    let mut opts = table_options(Some(&res.cache), name);
     // A family holds up to four memtables while flushes lag, and the shared budget does not
     // stall writers, so a small budget needs smaller memtables than RocksDB's 64 MiB.
     opts.set_write_buffer_size((res.config.memtable_bytes / 4).clamp(1 << 20, 64 << 20));
@@ -259,12 +337,14 @@ fn family_options(res: &Resources) -> Options {
 /// The options of a column family, and of the SST files the bulk loader builds
 /// (no cache there: a writer has none), so a bulk-loaded store reads like one
 /// loaded by transactions.
-pub(crate) fn table_options(cache: Option<&Cache>) -> Options {
+pub(crate) fn table_options(cache: Option<&Cache>, name: &str) -> Options {
+    let vectors = name == VECTOR_INDEX_FAMILY;
     let mut block = BlockBasedOptions::default();
     if let Some(cache) = cache {
         block.set_block_cache(cache);
     }
-    block.set_block_size(16 * 1024);
+    // Vector codes are only ever read by long scans.
+    block.set_block_size(if vectors { 64 * 1024 } else { 16 * 1024 });
     // Index and filter blocks are charged to the shared block cache instead
     // of living, unbounded, beside every open SST, so a store many times
     // larger than the cache keeps its reader memory inside the budget. Both
@@ -294,8 +374,14 @@ pub(crate) fn table_options(cache: Option<&Cache>) -> Options {
     // recent writes and most misses land, keep theirs. Measured: full
     // filters took a quarter of a 64 MiB cache and slowed ACL-checked scans.
     opts.set_optimize_filters_for_hits(true);
-    opts.set_compression_type(DBCompressionType::Lz4);
-    opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+    if vectors {
+        // Codes hardly compress, and every query would decompress all of them.
+        opts.set_compression_type(DBCompressionType::None);
+        opts.set_bottommost_compression_type(DBCompressionType::None);
+    } else {
+        opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+    }
     // Bulk ingestion fills memtables faster than the defaults flush and
     // compact them; more memtables and a later L0 slowdown avoid write stalls.
     opts.set_max_write_buffer_number(4);
@@ -372,7 +458,7 @@ impl Database {
         opts.set_track_and_verify_wals_in_manifest(true);
         let existing_families = if path.join("CURRENT").is_file() {
             crate::wal_check::check(path)?;
-            DB::list_cf(&opts, path)?
+            DB::list_cf(&opts, path).map_err(open_error)?
         } else {
             Vec::new()
         };
@@ -392,33 +478,45 @@ impl Database {
             .chain(
                 existing_families
                     .iter()
+                    .any(|name| name == TEMPORAL_FAMILY)
+                    .then_some(TEMPORAL_FAMILY),
+            )
+            .chain(
+                existing_families
+                    .iter()
+                    .any(|name| name == VECTOR_INDEX_FAMILY)
+                    .then_some(VECTOR_INDEX_FAMILY),
+            )
+            .chain(
+                existing_families
+                    .iter()
                     .any(|name| name == crate::bulk::PENDING_FAMILY)
                     .then_some(crate::bulk::PENDING_FAMILY),
             )
-            .map(|name| ColumnFamilyDescriptor::new(name, family_options(res)));
-        let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(|e| {
-            if e.kind() == rocksdb::ErrorKind::Corruption {
-                StoreError::Corrupt(format!(
-                    "{e} A database file is damaged or missing: put it back, or restore a checkpoint"
-                ))
-            } else {
-                e.into()
-            }
-        })?;
+            .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
+        let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
         crate::bulk::recover(&mut db, path)?;
+        if let Err(e) = crate::txn::clear_partial_checkpoint(path) {
+            // It only holds space: not a reason to refuse the data.
+            eprintln!("an interrupted checkpoint could not be removed: {e}");
+        }
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,
-            relationship_format: std::sync::Mutex::new(family_options(res)),
+            family_format: std::sync::Mutex::new(family_options(res, TEMPORAL_FAMILY)),
+            vector_format: std::sync::Mutex::new(family_options(res, VECTOR_INDEX_FAMILY)),
             committer: crate::txn::Committer::new(res.config.conflict_history_keys, sequence),
+            intents: Default::default(),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: res.config.id_block,
+            id_key: Default::default(),
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
             statistics: Some(opts),
-            cache: Some((res.cache.clone(), res.config.cache_bytes)),
+            cache: Some((res.cache.clone(), res.block_bytes(), res.shed.clone())),
+            records: res.records(),
             bulk_watch: Default::default(),
         };
         if !create_typed
@@ -525,7 +623,7 @@ impl Database {
             return Ok(());
         }
         let options = self
-            .relationship_format
+            .family_format
             .lock()
             .map_err(|_| StoreError::Catalog("relationship format lock poisoned".into()))?;
         if crate::replicated_apply::applied_state(self)
@@ -542,8 +640,75 @@ impl Database {
         Ok(())
     }
 
+    /// Before the first commit that stores a date, a time or a duration.
+    pub(crate) fn ensure_temporal_format(&self) -> Result<(), StoreError> {
+        if self.has_temporal_format() {
+            return Ok(());
+        }
+        let options = self
+            .family_format
+            .lock()
+            .map_err(|_| StoreError::Catalog("family format lock poisoned".into()))?;
+        if !self.has_temporal_format() {
+            self.db.create_cf(TEMPORAL_FAMILY, &options)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a date, a time or a duration was ever stored here: a server older than them
+    /// refuses to open this store.
+    pub fn has_temporal_format(&self) -> bool {
+        self.db.cf_handle(TEMPORAL_FAMILY).is_some()
+    }
+
     pub fn has_relationship_index_format(&self) -> bool {
         self.db.cf_handle(RELATIONSHIP_INDEX_FAMILY).is_some()
+    }
+
+    /// Whether this store may hold vector indexes.
+    pub(crate) fn check_vector_format(&self) -> Result<(), StoreError> {
+        if crate::replicated_apply::applied_state(self)
+            .map_err(|error| StoreError::Catalog(error.to_string()))?
+            .is_some()
+        {
+            return Err(StoreError::Catalog(
+                "cannot enable vector indexes on replicated storage".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Create the vector index family with the commit of the first vector index. Older
+    /// binaries then refuse the volume instead of letting the index go stale.
+    pub(crate) fn ensure_vector_format(&self) -> Result<(), StoreError> {
+        let options = self
+            .vector_format
+            .lock()
+            .map_err(|_| StoreError::Catalog("vector format lock poisoned".into()))?;
+        if self.has_vector_index_format() {
+            return Ok(());
+        }
+        self.check_vector_format()?;
+        self.db.create_cf(VECTOR_INDEX_FAMILY, &options)?;
+        Ok(())
+    }
+
+    pub fn has_vector_index_format(&self) -> bool {
+        self.db.cf_handle(VECTOR_INDEX_FAMILY).is_some()
+    }
+
+    /// Every family that holds graph data, the optional index families included.
+    pub(crate) fn family_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        COLUMN_FAMILIES
+            .into_iter()
+            .chain(
+                self.has_relationship_index_format()
+                    .then_some(RELATIONSHIP_INDEX_FAMILY),
+            )
+            .chain(
+                self.has_vector_index_format()
+                    .then_some(VECTOR_INDEX_FAMILY),
+            )
     }
 
     /// Native consistent checkpoint of committed data. Never overwrites a path.
@@ -554,8 +719,9 @@ impl Database {
     }
 
     /// Creates a checkpoint and returns the durable sequence captured with its
-    /// data. Commits are blocked during native checkpoint creation so the
-    /// receipt cannot describe a newer or older store state.
+    /// data. Commits wait only while the data is captured with hard links inside the
+    /// database, so the receipt cannot describe a newer or older store state. A copy to
+    /// another file system is made after that, beside the commits.
     pub fn checkpoint_with_sequence(&self, destination: &Path) -> Result<Option<u64>, StoreError> {
         if self.request_ledger.is_some() {
             return Err(StoreError::Checkpoint(
@@ -587,6 +753,8 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
+        // Before the commit lock, so that the capture flushes only what arrives in between.
+        self.flush_all()?;
         self.committer.checkpoint(&self.db, &destination)
     }
 
@@ -600,10 +768,11 @@ impl Database {
                 o.get_ticker_count(Ticker::BlockCacheDataMiss),
             )
         });
-        let (usage_bytes, capacity_bytes) = self
-            .cache
-            .as_ref()
-            .map_or((0, 0), |(cache, size)| (cache.get_usage(), *size));
+        let (usage_bytes, capacity_bytes) =
+            self.cache.as_ref().map_or((0, 0), |(cache, size, shed)| {
+                let capacity = size - shed.load(Relaxed) + self.records.limit();
+                (cache.get_usage() + self.records.used(), capacity)
+            });
         BlockCacheStats {
             data_hits,
             data_misses,
@@ -619,6 +788,21 @@ impl Database {
     /// Current SST metadata from RocksDB; no graph records are scanned.
     pub fn live_sst_files(&self) -> Result<Vec<rocksdb::LiveFile>, StoreError> {
         Ok(self.db.live_files()?)
+    }
+
+    /// The table files on disk and their sizes, smallest first: what to read once after a
+    /// start so the first queries do not wait for the disk.
+    pub fn table_files(&self) -> Result<Vec<(std::path::PathBuf, u64)>, StoreError> {
+        let mut files: Vec<_> = self
+            .live_sst_files()?
+            .into_iter()
+            .map(|f| {
+                let path = self.directory().join(f.name.trim_start_matches('/'));
+                (path, f.size as u64)
+            })
+            .collect();
+        files.sort_by_key(|(_, size)| *size);
+        Ok(files)
     }
 
     pub(crate) fn cf(
@@ -642,10 +826,7 @@ impl Database {
             ("level0_files", "rocksdb.num-files-at-level0"),
         ];
         let mut families = BTreeMap::new();
-        for name in COLUMN_FAMILIES.into_iter().chain(
-            self.has_relationship_index_format()
-                .then_some(RELATIONSHIP_INDEX_FAMILY),
-        ) {
+        for name in self.family_names() {
             let cf = self.cf(name)?;
             let mut metrics = BTreeMap::new();
             for (label, property) in PROPERTIES {
@@ -732,11 +913,23 @@ impl Database {
     /// rollback, and writes resume once space is back.
     /// ponytail: a check, not a reservation; a compaction or another process can still take
     /// the space meanwhile, and then the write fails as it always did.
-    pub(crate) fn check_free_disk(&self, bytes: usize) -> Result<(), StoreError> {
-        let needed = self.disk_reserve.saturating_add(bytes as u64);
+    ///
+    /// What `removes` more than it adds may use half the reserve: deleting is the way out of a
+    /// full volume that cannot grow.
+    pub(crate) fn check_free_disk(&self, bytes: usize, removes: bool) -> Result<(), StoreError> {
+        let reserve = self.disk_reserve / if removes { 2 } else { 1 };
+        let needed = reserve.saturating_add(bytes as u64);
         match volume_bytes(self.directory()) {
             Some((free, _)) if free < needed => Err(StoreError::DiskFull { free, needed }),
             _ => Ok(()),
+        }
+    }
+
+    /// Free bytes of the volume when they are too few for a commit to be accepted.
+    pub fn low_disk(&self) -> Option<u64> {
+        match self.check_free_disk(0, false) {
+            Err(StoreError::DiskFull { free, .. }) => Some(free),
+            _ => None,
         }
     }
 
@@ -771,13 +964,7 @@ impl Database {
             report.volume_free_bytes = Some(free);
             report.volume_total_bytes = Some(total);
         }
-        let names = COLUMN_FAMILIES
-            .into_iter()
-            .chain(
-                self.has_relationship_index_format()
-                    .then_some(RELATIONSHIP_INDEX_FAMILY),
-            )
-            .chain(["default"]);
+        let names = self.family_names().chain(["default"]);
         for name in names {
             let Some(cf) = self.db.cf_handle(name) else {
                 continue;
@@ -815,16 +1002,20 @@ impl Database {
         let sequence = load_commit_sequence(&db).expect("valid test database commit marker");
         let database = Database {
             db,
-            relationship_format: std::sync::Mutex::new(Options::default()),
+            family_format: std::sync::Mutex::new(Options::default()),
+            vector_format: std::sync::Mutex::new(Options::default()),
             committer: crate::txn::Committer::new(conflict_history_keys, sequence),
+            intents: Default::default(),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: StoreConfig::for_tests().id_block,
+            id_key: Default::default(),
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: StoreConfig::for_tests().build_threads(),
             disk_reserve: 0,
             statistics: None,
             cache: None,
+            records: std::sync::Arc::new(Records::new(Default::default())),
             bulk_watch: Default::default(),
         };
         database
@@ -873,6 +1064,34 @@ mod tests {
         }
         db.db.flush_cf(&db.cf("node").unwrap()).unwrap();
         (dir, resources, db)
+    }
+
+    #[test]
+    fn a_scan_in_short_uncached_ranges_leaves_the_block_cache_to_queries() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(60_000, 256 << 20);
+        let txn = db.begin();
+        let grown = [true, false].map(|uncached| {
+            let before = resources.memory_usage().0;
+            let mut seen = 0;
+            for at in (0..60_000_u64).step_by(4_000) {
+                let (lo, hi) = (at.to_be_bytes(), (at + 4_000).to_be_bytes());
+                let visit = |_: &[u8], _: &[u8]| {
+                    seen += 1;
+                    Ok::<_, StoreError>(())
+                };
+                if uncached {
+                    txn.visit_range_uncached(Cf::Node, &lo, &hi, visit).unwrap();
+                } else {
+                    txn.visit_range(Cf::Node, &lo, &hi, visit).unwrap();
+                }
+            }
+            assert_eq!(seen, 60_000);
+            resources.memory_usage().0.saturating_sub(before)
+        });
+        assert!(grown[0] < 12 << 20, "the scan cached {} bytes", grown[0]);
+        // The same ranges through the cache do fill it: the test measures something.
+        assert!(grown[1] > 40 << 20, "cached only {} bytes", grown[1]);
     }
 
     #[test]
@@ -991,8 +1210,24 @@ mod tests {
         assert_eq!(capacity, MIN_SHED_CACHE_BYTES);
         assert!(resources.memory_usage().0 <= MIN_SHED_CACHE_BYTES + (1 << 20));
         assert!(resources.shed_bytes() > 0);
+        assert_eq!(
+            db.block_cache_stats().capacity_bytes,
+            MIN_SHED_CACHE_BYTES,
+            "the capacity in force"
+        );
+        // It comes back in steps: an eighth of the records, and of the blocks or the floor.
         resources.restore_cache();
+        let step = MIN_SHED_CACHE_BYTES + (8 << 20);
+        let capacity = db.block_cache_stats().capacity_bytes;
+        assert!((capacity - MIN_SHED_CACHE_BYTES).abs_diff(step) <= 1);
+        let mut steps = 1;
+        while resources.shed_bytes() > 0 {
+            resources.restore_cache();
+            steps += 1;
+        }
+        assert_eq!(steps, 8);
         assert_eq!(resources.shed_bytes(), 0);
+        assert_eq!(db.block_cache_stats().capacity_bytes, 256 << 20);
         for i in 0..30_000_u64 {
             txn.get(Cf::Node, &i.to_be_bytes()).unwrap().unwrap();
         }
@@ -1066,6 +1301,80 @@ mod tests {
         drop(Database::open_config(&partial, &resources, false, true, true).unwrap());
         let error = Database::open(&partial, &resources).err().unwrap();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn a_checkpoint_to_another_disk_does_not_hold_the_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let data = dir.path().join("data");
+        let db = std::sync::Arc::new(Database::open(&data, &res).unwrap());
+        let put = |db: &Database, key: &[u8]| {
+            let mut txn = db.begin();
+            txn.put(crate::txn::Cf::Pk, key.to_vec(), b"v".to_vec());
+            txn.commit().unwrap();
+        };
+        put(&db, b"before");
+        let live = std::sync::Arc::clone(&db);
+        crate::txn::OTHER_DISK.set(Some(Box::new(move || put(&live, b"during"))));
+        let destination = dir.path().join("copy");
+        let sequence = db.checkpoint_with_sequence(&destination).unwrap();
+        // A second copy to the same name is refused and leaves the first.
+        assert!(db.checkpoint(&destination).is_err());
+        crate::txn::OTHER_DISK.set(None);
+        let copy = Database::open(&destination, &res).unwrap();
+        let has =
+            |db: &Database, key: &[u8]| db.begin().get(crate::txn::Cf::Pk, key).unwrap().is_some();
+        assert!(has(&copy, b"before") && !has(&copy, b"during") && has(&db, b"during"));
+        assert_eq!(sequence, Some(1));
+        // Nothing of the capture stays, nor of one that a crash left.
+        let left = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("checkpoint") || n.ends_with(".tmp"))
+                .collect::<Vec<_>>()
+        };
+        assert!(left(&data).is_empty() && left(dir.path()).is_empty());
+        drop(copy);
+        drop(db);
+        std::fs::create_dir(data.join("checkpoint.stage")).unwrap();
+        std::fs::write(data.join("checkpoint.stage/000001.sst"), "x").unwrap();
+        drop(Database::open(&data, &res).unwrap());
+        assert!(left(&data).is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_checkpoint_is_removed_at_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, copies) = (dir.path().join("data"), dir.path().join("copies"));
+        std::fs::create_dir(&copies).unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let db = Database::open(&data, &res).unwrap();
+        db.checkpoint(&copies.join("good")).unwrap();
+        let marker = data.join("checkpoint.pending");
+        assert!(!marker.exists());
+        drop(db);
+        // The process died while it built `half`; `other.tmp` is somebody else's.
+        for name in ["half.tmp", "other.tmp"] {
+            std::fs::create_dir(copies.join(name)).unwrap();
+            std::fs::write(copies.join(name).join("000001.sst"), "x").unwrap();
+        }
+        std::fs::write(&marker, copies.join("half").to_str().unwrap()).unwrap();
+        drop(Database::open(&data, &res).unwrap());
+        let mut left: Vec<_> = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["good", "other.tmp"]);
+        assert!(!marker.exists());
+        // Died before the name was on disk, or before the directory existed.
+        for name in ["", "/nowhere/at/all"] {
+            std::fs::write(&marker, name).unwrap();
+            drop(Database::open(&data, &res).unwrap());
+            assert!(!marker.exists());
+        }
     }
 
     #[test]

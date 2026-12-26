@@ -34,7 +34,7 @@ If you already seeded the `Customer` and `Segment` records from the main
 quickstart, run `.venv-brainwire/bin/python -m examples.python.agent_context_demo`
 for a read-only example against `demo` on the default local port. It returns
 declared ontology routes, a visible record, and a stored connection separately.
-[Main quickstart](../README.md#try-agent-context)
+[Main quickstart](../README.md#connect-a-python-application)
 
 ## Use a protected graph
 
@@ -48,7 +48,8 @@ application supplies a candidate scope.
 [Service tokens](bolt-auth.md) · [Protected deployment](protected-containers.md) · [Encrypted transport](protected-transport.md)
 
 For search, configure `search_context` with provider callbacks that return
-ranked IDs. Native full-text and vector indexes are unavailable. The scope
+ranked IDs, for example from the native [full-text](fulltext.md) or
+[vector](vectors.md) index. The scope
 query, context retrieval, and path trace use separate snapshots. Graph branches
 and historical revisions are unavailable. [Agent context roadmap](agent-context-roadmap.md)
 
@@ -61,7 +62,7 @@ docker stop "$BW_DEMO_ID"
 The named volume remains. Use `docker start "$BW_DEMO_ID"` to resume, check
 readiness, and refresh `BW_PORT` before connecting. If you used the main
 quickstart’s Compose demo, its `down` command preserves the volume.
-[Main quickstart](../README.md#explore-in-the-terminal)
+[Main quickstart](../README.md#connect-a-python-application)
 
 ## Prompt for another agent
 

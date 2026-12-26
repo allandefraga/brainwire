@@ -1,5 +1,377 @@
 # Changelog
 
+## Unreleased
+
+- **Indexes of a label build together, and long texts take little room in them.** Indexes created
+  one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
+  of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
+  4 KB went from 292 MB to 7 MB, with the same answers. An index made by an earlier version keeps
+  its form until it is dropped and created again. See [indexes](docs/indexes.md).
+- **Checkpoints may live on the volume of the graphs**, in `.checkpoints` inside `server.data_dir`:
+  hard links, so one takes a moment and almost no disk. See [checkpoints](docs/checkpoints.md).
+- **A ready Grafana dashboard and Prometheus alert rules.** `deploy/monitoring/` has a dashboard
+  (health, traffic and time, memory, connections, audit log), rules for the alerts in the metrics page
+  with tests, and a small Compose file that runs Prometheus and Grafana on this computer. See
+  [metrics](docs/metrics.md#dashboard-and-alerts).
+- **Permission changes wait for their turn like other writes.** `db.setNodeAcl` and `db.setNodeAcls`,
+  sent on their own, could fail with `Transaction.Outdated` when the index job or another writer of
+  the node committed first. See [transactions](docs/transactions.md#writers-of-the-same-nodes).
+- **The official Neo4j drivers are tested in CI.** JavaScript, Java and Go (versions 5 and 6) run a
+  set of checks against a server with authentication and TLS on, and [a new page](docs/drivers.md)
+  lists what differs from Neo4j: Bolt 5.4, no Point type, one-server routing, other limit codes.
+- **What a restricted reader cannot see no longer shows in ids and limits.** `id()`, `elementId()`
+  and the ids of returned nodes and relationships are scrambled for a reader with permissions
+  (stable, unique, below 2^53, and they work in `WHERE id(n) = $id`), so they do not tell how many
+  nodes exist. The memory limit of its full-text searches and `graph.*` calls, and the row limit
+  of a live warehouse table, count only what it sees. Unrestricted callers see no change, and
+  stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
+  version no longer matches: use `entity_id`. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **Virtual graphs: `sources` of a relationship also count when it lives in its node's own table.**
+  A relationship or link kept in a column of the node's table now follows its own `sources` for a
+  reader with a `table_scope`, as one in a table of its own did. See
+  [the table axis](docs/guides/virtual-acl.md#the-table-axis).
+- **Virtual graphs: a restricted reader keeps the rows of an `OPTIONAL MATCH` that found nothing.** An
+  expression that can fail (a division, a function), asked of the absent node after a `WITH`, was null
+  for that reader, so `coalesce(1 / n.x, 0)` was null and `1 / n.x > 5 OR n.x IS NULL` lost the row.
+- **Virtual graphs: `stDev` of a property that is also the group key, beside `sum` or `count`, answers on
+  Redshift and Databricks.** It failed with a binder error.
+- **Hybrid graphs: a link with `constants` no longer shows its key columns as properties** when a query
+  crosses the same type twice (`MATCH (a)-[r:T]->() MATCH (a)-[s:T]->() RETURN r`).
+- **Bulk load: a repeated node row without `acl` keeps the node's permission.** The last row decided
+  it before, so a row that only changed properties left the node without one. See
+  [bulk load](docs/online-bulk-load.md#keys-that-come-more-than-once).
+- **Logins and the TLS certificate change without a restart.** The server reads the policy and
+  certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
+  connections and their transactions; the others notice nothing. A broken file changes nothing. See
+  [change logins while the server runs](docs/bolt-auth.md#change-logins-while-the-server-runs).
+- **Log in with a token of your identity provider.** With `jwt.jwks_file`, `jwt.issuer` and
+  `jwt.audience` a client may log in with a signed token (JWT, `bearer` in the Neo4j drivers), checked
+  against the provider's public keys in a local file. The token only names the login: a principal must
+  accept it with a `jwt_subject` in the policy, and its grants stay there. The session ends when the
+  token expires, or when its key leaves the file. Off by default, and policy files of earlier versions
+  need no change. A policy that uses `jwt_subject` is refused by earlier versions, so take it out before
+  you go back to one. See [token login](docs/token-login.md).
+- **Metrics for Prometheus.** `server.metrics_listen` answers `GET /metrics` with connections, statement
+  times, failures, memory and disk. Off by default. See [metrics](docs/metrics.md).
+- **Audit and slow-statement log.** `audit.file` turns on a file of JSON lines, readable by its owner
+  only: logins, refused statements, writes and changes of schema, databases and permissions, and with
+  `audit.slow_ms` the slow statements. Values and parameters are left out, and it rotates by itself.
+  Off by default. See [audit log](docs/audit-log.md).
+- **`serve --refuse-empty`** stops a server whose data disk is missing or empty, instead of starting
+  with an empty database.
+- **`auth init --graph '*'`** (or `prefix*`) makes an administrator of every graph, also of those
+  created later.
+- **A reader limited to some tables no longer sees the others in `SHOW INDEXES` and `db.indexes()`**,
+  which named the labels and properties that `db.labels()` already left out. For such a reader
+  `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` and `db.schema()` stop at the first
+  readable example of each type, where they read the whole graph.
+- **Backups include virtual graphs**, as the definition that `CALL dbms.vgraph.show(name)` returns,
+  and `s3_backup.py retire` ends the alert for a graph that was dropped on purpose.
+- **The schema explains itself in business words.** An ontology may give each type `synonyms` and
+  each property a description, and `db.schema()` and the agent tools return them. See
+  [descriptions](docs/ontology-descriptions.md).
+- **Incremental backups to object storage.** `examples/python/s3_backup.py` checkpoints every graph of a
+  running server and uploads only the files the bucket lacks, so a daily backup sends what changed and
+  a graph of any size fits (no second local copy; files above 5 GB go in parts). It also has `status`
+  for an alert, `restore` and `prune`. See [object storage backup](docs/object-storage-backup.md).
+  Copies made with `s3_checkpoint.py` still restore.
+- **A bulk load of any size runs in the memory of its budget.** A `db.bulk.*` session and
+  `vgraph materialize` kept every node key, and every end node found in the database, in memory,
+  and refused a load whose keys or sorted runs did not fit. They now look keys up on disk through a
+  cache of fixed size and merge their runs, so size costs disk and time only. `db.bulk.begin`
+  returns `boundedMemory: true` for a client to know, and `db.bulk.status` shows `scratchBytes`.
+  See [any size in bounded memory](docs/online-bulk-load.md#any-size-in-bounded-memory).
+- **A bulk load never stores two relationships for one merge key.** Up to 0.45 a key sent twice
+  without `repeated: true`, or written by a `MERGE` during the session, did, and every later
+  `MERGE` of it failed. Both now refuse the load. See
+  [which rows need the flag](docs/online-bulk-load.md#keys-that-come-more-than-once) and
+  [how to find and repair such a key](docs/online-bulk-load.md#two-relationships-with-one-merge-key).
+- **Dropping a database ends its bulk session.** A database created with the same name takes none
+  of its rows.
+- **Several connections feed one bulk session side by side:** only adding a batch takes turns.
+  Publish keeps the database in service while it merges, so 2 million relationships without a
+  merge key take it out of service for some 20 ms, not 1.5 s. The node and relationship counts
+  stay exact after a publish, so nothing is recounted.
+- **Create and drop graphs while the server runs:** `CREATE DATABASE`, `DROP DATABASE` and
+  `SHOW DATABASES`. A grant such as `"customer_*": "write"` covers graphs made later, and a policy
+  holds up to 1,024 principals, not 64. `brainwire db create` opens only what it needs, so the
+  300th graph takes as long as the first. A start opens up to 16 graphs at once. See
+  [multiple graphs](docs/multi-graph-backoffice.md#create-and-drop-graphs-while-the-server-runs).
+- **More clients at once:** `server.max_connections` sets the limit, 256 by default and up to
+  10,000. It was fixed at 64.
+- **Many clients writing the same nodes wait for each other on the server.** A statement that
+  meets another writer of the same node waits its turn and runs on what that one committed. It used
+  to fail at COMMIT with `Transaction.Outdated`, and the driver slept a second or more. It covers a
+  query on its own and a transaction whose first statement writes. See
+  [writers of the same nodes](docs/transactions.md#writers-of-the-same-nodes).
+- **Short queries stay fast beside long ones.** A read over a whole label uses every CPU, so a few
+  of them made each point read wait. A read that has run for 50 ms now leaves short statements the
+  CPUs they need, up to half of them. With no short statement around it runs at full speed. The
+  time it steps aside does not count in `server.query_timeout_ms`. See
+  [short and long queries](docs/limits.md#short-and-long-queries).
+- **An agent can explore a graph it does not know.** The [MCP server](docs/agent-mcp.md) gains
+  `brainwire_schema`, `brainwire_search` and, with `--allow-cypher`, `brainwire_cypher`: read-only,
+  bounded, under the reader's permissions, with the server's message when the query is wrong.
+- **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
+  `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
+- **The image is based on Debian 13**, and CI and releases refuse an image with a high or critical
+  vulnerability that has a fix. It also carries the S3 backup helper, in `/opt/brainwire/backup`.
+- **Search by words and by meaning in one call**: `ContextClient.search` takes a `vector_index` and
+  a `vector`. `docs/vectors.md` has the plain Cypher query behind it.
+- **`SHOW INDEXES` alone lists every index**, as in Neo4j. It hid full-text and vector indexes, and
+  its columns are now those of `SHOW ALL INDEXES`; `CALL db.indexes()` keeps the old ones.
+  `SHOW CONSTRAINTS` is accepted and answers no rows.
+- **`db apply-ontology --dry-run`** checks an ontology and lists what it would change, without
+  writing anything.
+- **Housekeeping scans cost less on huge and on idle graphs.** The periodic scan read every graph in
+  full every six hours. It now skips a graph nobody wrote to, spaces the scans of a huge one by the
+  time they take, and no longer delays freeing a full disk.
+- **Many graphs on a host with the usual limit of 1,024 open files.** The server stopped at the 58th
+  graph there, though the system allowed more. It now raises its own limit to the most the system
+  allows, and warns at the start when that is low. A `CREATE DATABASE` that failed half way no longer
+  keeps the name taken.
+- **`brainwire db check` audits a large graph in minutes, not hours.** It looked each record up in
+  the other families; it now reads every family in order, side by side, and compares sums. Only a
+  difference makes it look the records up, to name the wrong one. It also no longer keeps every
+  node id in memory.
+- **A heavy query that made way for others no longer fails when they finish at that moment.** It
+  answered `shared query memory pool exhausted` instead of starting again.
+- **A power cut can no longer damage the state of `vgraph materialize`.** Its files are synced
+  before the next run may trust them.
+- **A graph whose logs were deleted is refused instead of opening without its latest writes.** The
+  error says how to go on. A graph without its file `CURRENT` is reported as damaged; it was
+  reported as not found.
+- **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
+  `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
+  could lose to it. They now wait for each other.
+- **Large changes in batches:** `CALL { ... } IN TRANSACTIONS OF n ROWS` commits every *n* rows, so
+  deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
+  | FAIL` and `REPORT STATUS` work as in Neo4j. See
+  [large changes](docs/local-cypher.md#supported-cypher).
+  An index created or dropped meanwhile does not stop it.
+- **Writes inside `CALL { }`, and `FOREACH`.** Both were refused. A subquery can also call the
+  procedures that only read, such as a vector search for each row.
+- **Search anywhere in a query.** `db.index.fulltext.queryNodes` takes its words from the row and
+  can follow a `MATCH`; it had to come first. What a text or vector search, or a graph algorithm,
+  returns can be written in the same query, such as linking each node to its nearest ones.
+- **A relationship between two known nodes is looked up, not searched for.** When a pattern names
+  both ends (`(a {entity_id: $a})-[r:T]->(b {entity_id: $b})`, or two nodes matched before), the
+  hop goes to that pair in storage order instead of reading every relationship of the first node.
+  On a node with 80,000 relationships, 2,000 such lookups went from 29 s to 0.03 s. `MERGE` of a
+  relationship already worked this way; reads, `DELETE r` and `WHERE (a)-[:T]->(b)` now do too.
+- **`collect` followed by `UNWIND` costs the length of the list.** The list was copied into every
+  row it made: 20,000 items took 6 to 18 s, and now take well under a second. A collected list
+  also takes half the memory in its row.
+- An index on a label or relationship type that does not exist says so. The message was only
+  its name.
+- A relationship index can be created again right after it is dropped. The statement used to be
+  refused, as a mistake of the caller, until the background cleanup of the old one ended.
+- **Release images are signed and list their components.** `cosign verify` proves that this
+  repository's release workflow built the image, and each architecture carries a signed SPDX
+  list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).
+- The build fails on a dependency with a known vulnerability, and its actions are pinned to
+  exact commits. The unmaintained `rustls-pemfile` is gone.
+- **A damaged database no longer takes the others down.** The server starts, names it in the
+  log, and answers `Neo.DatabaseError.Database.UnableToStartDatabase` for it alone. Damage to
+  the default database, a lock or a full disk still refuse the start. See
+  [starting after a crash](docs/durability.md#starting-after-a-crash).
+- **A checkpoint to another disk no longer stops the graph.** It held the commit lock while it
+  copied every file: 26 s without a read or a write for 3 GB. It now holds it only to capture the
+  data with hard links. See [checkpoints](docs/checkpoints.md).
+- `checkpoint_backup prune --keep N` deletes old backup copies and never the newest N that verify.
+- With the disk almost full, deleting still works: it may use half the space kept in reserve.
+  Housekeeping then gives the space of the write-ahead log and of the deleted rows back even while
+  writers keep trying, so writes resume without a restart.
+- A checkpoint interrupted by a crash is removed at the next start. Its `.tmp` directory used to
+  stay and keep the space of deleted data.
+- The background check for orphaned entries reads each node once instead of once per entry.
+- An environment name that looks like a setting and is not one, such as `BRAINWIRE_DATA_DIR`,
+  now gets a warning with the name probably meant. It was ignored in silence, and the data went
+  to the default directory.
+- With authentication on, the server no longer tells its exact version before the login.
+  `CALL dbms.components()` still does after it.
+- **A property can be hidden by the table that wrote it.** On a node merged from a readable and
+  a blocked table, `property_scope` in the read policy makes the blocked table's properties read
+  as null everywhere: filters, sorts, aggregates, maps, returned elements, and index, full-text
+  and vector searches. `denied_tables` hides every node and relationship a table wrote, whatever
+  else grants it. `dbms.components()` has a second row naming the policy fields the server
+  applies. A virtual graph applies both when every element names its one source table, and
+  [refuses such a reader](docs/guides/virtual-acl.md#property-rules-and-denied-tables) otherwise.
+  Policies without the fields behave as before. See [node access](docs/node-acl.md#hiding-a-property-by-the-table-that-wrote-it).
+- **Reads over several hops cost about 2 to 16 times less CPU.** A quarter of `memory.cache` now
+  keeps hot node rows, relationship lists and access lists ready to use, and a query that only
+  counts its last hop no longer builds a row per match. On 200,000 nodes and 3 million
+  relationships in cache: three hops with a sum 474 to 117 ms, three hops with a count 58 to
+  4 ms. When the graph is much larger than the cache there is little or no gain. Access is still
+  judged on every read. See [measurements](docs/stored-read-performance.md#hops-in-memory) and
+  [hot nodes](docs/memory-defaults.md#hot-nodes-and-relationship-lists).
+- **A statement too large for `memory.query` is a client error.** It answers
+  `Neo.ClientError.Statement.MemoryLimitExceeded` (it was the transient `MemoryPressure`),
+  so a driver reports it at once; writing one 128 MiB text took 50 seconds of useless
+  retries. The hint with `reason=statement_limit` and the sizes is the same.
+- **A request may decode to 256 MiB** (it was 64 MiB), the size it may already have on the
+  wire, so a text over 64 MiB needs no server setting other than memory. The shared
+  `memory.ingress` pool bounds all requests together, as before.
+- **`SHOW INDEXES` as in Neo4j:** `SHOW ALL | RANGE | FULLTEXT | VECTOR INDEXES`, `YIELD *`,
+  `WHERE` without `YIELD`, and `YIELD` without `RETURN`. On its own it keeps its columns.
+- `rand()` comes from a random generator. It came from the clock, so two calls in the same
+  tick gave the same number.
+- **An index on a list property finds its elements:** `'deploy' IN n.tags` reads the index
+  instead of the label. An index made before v0.46 holds no lists: drop it and create it
+  again to serve them.
+- **An index no longer slows a query down when a value is common:** an equality, range or list
+  lookup that names more than one node in 16 of a large label is read by the parallel scan.
+- **`db apply-ontology` no longer refuses a new index with more than 100,000 entries.** The
+  background job of `CREATE INDEX` builds it, and queries scan until it is online. An index
+  that an ontology no longer declares gives its disk space back, and an index can be created
+  again right after it is dropped.
+- **Phrases, prefixes and typing errors in full-text search:** `"falha no deploy"` finds the
+  words side by side, `depl*` every word that starts so, and `deplyo~` (or `deplyo~1`) every
+  word at most two edits (or one) away, alone or after `+` and `-`. Existing indexes answer
+  them as they are.
+- **Emoji can be searched:** the full-text analyzer `standard-emoji` keeps each emoji as a
+  term. The default analyzer still drops them, so existing indexes do not change.
+- **Document grants no longer slow every read.** A reader whose policy carries document
+  grants, even an empty list, had each node read and decoded in full to learn whether it is
+  a document. Its ACL row now settles most nodes, and only that one property is read for the
+  others.
+- **Full-text search is fast for restricted readers.** Every search judged every document of
+  the index, so a rare term over a million messages passed the 30 s limit. It now judges only
+  the documents that hold a term of the query. Behaviour change: the scores of a restricted
+  reader are measured on those documents, not on every document it can see, so their scale
+  changes; a hidden document still moves nothing.
+- **A number range uses the property's index:** `m.created >= $a` and `m.created < $b`, alone or
+  together, read every node of the label. An index made by an older version serves only a range
+  with two bounds, because it leaves out the infinities: drop it and create it again to serve
+  the others.
+- **Dates, times and durations in properties.** `SET c.ends_at = date('2027-01-31')` works, on
+  nodes and relationships, inside lists and maps, from drivers, `db.bulk.*` and the Python
+  client, and every value comes back exactly, with its zone. An index on the property serves
+  `=`, `IN` and ranges (durations: `=` and `IN`). It was an error asking for ISO text.
+  **Upgrade:** nothing changes for a graph until the first of these values is committed. From
+  then on an older server refuses to open the graph (it names `temporal_values_v1`), so take a
+  backup first if you may go back. With replication, upgrade every replica before you store one:
+  an older replica refuses the write. ISO text already stored stays text and does not equal a
+  date; see [stored dates](docs/local-cypher.md) to convert it.
+- **Vector search.** `CREATE VECTOR INDEX` and `db.index.vector.queryNodes` as in Neo4j, or
+  `db.idx.vector.queryNodes` as in FalkorDB, plus `vector.similarity.cosine` and
+  `.euclidean`. Scores are exact, own writes are found inside their transaction, and the node
+  ACL is judged before the `k` are cut, so a reader always gets the `k` nearest nodes they may
+  see. See [vector search](docs/vectors.md). **Upgrade note:** the first vector index changes
+  the store's format, and an older version then refuses to open it; other stores are unchanged.
+- **Drivers get a full query summary:** the query type, the graph, what a write changed
+  (`summary.counters`), times, a bookmark, and for `EXPLAIN` a plan tree beside the rows. A
+  bookmark names a commit of the graph; one that is not Brainwire's is refused. See
+  [transactions](docs/transactions.md#query-summary-and-bookmarks).
+- **More parameter types over Bolt:** bytes, NaN and infinity. Bytes can be returned and
+  compared; storing them in a property is refused. Lists and maps may be nested 400 levels
+  deep instead of 64, and a deeper one fails its query instead of closing the connection.
+- **A property nested deeper than 64 levels is refused.** It was written, and the node could
+  not be read again.
+- **A client over the connection limit is told so.** It gets the retryable failure
+  `Neo.TransientError.Request.NoThreadsAvailable`; before, the socket just closed.
+- **LOGOFF inside an explicit transaction is refused** and the transaction rolls back, as in
+  Neo4j. It ended the transaction in silence. After LOGOFF a session accepts RESET.
+- **Several open results in one Bolt transaction.** RUN no longer needs the result before it
+  read to its end; PULL and DISCARD choose one with `qid`. What an open result still has to
+  read is read before the next statement runs, so a write in between does not change it. Up
+  to 64 results may be open, and their rows count against the query memory.
+- **`neo4j://` works.** A driver that asks for a routing table gets this server for writing,
+  reading and routing, at the address the driver connected to. In quorum mode only the
+  leader gives out a table; a follower refuses and the driver tries its next address.
+- **A Bolt message that is too large says so and the session goes on.** A message over
+  `server.max_decoded_message` was answered with "malformed message" and a closed connection.
+  It now fails like a query, naming the limit and the size. This refusal, and that of a
+  message larger than the whole of `memory.ingress`, has the code
+  `Neo.ClientError.Statement.MemoryLimitExceeded`: the same message is refused every time, so
+  drivers no longer repeat it for 30 seconds.
+- **RESET stops a Bolt session at once.** It ends a running query, a wait for memory and the
+  sending of records; the requests queued before it are answered with IGNORED, as in Neo4j.
+  GOODBYE and a closed socket do the same and free the memory, the transaction and the
+  connection. A COMMIT the server has reached is always carried out. Behaviour change: a client
+  that sends a query and leaves without reading its answer no longer gets it executed for sure,
+  and one that closes only its sending side is taken as gone too.
+- **Mistakes that had no answer are named before any row is read.** `size((a)-->())`, `size()`
+  of a path and `WHERE n` failed only when a row reached them, and answered nothing on an empty
+  match; the error now says what to write (`COUNT { }`, `n IS NOT NULL`). The same goes for a
+  node, a relationship or a path under `AND`, `OR`, `XOR` and `NOT`, and for `size`, `head`,
+  `last` and `tail` of anything but a list or a text.
+- **Reading what the same query deleted is an error.** After `DELETE r`, `r.since` was null, and
+  after `DELETE n`, `labels(n)` still answered. Both are now `EntityNotFound`, as a property of a
+  deleted node was. Read it in a `WITH` before the `DELETE`. `type(r)` and `count(r)` still work.
+- **`UNWIND range(...)` takes no memory.** The numbers were made as one list first, so ten
+  million of them were refused under the default query memory.
+- **`REMOVE n:Label` on a node that does not have that label changes nothing.** It was refused.
+  Removing the label a node has is still refused.
+- **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
+- **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
+  (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,
+  `duration.between`; Bolt type `Time`). A datetime takes a named zone, `timezone:
+  'America/Sao_Paulo'` or `datetime('...[America/Sao_Paulo]')`, as do the now forms of every
+  type; it keeps the zone through arithmetic, resolves clock changes as Neo4j does and
+  travels as a Bolt `DateTimeZoneId`. A zone that does not exist is a client error. The
+  IANA data is built into the binary (about 0.5 MB). Virtual graphs refuse `time` as they
+  refuse `datetime`.
+- **Memory budgets as percentages.** `memory.cache`, `query`, `ingress`, `memtables`,
+  `virtual`, `limit` and `total` also take a percentage (`BRAINWIRE_MEMORY_CACHE=40%`) of
+  `memory.total`, else of the memory detected, so one setting fits a container of any size.
+- **More memory for queries in a container.** Unset, `memory.query` is now 1/4 of the
+  container limit, not 1/8: fewer heavy queries are refused in small containers. A host with
+  no limit, `memory.total` and explicit budgets keep their values. To keep the old
+  split, set `BRAINWIRE_MEMORY_QUERY=12.5%`.
+- **A start warms up by itself.** The server reads the table files once in the background, up
+  to the size of the block cache, so the first queries do not wait for the disk.
+- **More heavy queries at once on a larger server.** Two slots, plus one for each 256 MiB of
+  `memory.query` and every two CPUs, up to eight. It was always two.
+- **`db.memory()` shows the cache size in force.** Near the memory limit the server gives part
+  of the block cache back; the procedure kept showing the configured size. Once the pressure
+  is over the cache now grows back an eighth at a time instead of at once.
+- **The log says when `memory.limit` is what refuses.** The limit is taken from the container
+  at start. After `docker update --memory` the server kept refusing by the old one and the
+  log did not say why; it now gives the process's memory, the ceiling and the memory
+  detected now, and asks for a restart.
+- **Dates have the years -999999999 to 999999999,** as in Neo4j, with a sign before 0000 and
+  after 9999: `date('+12026-01-01')`. It was 0001 to 9999. Durations are as long as the time
+  between any two dates. `date.truncate('millennium', date('0026-06-30'))` is now `0000-01-01`;
+  it was `0001-01-01`.
+- **`CALL` without parentheses takes its arguments from the parameters** of the same names, for
+  `db.createLabel` and the vector and `db.idx.fulltext` searches. An argument of the wrong type
+  for these searches is now a `SyntaxError` naming the argument, before any row is read.
+- **Behaviour change: two mistakes are refused,** as in openCypher and Neo4j: `rand()` inside
+  an aggregate, and `CREATE (n {})-[:T]->(...)` when `n` is bound.
+- **The openCypher TCK runs on every change,** and a scenario that stops passing fails the
+  build. What does not pass is listed by name; see [conformance](docs/opencypher.md).
+- **Behaviour change: `IS NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~`
+  are read before a comparison,** as in openCypher. `a = b IS NULL` means `a = (b IS NULL)`
+  and `a = b IN c` means `a = (b IN c)`; both used to group the comparison first and could
+  answer the opposite. Write the parentheses to keep the old reading.
+- **Behaviour change: NaN against a number is `false`** for `<`, `<=`, `>` and `>=`, stored
+  and virtual. It was `null`, so `NOT x.score > 1` now keeps a row whose score is NaN.
+- **`ORDER BY` reads the projected names beside an aggregate:**
+  `RETURN p.age AS age, count(*) AS n ORDER BY age + count(*)` was refused.
+- **Queries that can never mean anything are refused before they read a row:** a node or path
+  variable bound twice (`MATCH (a) CREATE (a)`, `MATCH p = (p)-->()`), one relationship
+  variable used twice in one `MATCH`, `DELETE` of a computed value, a literal where a node or
+  relationship is matched, and `type()` of a node.
+- **Behaviour change: a mistake has the error code Neo4j gives it.** `SyntaxError` when the
+  text is wrong whatever the data, `TypeError`, `ArgumentError`, `ArithmeticError` and
+  `EntityNotFound` while reading rows. All of them were `SemanticError`, which stays for the
+  rest ([the table](docs/local-cypher.md)). Drivers raise the same `ClientError` for each. The
+  text of these errors no longer starts with `semantic error:`.
+- **Behaviour change: `MERGE` without an `entity_id` finds the nodes that already have the
+  properties,** however they were created, before it creates one. It only found those an
+  earlier `MERGE` of the same properties had created, so it could duplicate a node, and it
+  could write old values over a node that had changed since. Without an index on a property
+  it scans the label: give an `entity_id` in a load. `MERGE (n:Label)` works without
+  properties. A property that is null is refused.
+- **More of the language:** hexadecimal and octal integers (`0x1F`, `0o17`), `.5`,
+  `SET (n).name = 1`, `r:TYPE` as a test on a relationship, `YIELD *`, `rand()` in `SKIP` and
+  `LIMIT`, `(a)-[rs*]->(b)` where `rs` is already a list of relationships, and
+  `WITH a.name AS name, count(*) AS n ORDER BY a.name + 'x'`. A range that ends before it
+  starts (`*2..1`) finds nothing. NaN and infinity can be returned over Bolt. A procedure that
+  does not exist is `ProcedureNotFound`, not `Forbidden`.
+
 ## 0.45.0
 
 - **Behaviour change: comparisons chain.** `a < b < c` means `a < b AND b < c`, as in

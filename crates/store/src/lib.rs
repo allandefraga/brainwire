@@ -2,15 +2,19 @@
 
 pub mod alloc;
 pub mod bulk;
+mod bulk_runs;
 pub mod catalog;
 pub mod counts;
 pub mod db;
 pub mod fulltext;
 pub mod graph;
 pub mod housekeeping;
+mod intents;
+mod records;
 mod relationship_index;
 pub mod replicated_apply;
 pub mod txn;
+pub mod vector;
 mod wal_check;
 
 #[cfg(test)]

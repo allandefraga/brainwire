@@ -158,6 +158,7 @@ listen = "127.0.0.1:{port}"
 data_dir = "{root / 'data'}"
 default_database = "first"
 query_timeout_ms = 1000
+admission_wait_ms = 0
 [memory]
 cache = "64MiB"
 memtables = "4MiB"

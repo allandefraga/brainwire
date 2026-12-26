@@ -3,11 +3,15 @@
 //! it reads as bound ones, so a pattern that starts at an outer node is anchored on that node.
 //! It then runs once per row with the pattern executor and the projections of any query part.
 use super::plan::*;
-use super::run::{accumulate, retain_union_key, stream, Emit, Flow, Row, Rows};
+use super::run::{
+    accumulate, clear_caches, finish, retain_union_key, stream, Accumulator, Emit, Env, Flow, Row,
+    Rows,
+};
 use super::val::Val;
 use super::*;
-use crate::ast::{Imports, SubqueryKind};
+use crate::ast::{Batches, Imports, OnError, SetItem, SubqueryKind};
 use std::collections::HashSet;
+use std::time::Instant;
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -17,6 +21,23 @@ pub(super) struct SubPlan {
     pub parts: Vec<SubPart>,
     /// Plain `UNION`: each distinct row once.
     distinct: bool,
+    /// `IN TRANSACTIONS`.
+    pub batches: Option<BatchPlan>,
+}
+
+pub(super) struct BatchPlan {
+    rows: usize,
+    on_error: OnError,
+    /// Slot of `REPORT STATUS AS s`.
+    status: Option<usize>,
+}
+
+impl SubPlan {
+    pub fn writes(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|sub| sub.part.ops.iter().any(Op::is_write))
+    }
 }
 
 pub(super) struct SubPart {
@@ -157,7 +178,7 @@ impl Planner<'_, '_, '_> {
         imports: &Imports,
         query: &Query,
         scope: &mut Scope,
-    ) -> Result<Op, ExecError> {
+    ) -> Result<SubPlan, ExecError> {
         let plan = self.subquery(query, scope, imports, true)?;
         for name in &plan.parts[0].part.columns {
             if scope.insert(name.clone(), Kind::Any).is_some() {
@@ -166,7 +187,35 @@ impl Planner<'_, '_, '_> {
                 )));
             }
         }
-        Ok(Op::Subquery(Box::new(plan)))
+        Ok(plan)
+    }
+
+    pub(super) fn batches(
+        &mut self,
+        batches: &Batches,
+        scope: &mut Scope,
+    ) -> Result<BatchPlan, ExecError> {
+        let rows = match &batches.rows {
+            None => 1000,
+            Some(rows) => {
+                self.expr(rows, &Scope::new(), false)?;
+                eval::limit(rows, self.ctx)
+                    .ok()
+                    .filter(|rows| *rows > 0)
+                    .ok_or_else(|| semantic("OF n ROWS needs a positive integer"))?
+            }
+        };
+        let status = batches.status.as_ref().map(|name| {
+            if scope.insert(name.clone(), Kind::Any).is_some() {
+                return Err(semantic(format!("variable {name} is already bound")));
+            }
+            Ok(self.vars.add(name))
+        });
+        Ok(BatchPlan {
+            rows,
+            on_error: batches.on_error,
+            status: status.transpose()?,
+        })
     }
 
     fn subquery(
@@ -218,12 +267,13 @@ impl Planner<'_, '_, '_> {
             {
                 return Err(super::hybrid::predicate_refusal());
             }
-            // The parser takes read clauses only.
-            if ops
-                .iter()
-                .any(|op| op.is_write() || matches!(op, Op::Call { .. }))
-            {
-                return Err(semantic("a subquery only takes read clauses"));
+            // Procedures that change or export the database stand alone; on a hybrid graph, the
+            // checks of the others look at the query's own clauses.
+            if let Some(Op::Call { name, .. }) = ops.iter().find(|op| {
+                matches!(op, Op::Call { name, .. }
+                    if op.blocking() || name == "db.checkpoint" || self.ctx.hybrid.is_some())
+            }) {
+                return Err(semantic(format!("{name} cannot be called in a subquery")));
             }
             if parts
                 .first()
@@ -254,6 +304,7 @@ impl Planner<'_, '_, '_> {
         Ok(SubPlan {
             parts,
             distinct: query.unions.first().is_some_and(|(all, _)| !all),
+            batches: None,
         })
     }
 }
@@ -301,15 +352,7 @@ pub(super) fn clause_vars<'q>(
             Clause::Match {
                 patterns, where_, ..
             } => {
-                for pattern in patterns {
-                    let mut names = vec![];
-                    pattern_vars(pattern, &mut names);
-                    out.extend(names);
-                    out.extend(pattern.path.clone());
-                    for (_, e) in pattern.props() {
-                        free_vars(e, out);
-                    }
-                }
+                patterns.iter().for_each(|p| named(p, out));
                 where_.iter().for_each(|e| free_vars(e, out));
             }
             Clause::Unwind { expr, var } => {
@@ -324,15 +367,57 @@ pub(super) fn clause_vars<'q>(
                 let rest = p.order.iter().map(|sort| &sort.expr).chain(&p.where_);
                 rest.for_each(|e| free_vars(e, out));
             }
-            Clause::Subquery { imports, query } => {
+            Clause::Subquery { imports, query, .. } => {
                 if let Imports::Names(names) = imports {
                     out.extend(names.iter().cloned());
                 }
                 clause_vars(query.all_clauses(), out);
             }
-            // The parser allows no other clause in a subquery.
-            _ => {}
+            Clause::Call {
+                args,
+                yields,
+                where_,
+                ..
+            } => {
+                args.iter().chain(where_).for_each(|e| free_vars(e, out));
+                out.extend(yields.iter().map(|item| item.alias.clone()));
+            }
+            Clause::Create(patterns) => patterns.iter().for_each(|p| named(p, out)),
+            Clause::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                named(pattern, out);
+                set_vars(on_create, out);
+                set_vars(on_match, out);
+            }
+            Clause::Set(items) | Clause::Remove(items) => set_vars(items, out),
+            Clause::Delete { targets, .. } => targets.iter().for_each(|e| free_vars(e, out)),
         }
+    }
+}
+
+fn named(pattern: &Pattern, out: &mut BTreeSet<String>) {
+    let mut names = vec![];
+    pattern_vars(pattern, &mut names);
+    out.extend(names);
+    out.extend(pattern.path.clone());
+    for (_, e) in pattern.props() {
+        free_vars(e, out);
+    }
+}
+
+fn set_vars(items: &[SetItem], out: &mut BTreeSet<String>) {
+    for item in items {
+        let (var, value) = match item {
+            SetItem::Prop { var, value, .. }
+            | SetItem::Replace { var, value }
+            | SetItem::Merge { var, value } => (var, Some(value)),
+            SetItem::Labels { var, .. } => (var, None),
+        };
+        out.insert(var.clone());
+        value.into_iter().for_each(|e| free_vars(e, out));
     }
 }
 
@@ -445,6 +530,273 @@ pub(super) fn join(
         ctx.budget.row(&next)?;
         emit(next)
     })
+}
+
+/// `CALL { ... }` that writes, once per row: each run reads what the ones before it wrote. One
+/// without `RETURN` hands its row on as it is.
+pub(super) fn write(
+    txn: &mut Txn<'_>,
+    env: &Env<'_>,
+    plan: &SubPlan,
+    rows: Vec<Row>,
+    wrote: &mut bool,
+) -> Result<Vec<Row>, ExecError> {
+    let budget = env.budget;
+    let mut out = vec![];
+    for row in rows {
+        let (held, staged) = (budget.working(), txn.estimated_memory_bytes());
+        let scope = budget.scope();
+        let mut seen = plan.distinct.then(HashSet::new);
+        let mut found = vec![];
+        for sub in &plan.parts {
+            for produced in write_part(txn, env, sub, &row, wrote)? {
+                let produced = match &mut seen {
+                    Some(seen) => retain_union_key(seen, produced, budget)?,
+                    None => Some(produced),
+                };
+                found.extend(produced);
+            }
+        }
+        drop(scope);
+        // What the run kept goes with its row; what it staged stays until the commit.
+        budget.release(budget.working().saturating_sub(held));
+        budget.charge(txn.estimated_memory_bytes().saturating_sub(staged))?;
+        let part = &plan.parts[0].part;
+        if part.columns.is_empty() {
+            out.push(row);
+            continue;
+        }
+        for produced in found {
+            let mut next = row.clone();
+            for (&slot, value) in part.outputs.iter().zip(produced) {
+                next[slot] = value;
+            }
+            budget.retain_row(&next)?;
+            out.push(next);
+        }
+    }
+    Ok(out)
+}
+
+/// `CALL { ... } IN TRANSACTIONS`: runs `segment` over `input` and the subquery over what comes
+/// out of it, a batch at a time, each in a transaction of its own that commits before the next
+/// begins. The rows before it are read from the snapshot of `txn`; it then moves to one that
+/// has every batch. Without `keep` the rows go nowhere, and are not kept.
+pub(super) fn in_transactions(
+    txn: &mut Txn<'_>,
+    env: &Env<'_>,
+    segment: &[Op],
+    plan: &SubPlan,
+    mut input: Rows,
+    keep: bool,
+) -> Result<Rows, ExecError> {
+    let batches = plan.batches.as_ref().expect("a subquery in transactions");
+    let (db, budget) = (txn.database(), env.budget);
+    let reader = std::mem::replace(txn, db.begin());
+    let ctx = &env.ctx(&reader);
+    let mut catalog = reader.get(Cf::Meta, b"catalog")?;
+    // The rows before it and the batches read different snapshots: a cache each.
+    let mut own = Env {
+        newer: env.newer.clone(),
+        cache: NodeCache::default(),
+        in_sets: eval::InSets::new(env.param_vals),
+        ..*env
+    };
+    let everything = ProjectPlan {
+        items: vec![],
+        aggregate: None,
+        distinct: false,
+        order: vec![],
+        skip: None,
+        limit: None,
+        where_: None,
+        presorted: false,
+    };
+    let mut out = Accumulator::new(&everything, ctx)?;
+    let mut changes = Changes::default();
+    let mut stopped = false;
+    let mut began = Instant::now();
+    let mut commit = |rows: &[Row]| -> Result<(Vec<Row>, u64), ExecError> {
+        let mut again = 0;
+        let turn = Instant::now() + brainwire_store::txn::TURN;
+        let turn = budget.deadline().map_or(turn, |end| turn.min(end));
+        let mut txn = db.begin();
+        loop {
+            follow(&txn, &mut catalog, &mut own)?;
+            let _scope = budget.scope();
+            let mut wrote = false;
+            let done = write(&mut txn, &own, plan, rows.to_vec(), &mut wrote)?;
+            // What a commit takes: see `reserve_write_materialization`.
+            budget.charge(txn.estimated_memory_bytes().saturating_mul(3))?;
+            let made = txn.take_changes();
+            if !wrote {
+                return Ok((done, 0));
+            }
+            txn.depend(Cf::Meta, b"catalog");
+            // Another writer has these nodes, or changed them: this batch, and only it, runs
+            // again after it.
+            if again < 10 && !txn.claim() {
+                again += 1;
+                txn = txn.restart(turn, &|| budget.check_deadline().is_err());
+                budget.check_deadline()?;
+                continue;
+            }
+            match txn.commit().map_err(ExecError::from) {
+                Ok(sequence) => {
+                    changes.add(&made);
+                    return Ok((done, sequence));
+                }
+                Err(ExecError::Conflict) if again < 10 => {
+                    again += 1;
+                    txn = db.begin();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    let mut flush = |rows: Vec<Row>| -> Result<(), ExecError> {
+        let held = budget.working();
+        let result = if stopped { None } else { Some(commit(&rows)) };
+        let (mut done, started, committed, error) = match result {
+            Some(Ok((done, sequence))) => (done, true, Some(sequence), None),
+            Some(Err(error))
+                if batches.on_error == OnError::Fail
+                    || matches!(
+                        error,
+                        ExecError::TimedOut | ExecError::Graph(GraphError::Store(_))
+                    ) =>
+            {
+                return Err(error);
+            }
+            // The rows go on without what the subquery would have returned.
+            failed => {
+                stopped = batches.on_error == OnError::Break;
+                (rows, failed.is_some(), None, failed.and_then(Result::err))
+            }
+        };
+        budget.release(budget.working().saturating_sub(held));
+        // The execution timeout is for one batch: what is committed is not lost to it.
+        budget.extend_deadline(began.elapsed());
+        began = Instant::now();
+        if !keep {
+            return Ok(());
+        }
+        if let Some(slot) = batches.status {
+            let text = |text: Option<String>| text.map_or(Val::Null, Val::Str);
+            let status = Val::Map(BTreeMap::from([
+                ("started".into(), Val::Bool(started)),
+                ("committed".into(), Val::Bool(committed.is_some())),
+                (
+                    "transactionId".into(),
+                    text(committed.map(|n| n.to_string())),
+                ),
+                ("errorMessage".into(), text(error.map(|e| e.to_string()))),
+            ]));
+            done.iter_mut().for_each(|row| row[slot] = status.clone());
+        }
+        done.into_iter()
+            .try_for_each(|row| finish(out.push(ctx, row)))
+    };
+    let mut waiting: Vec<Row> = vec![];
+    let mut bytes = 0;
+    while let Some(row) = input.next(budget)? {
+        finish(stream(ctx, segment, row, &mut |row| {
+            budget.retain_row(&row)?;
+            bytes += Budget::row_bytes(&row);
+            waiting.push(row);
+            if waiting.len() == batches.rows {
+                budget.release(std::mem::take(&mut bytes));
+                flush(std::mem::take(&mut waiting))?;
+            }
+            Ok(())
+        }))?;
+    }
+    if !waiting.is_empty() {
+        budget.release(bytes);
+        flush(waiting)?;
+    }
+    let out = out.finish(ctx)?;
+    *txn = db.begin();
+    if keep {
+        follow(txn, &mut catalog, &mut own)?;
+        if let Some(newer) = own.newer.take() {
+            // Only a second subquery of the query finds a different one here.
+            let newer = env.newer.get_or_init(|| newer.clone()) == &newer;
+            newer.then_some(()).ok_or(ExecError::Conflict)?;
+        }
+    }
+    txn.add_changes(&changes);
+    Ok(out)
+}
+
+/// Goes on with the catalog `txn` reads when only indexes changed since `seen`, or types and
+/// properties were added: an access by an index that is gone reads the label instead, and a
+/// write keeps the entries of a new one.
+fn follow(txn: &Txn<'_>, seen: &mut Option<Vec<u8>>, env: &mut Env<'_>) -> Result<(), ExecError> {
+    let now = txn.get(Cf::Meta, b"catalog")?;
+    if now == *seen {
+        return Ok(());
+    }
+    let newer = super::load_catalog(txn)?;
+    // ponytail: any other change ends the query; plan it again if that is asked for.
+    if env.hybrid.is_some() || !newer.extends(env.catalog()) {
+        return Err(ExecError::Conflict);
+    }
+    env.newer = newer.into();
+    *seen = now;
+    Ok(())
+}
+
+/// [`run_part`] for a part that may write: the values of its columns.
+fn write_part(
+    txn: &mut Txn<'_>,
+    env: &Env<'_>,
+    sub: &SubPart,
+    outer: &[Val],
+    wrote: &mut bool,
+) -> Result<Vec<Row>, ExecError> {
+    let import = |row: &mut Row| {
+        for &slot in &sub.imports {
+            row[slot] = outer[slot].clone();
+        }
+    };
+    let mut first = vec![Val::Null; env.vars.len()];
+    import(&mut first);
+    env.budget.row(&first)?;
+    let ops = &sub.part.ops;
+    let mut input = Rows::from(vec![first]);
+    let mut start = 0;
+    loop {
+        clear_caches(env);
+        let end = (start..ops.len()).find(|&i| ops[i].blocking());
+        let again = start > 0 && sub.keeps;
+        let segment = &ops[start..end.unwrap_or(ops.len())];
+        if let Some(Op::Project(projection)) = end.map(|end| &ops[end]) {
+            let ctx = &env.ctx(txn);
+            let acc = accumulate(ctx, segment, projection, &mut || {
+                next_row(ctx, &mut input, again, &import)
+            })?;
+            input = acc.finish(ctx)?;
+        } else {
+            let mut rows = vec![];
+            let ctx = &env.ctx(txn);
+            while let Some(row) = next_row(ctx, &mut input, again, &import)? {
+                finish(stream(ctx, segment, row, &mut |mut row| {
+                    if end.is_none() {
+                        row = sub.part.outputs.iter().map(|&at| row[at].clone()).collect();
+                    }
+                    env.budget.retain_row(&row)?;
+                    rows.push(row);
+                    Ok(())
+                }))?;
+            }
+            let Some(end) = end else {
+                return Ok(rows);
+            };
+            input = super::write::apply(txn, env, &ops[end], rows, wrote)?.into();
+        }
+        start = end.expect("the last segment returned") + 1;
+    }
 }
 
 /// The value of a subquery expression for one row.

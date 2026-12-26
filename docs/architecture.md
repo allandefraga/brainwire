@@ -59,6 +59,17 @@ query memory, indexes and a bounded relationship sample. See the
 
 ## RocksDB files, levels and compaction
 
+```mermaid
+flowchart LR
+  W["commit"] -->|"fsync"| L[("WAL")]
+  W --> M["memtable"]
+  M -->|"flush"| S0["SST files, L0"]
+  S0 -->|"compaction"| S1["L1 and deeper levels"]
+  R["read"] --> M
+  R --> C["block cache"] --> S0
+  C --> S1
+```
+
 RocksDB is an embedded key/value engine inside the Brainwire process. It stores
 graph records, adjacency, catalog information and indexes in column families.
 Each column family has its own memtables and SST organization; the same graph

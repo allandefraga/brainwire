@@ -148,7 +148,7 @@ fn category(e: &ExecError) -> &'static str {
         ExecError::Syntax(_) => "syntax",
         ExecError::Unsupported(_) => "unsupported",
         ExecError::Forbidden(_) => "authorization",
-        ExecError::Semantic(_) => "semantic",
+        ExecError::Semantic(_) | ExecError::Statement { .. } => "semantic",
         ExecError::ParameterMissing(_) => "parameter",
         ExecError::ConstraintViolation(_) => "constraint",
         ExecError::MemoryLimit { .. }
@@ -206,6 +206,7 @@ fn value_json(v: &Value) -> Result<Json, String> {
         Value::Bool(v) => json!(v),
         Value::Int(v) => json!(v),
         Value::Str(v) => json!(v),
+        Value::Bytes(v) => json!(v),
         Value::Float(v) => Json::Number(
             serde_json::Number::from_f64(*v)
                 .ok_or("output: nonfinite stored float cannot be represented as JSON")?,

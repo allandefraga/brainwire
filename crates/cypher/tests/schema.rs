@@ -54,6 +54,7 @@ fn store_catalog(db: &Database, catalog: &Catalog) {
 }
 fn node(label: &str, id: u16) -> NodeType {
     NodeType {
+        synonyms: vec![],
         description: None,
         id: TypeId(id),
         label: label.into(),
@@ -63,8 +64,10 @@ fn node(label: &str, id: u16) -> NodeType {
         display_color: None,
         index_names: Default::default(),
         populating: vec![],
+        extended_indexes: vec![],
         retired_columns: vec![],
         fulltext: vec![],
+        vector: vec![],
     }
 }
 fn catalog() -> Catalog {
@@ -107,6 +110,7 @@ fn schema_filters_reserved_columns_from_type_metadata() {
         &mut catalog.edge_types[0].columns,
     ] {
         columns.push(Column {
+            description: None,
             id: 0,
             name: "AcL_Reserved".into(),
             property_type: Some(ScalarType::String),
@@ -220,6 +224,7 @@ fn merge_key_metadata_is_counted_for_schema_limits() {
     let (_dir, db) = open();
     let mut c = catalog();
     c.edge_types.push(EdgeType {
+        synonyms: vec![],
         merge_key_fields: vec!["k".repeat(600_000)],
         property_indexes: vec![],
         description: None,
@@ -253,7 +258,7 @@ fn rejects_arguments_and_invalid_yields_and_rolls_back_staged_writes() {
     ] {
         assert!(matches!(
             execute(&db, query, &BTreeMap::new()),
-            Err(ExecError::Semantic(_))
+            Err(ExecError::Statement { .. })
         ));
     }
     let mut tx = QueryTransaction::begin(&db).unwrap();
@@ -285,6 +290,7 @@ fn rejects_oversized_schema_and_dangling_endpoints() {
     ));
     c = catalog();
     c.edge_types.push(EdgeType {
+        synonyms: vec![],
         merge_key_fields: vec![],
         property_indexes: vec![],
         description: None,
@@ -314,6 +320,7 @@ fn rejects_oversized_schema_and_dangling_endpoints() {
     c = catalog();
     c.node_types[0].columns = (0..65535)
         .map(|i| Column {
+            description: None,
             id: i,
             name: String::new(),
             property_type: None,
@@ -398,6 +405,7 @@ fn caps_count_repeated_endpoints_and_relationship_properties() {
     let mut c = catalog();
     c.node_types[0].label = "x".repeat(200_000);
     c.edge_types.push(EdgeType {
+        synonyms: vec![],
         merge_key_fields: vec![],
         property_indexes: vec![],
         description: None,
@@ -413,6 +421,7 @@ fn caps_count_repeated_endpoints_and_relationship_properties() {
     c.edge_types[0].signatures = vec![(TypeId(1), TypeId(1)); 7];
     c.edge_types[0].columns = (0..10_000)
         .map(|i| Column {
+            description: None,
             id: i,
             name: String::new(),
             property_type: None,
@@ -422,6 +431,7 @@ fn caps_count_repeated_endpoints_and_relationship_properties() {
     let error = execute(&db, QUERY, &BTreeMap::new()).unwrap_err();
     assert!(matches!(error, ExecError::Semantic(ref s) if s.contains("entry limit")));
     c.edge_types[0].columns = vec![Column {
+        description: None,
         id: 0,
         name: "p".repeat(200_000),
         property_type: None,
@@ -435,8 +445,11 @@ fn caps_count_repeated_endpoints_and_relationship_properties() {
 fn type_descriptions_survive_reopen_and_are_exposed_as_bounded_schema() {
     let (dir, db) = open();
     let mapping: GraphMapping = serde_json::from_value(serde_json::json!({
-        "version":"1", "nodes":[{"label":"Ticket", "description":"A customer request"}],
-        "edges":[{"type":"RELATED", "from":{"label":"Ticket"}, "to":{"label":"Ticket"}, "description":"Related requests"}]
+        "version":"1", "nodes":[{"label":"Ticket", "description":"A customer request",
+            "synonyms":["case"], "properties":["sla", "title"],
+            "property_descriptions":{"sla":"Hours to answer"}}],
+        "edges":[{"type":"RELATED", "from":{"label":"Ticket"}, "to":{"label":"Ticket"}, "description":"Related requests",
+            "synonyms":["linked"], "properties":["why"], "property_descriptions":{"why":"Reason"}}]
     })).unwrap();
     db.apply_ontology(&mapping).unwrap();
     drop(db);
@@ -449,6 +462,13 @@ fn type_descriptions_survive_reopen_and_are_exposed_as_bounded_schema() {
         panic!("expected node map")
     };
     assert_eq!(node.get("description"), Some(&string("A customer request")));
+    let meaning = |entry: &BTreeMap<String, Value>, synonym: &str, field: &str, text: &str| {
+        let synonyms = Value::List(vec![string(synonym)]);
+        assert_eq!(entry.get("synonyms"), Some(&synonyms));
+        let texts = Value::Map(BTreeMap::from([(field.to_string(), string(text))]));
+        assert_eq!(entry.get("propertyDescriptions"), Some(&texts));
+    };
+    meaning(node, "case", "sla", "Hours to answer");
     let Out::Value(Value::List(edges)) = &values[2] else {
         panic!("expected edges")
     };
@@ -456,6 +476,7 @@ fn type_descriptions_survive_reopen_and_are_exposed_as_bounded_schema() {
         panic!("expected edge map")
     };
     assert_eq!(edge.get("description"), Some(&string("Related requests")));
+    meaning(edge, "linked", "why", "Reason");
 }
 
 #[test]
@@ -477,6 +498,7 @@ fn accumulated_node_and_relationship_descriptions_obey_schema_string_cap() {
     c = catalog();
     c.edge_types = (1..=257)
         .map(|id| EdgeType {
+            synonyms: vec![],
             merge_key_fields: vec![],
             property_indexes: vec![],
             id: EdgeTypeId(id),
@@ -499,6 +521,7 @@ fn endpoint_lookup_preserves_sparse_ids_and_first_duplicate_in_catalog_order() {
     let mut c = catalog();
     c.node_types = vec![node("First", 1), node("Duplicate", 1), node("Last", 4095)];
     c.edge_types.push(EdgeType {
+        synonyms: vec![],
         merge_key_fields: vec![],
         property_indexes: vec![],
         description: None,
@@ -536,6 +559,7 @@ fn dense_schema_preserves_every_relationship_without_scanning_instances() {
     let mut c = catalog();
     c.node_types = (0..4096).map(|id| node(&format!("Type{id}"), id)).collect();
     c.edge_types.push(EdgeType {
+        synonyms: vec![],
         merge_key_fields: vec![],
         property_indexes: vec![],
         description: None,

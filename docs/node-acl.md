@@ -26,10 +26,10 @@ Add `node_visibility` to a service principal in the protected auth policy:
 }
 ```
 
-Restart the server after changing the policy. Claims come only from trusted
+The running server [reads a changed policy by itself](bolt-auth.md#change-logins-while-the-server-runs). Claims come only from trusted
 server configuration, never Cypher parameters or client auth extras. This is
-static service policy, not JWT validation or dynamic per-request external application user
-delegation. Missing `node_visibility` preserves existing graph-wide service
+static policy, also for a login with a [signed token](token-login.md), and not dynamic
+per-request external application user delegation. Missing `node_visibility` preserves existing graph-wide service
 access for compatibility; use it only for deliberately unrestricted services.
 When the policy has a `visibility_delegate`, per-caller visibility matters and
 the default fails closed: every read-only, non-admin principal must declare
@@ -94,9 +94,9 @@ lowercase hex characters. Larger claims are not supported: oversized claims fail
 
 Filtering precedes MATCH predicates, index/primary-key results, counts, both
 traversal endpoints, CSR topology/degrees/PageRank/WCC/SCC and ranking top-K.
-Edges are visible only when both endpoint nodes are visible; independent edge
-ACLs are not implemented. Hidden traversal sources behave as unknown sources.
-Physical scan caps still bound hidden records. Restricted readers cannot request
+Edges are visible only when both endpoint nodes are visible and the tables they
+declare are readable; they have no grants of their own. Hidden traversal sources behave as unknown sources.
+Hidden records count toward no cap. Restricted readers cannot request
 `graph.project.scannedRelationshipCount`, which would reveal hidden edge volume.
 
 Restricted visibility policies deny all writes, including MERGE without MATCH.
@@ -181,12 +181,21 @@ flowchart LR
   relationship that declares its tables (`acl_sources` stored, `sources` on a
   virtual edge table or hybrid link) is judged the same way; one that declares
   none follows its endpoints.
+- **Hidden properties.** A property the reader's `property_scope` hides reads as
+  null everywhere, as if it had never been written ([below](#hiding-a-property-by-the-table-that-wrote-it)).
 - **No evaluation on hidden rows.** On virtual graphs a filter that can fail
   runs only on visible rows (`CASE WHEN <visibility>`), whatever plan DuckDB
   picks; plain comparisons keep their pushdown.
 - **No counting of hidden records.** `maxCandidates`, `maxNodes` and
   `maxRelationships` count visible records; full-text IDF counts visible
-  documents.
+  documents. The memory limit of a query counts what it reads for the reader, not what
+  it skips, and the row limit of a live warehouse table counts the rows the reader sees.
+- **Ids say nothing.** `id()`, `elementId()` and the ids of returned nodes and
+  relationships are scrambled for a restricted reader, with a key each database keeps.
+  They are stable, unique and below 2^53, and work in `WHERE id(n) = $id`; they do not
+  show how many nodes exist or which came first. They are in no useful order, so page by
+  `entity_id`, not by `id(n)`: a page by id sorts the whole label. An unrestricted caller keeps the stored
+  ids, so ids do not pass from one kind of caller to the other: use `entity_id` for that.
 - **Errors.** A restricted reader of a virtual or hybrid graph receives
   source, conversion and arithmetic failures as a fixed message with an error
   id; the detail is in the server log. Statements that carry credentials never echo
@@ -194,10 +203,102 @@ flowchart LR
 - **Fail-closed configuration.** A policy that delegates visibility refuses a
   read-only principal without `node_visibility` (or `legacy_unrestricted`).
 
-Not covered: per-property hiding by table (a node merged from a readable and
-a blocked table shows all its properties, the blocked table's included),
-corpus size and average length in full-text scores, and timing (a restricted
-read can take longer when more rows are hidden). `db.labels()` leaves out a
-label whose every table the reader's scope blocks, and `EXPLAIN` hides the
-snapshot sequence from a restricted reader; relationship type and property
-names are still listed.
+Full-text scores and graph algorithms count only what the reader may see. `db.labels()`,
+`db.relationshipTypes()`, `db.propertyKeys()`, `db.schema()` and `SHOW INDEXES` leave out what
+the reader's table scope blocks.
+
+### The property, and where it ends
+
+**Visible-subgraph equivalence.** A query by a restricted reader answers what it would answer on
+a graph from which the nodes, relationships and properties hidden from that reader had been
+deleted: the same rows with the same values, scores and shown ids, or the same error.
+
+It covers reads in Cypher, `graph.*` algorithms, full-text and vector search, on stored graphs,
+and the policy fields `principals`, `deny`, `allowed_connectors`, `open_connectors`,
+`entry_strict`, `knowledge_grants`, `table_scope`, `denied_tables` and `property_scope`. A
+restricted reader writes nothing, so `MERGE` and unique keys answer nothing either: every write is
+refused before it is planned.
+
+How it is tested: `crates/cypher/tests/property_acl_oracle.rs` makes random graphs, policies and
+queries, and runs each query on the whole graph, on a copy whose hidden data was deleted, and on
+a new database that never held it. It judges the policy with code of its own. On live tables,
+`crates/virtual/tests/graph.rs` and `crates/server/src/hybrid_tests.rs` do the same for a set of
+queries.
+
+Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the
+set of rows, repeats included, and not for which rows a bare `LIMIT` keeps. In the
+oracle's runs, up to 78,000 nodes, both were the same too. Two more things are left open when
+several threads share a scan: which of several failing rows gives the error text, and the last
+bits of a sum or average of floats. The rows in question are always visible ones.
+
+Not covered, for a reader who can run queries:
+
+- **Names.** A label or property whose tables the reader may read is listed, also when a row rule
+  hides every row of it.
+- **Timing.** A lookup of a hidden `entity_id` takes a little longer than one of an id that does
+  not exist (308 against 324 microseconds in a debug build on one machine), and a scan takes
+  longer when more rows are hidden. Many repetitions can tell the two apart. Do not put a secret
+  in an `entity_id`.
+- **Activity.** Bookmarks and `db.commitState()` carry the commit number, so a reader can tell
+  that something was written, not what. `SHOW INDEXES` tells whether an index is still being
+  built, not how far it is.
+- **Resources.** A statement that hidden data makes slower can reach its time limit, and one that
+  runs when the server is out of memory is refused. The memory of a query may differ by a few
+  KiB per thread, and by the size of a hidden property stored on a record the reader does see.
+  Rows streamed from a label of 50,000 nodes or more, hidden ones included, are made by up to
+  8 threads that divide the limit, so a single row that needs more than its part is refused.
+- **Live relationships.** A relationship table has no permission columns. Its rows count toward
+  the row limit of a warehouse scan also when one end is hidden. The refusal names no table and no
+  number.
+- **Long texts.** A full-text index keeps the first 4,096 different words of a document. A hidden
+  field can use some of them, so a word late in a very long visible text may not be found.
+- **Two sources.** A hybrid graph reads each source as of its own moment.
+
+## Hiding a property by the table that wrote it
+
+A node merged from a readable and a blocked table is visible, with everything the
+blocked table wrote on it. Two more policy fields judge that, on stored graphs:
+
+```json
+{
+  "principals": ["user:ticket-source:alice"],
+  "table_scope": {"names": ["crm.clients"], "allow": false},
+  "denied_tables": ["hr.salaries"],
+  "property_scope": {
+    "phone": {"tables": ["crm.clients"]},
+    "title": {"writer": "title_from"}
+  }
+}
+```
+
+- `property_scope.<property>.tables`: the property is hidden on every node and
+  relationship that came from one of these tables. The tables of a node are its ACL
+  `sources`, those of a relationship its `acl_sources`.
+- `property_scope.<property>.writer`: the name of another property that holds the
+  table that wrote this one. Hidden unless that table is readable.
+- `denied_tables`: hides every node and relationship one of these tables wrote, even
+  when another of its tables is readable. `table_scope` asks for any readable table;
+  this asks for no denied one.
+
+What is not known is hidden. An element with no tables, or with the marker `*`, loses
+every property with a `tables` rule, and is hidden itself while `denied_tables` is not
+empty; so stamp `acl_sources` on relationships before sending either field. Both bind
+`allow_all` and document grants. `entity_id` and `acl_*` cannot be named.
+
+A hidden property is null in filters, sorts, aggregates, `keys()`, `properties()`, maps
+and returned elements, also inside paths and lists. An index, a full-text search and a
+vector search do not find an element by it, and full-text scores are those of a
+collection without that text. Names stay listed in `db.schema` and `db.propertyKeys`.
+
+The list of a rule takes up to 100,000 table names over all properties.
+
+**Check the server first.** `CALL dbms.components()` answers a row `Read visibility`
+whose versions name the fields the server applies. Without it, or without a field,
+do not send it: every version refuses a policy with a field it does not know.
+
+**Virtual graphs** apply both fields when every element names its one source table. Otherwise a
+virtual graph refuses the transaction, and in a hybrid graph the attached graph is closed to such a
+reader, as without a grant, while queries over stored data run. See
+[property rules and denied tables](guides/virtual-acl.md#property-rules-and-denied-tables).
+
+See the [design](design/2026-12-24-property-acl.md).

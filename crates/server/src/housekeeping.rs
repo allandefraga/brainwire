@@ -61,6 +61,10 @@ struct Memory {
     /// `(graph, kind, name)` of each prunable empty declaration, and since when it is.
     empty_since: HashMap<(String, String, String), Instant>,
     last_scan: Option<Instant>,
+    /// How long the last scan took: a huge store is scanned less often (`SCAN_SHARE`).
+    scan_took: Duration,
+    /// Each database's sequence when a scan last found every entry in order.
+    clean_at: HashMap<String, u64>,
 }
 
 pub(crate) struct Housekeeping {
@@ -79,6 +83,29 @@ fn now() -> u64 {
 
 fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / f64::from(1 << 20))
+}
+
+/// Scans take at most one part in this many of the time, however large the store is.
+const SCAN_SHARE: u32 = 20;
+
+/// The time from the end of one scan to the next: the setting, or longer after a long scan.
+fn scan_interval(configured_secs: u64, took: Duration) -> Duration {
+    Duration::from_secs(configured_secs).max(took * SCAN_SHARE)
+}
+
+/// What cannot wait for a scan of an hour: abandoned bulk sessions hold disk, and a store that
+/// refuses commits for lack of space gets back what its WAL holds.
+fn urgent(databases: &Databases) {
+    databases.bulk().sweep();
+    for name in databases.names() {
+        if let Some(db) = databases.get(&name) {
+            if db.low_disk().is_some() && db.wal_bytes() > 0 {
+                if let Err(e) = db.flush_all() {
+                    eprintln!("housekeeping: {name}: flush: {e}");
+                }
+            }
+        }
+    }
 }
 
 impl Housekeeping {
@@ -117,11 +144,12 @@ impl Housekeeping {
         let mut memory = self.memory.lock().unwrap_or_else(|p| p.into_inner());
         let started = Instant::now();
         let at = now();
-        let scan = scan
+        let forced = scan;
+        let every = scan_interval(self.config.scan_interval_secs, memory.scan_took);
+        let scan = forced
             || (self.config.scan_interval_secs > 0
-                && memory.last_scan.is_none_or(|t| {
-                    t.elapsed() >= Duration::from_secs(self.config.scan_interval_secs)
-                }));
+                && memory.last_scan.is_none_or(|t| t.elapsed() >= every));
+        let mut scanning = Duration::ZERO;
         let mut done: BTreeMap<&'static str, Routine> = BTreeMap::new();
         let mut errors = Vec::new();
         let mut note = |routine: &'static str, items: u64, bytes: u64, detail: String| {
@@ -146,7 +174,11 @@ impl Housekeeping {
             // Idle: nothing written since the previous run.
             let sequence = db.latest_sequence();
             let idle = memory.sequences.insert(name.clone(), sequence) == Some(sequence);
-            if idle && db.wal_bytes() > 0 {
+            // Commits are refused for lack of space, and the WAL and deleted rows hold some:
+            // give it back without waiting for the writers that keep trying.
+            let low = db.low_disk();
+            let settle = idle || low.is_some();
+            if settle && db.wal_bytes() > 0 {
                 let before = db.wal_bytes();
                 match db.flush_all() {
                     Ok(()) => {
@@ -158,7 +190,7 @@ impl Housekeeping {
             } else {
                 note("flush", 0, 0, String::new());
             }
-            if idle && !self.stopping() {
+            if settle && !self.stopping() {
                 let needs = db.compaction_needs(
                     self.config.compact_l0_files,
                     self.config.compact_tombstone_percent,
@@ -171,6 +203,14 @@ impl Housekeeping {
                                 break;
                             }
                             let before = db.family_sst_bytes(&need.family).unwrap_or(0);
+                            // A compaction writes the family anew before it deletes the old.
+                            if db.low_disk().is_some_and(|free| before > free) {
+                                errors.push(format!(
+                                    "{name}: compaction: {} is larger than the free space",
+                                    need.family
+                                ));
+                                continue;
+                            }
                             match db.compact_family(&need.family) {
                                 Ok(()) => {
                                     let after = db.family_sst_bytes(&need.family).unwrap_or(0);
@@ -192,9 +232,26 @@ impl Housekeeping {
             note("info_logs", files, bytes, String::new());
             if scan && !self.stopping() {
                 let repair = self.config.orphan_repair && databases.maintenance_writes();
-                match db.find_orphans_chunked(repair, ORPHAN_SCAN_CHUNK, &|| self.stopping()) {
-                    Ok(r) => note("orphans", r.found(), 0, orphan_detail(&name, &r)),
-                    Err(e) => errors.push(format!("{name}: orphans: {e}")),
+                let sequence = db.latest_sequence();
+                if forced || memory.clean_at.get(&name) != Some(&sequence) {
+                    let began = Instant::now();
+                    let between_chunks = || {
+                        urgent(databases);
+                        self.stopping()
+                    };
+                    match db.find_orphans_chunked(repair, ORPHAN_SCAN_CHUNK, &between_chunks) {
+                        Ok(r) => {
+                            if r.found() == 0 && !self.stopping() {
+                                memory.clean_at.insert(name.clone(), sequence);
+                            }
+                            note("orphans", r.found(), 0, orphan_detail(&name, &r));
+                        }
+                        Err(e) => errors.push(format!("{name}: orphans: {e}")),
+                    }
+                    scanning += began.elapsed();
+                } else {
+                    // Nothing was written since a scan found it in order.
+                    note("orphans", 0, 0, String::new());
                 }
                 let protected = databases.hybrid_names(&name);
                 match db.schema_report(&protected) {
@@ -227,6 +284,7 @@ impl Housekeeping {
         }
         if scan {
             memory.last_scan = Some(Instant::now());
+            memory.scan_took = scanning;
         }
         if !self.stopping() {
             for (routine, (items, bytes, detail)) in databases.sweep_virtual() {
@@ -246,11 +304,8 @@ impl Housekeeping {
             .then(|| now() + self.config.interval_secs);
         status.next_scan = (self.config.enabled && self.config.scan_interval_secs > 0).then(|| {
             memory.last_scan.map_or(now(), |t| {
-                now()
-                    + self
-                        .config
-                        .scan_interval_secs
-                        .saturating_sub(t.elapsed().as_secs())
+                let every = scan_interval(self.config.scan_interval_secs, memory.scan_took);
+                now() + every.saturating_sub(t.elapsed()).as_secs()
             })
         });
         status.last_error = (!errors.is_empty()).then(|| errors.join("; "));
@@ -671,5 +726,38 @@ mod tests {
             .last_scan
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(hk.config.scan_interval_secs));
         assert!(!due);
+    }
+    #[test]
+    fn a_long_scan_makes_the_next_one_later() {
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        assert_eq!(scan_interval(6 * 3600, Duration::from_secs(300)), hours(6));
+        assert_eq!(scan_interval(6 * 3600, hours(1)), hours(20));
+    }
+
+    #[test]
+    fn a_graph_nobody_wrote_to_is_not_scanned_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = dir.path().join("data");
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        let databases = Databases::open_all(&config).unwrap();
+        let hk = databases.housekeeping();
+        // A scan that is due; whether it read the default graph.
+        let read = || {
+            hk.memory.lock().unwrap().last_scan = None;
+            hk.run(&databases, false);
+            hk.memory.lock().unwrap().scan_took > Duration::ZERO
+        };
+        assert!(read());
+        assert!(!read());
+        let db = databases.get("default").unwrap();
+        let mut txn = db.begin();
+        brainwire_store::catalog::create_label(&mut txn, "Doc").unwrap();
+        txn.commit().unwrap();
+        assert!(read());
+        assert!(!read());
+        hk.run(&databases, true);
+        assert!(hk.memory.lock().unwrap().scan_took > Duration::ZERO);
     }
 }
