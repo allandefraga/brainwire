@@ -1374,7 +1374,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 } else {
                     rel.target
                 }),
-                other => return Err(type_error(name, &other)),
+                other => return Err(type_error(name, other)),
             }
         }
         "nodes" | "relationships" | "length" => {
