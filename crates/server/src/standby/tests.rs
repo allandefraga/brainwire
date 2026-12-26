@@ -1278,6 +1278,33 @@ fn a_copy_that_someone_opened_is_closed_by_a_forced_promotion() {
 }
 
 #[test]
+fn a_copy_that_cannot_be_opened_is_said_to_stop_the_server() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut pair = Pair::new();
+    for name in ["locked", "whole"] {
+        pair.create(name);
+        write(&pair.databases().get(name).unwrap(), "x", 1, 100);
+    }
+    pair.start();
+    pair.caught_up();
+    pair.stop();
+    pair.lose_primary();
+    let path = pair.copies().join("locked");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    let mut problems = Vec::new();
+    let result = promote::copies(&server(&pair.copies()), &mut problems);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    let said = problems.join("\n");
+    assert!(
+        said.contains("graph locked")
+            && said.contains("move this directory away")
+            && !said.contains("graph locked will not be served"),
+        "{said}"
+    );
+}
+
+#[test]
 fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
     use brainwire_virtual::{catalog, hybrid};
     let mut pair = Pair::new();

@@ -138,6 +138,7 @@ includes the time that the primary has been off.
 | The standby's server still runs, the standby never met its primary, or a login, key or certificate file that the configuration names does not load | does not help |
 | The primary answers at `peer`, or its port is open. It is asked three times, for up to about 14 seconds | promotes: two servers then take commits until one is stopped |
 | A copy was found to differ from the primary, or does not open | promotes without that graph: it is **not served**, and if it is the default graph the server does not start |
+| A copy cannot be opened at all, for example for its permissions | promotes, but **the server does not start** while that directory is there: move it away first, or put it right |
 | A graph never arrived whole | promotes without it |
 | A new copy of a graph was due and did not arrive | promotes the present copy, which stays at its old position |
 | The access policy file is not the one the primary had | promotes with the one that is here |
@@ -146,6 +147,8 @@ A copy that is only behind is no reason to refuse: read its line. Stopped at any
 `kill -9`, promotion leaves either a standby or a promoted server for all graphs alike; run it
 again, and it finishes or says that it is done. The first start of the promoted server opens each
 copy as an ordinary graph and may be stopped and repeated in the same way.
+
+A copy that was opened by another command, such as a query run on it, is not a follower's any more: it is marked in the same way, and not served.
 
 A graph that differs stays closed until you restore a [checkpoint](checkpoints.md) of it. The file
 `standby.differs` in its directory keeps it so; delete the file only if a copy known to be wrong is

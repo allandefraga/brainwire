@@ -172,8 +172,12 @@ pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<Vec<
                     let path = data_dir.join(name);
                     let copy = Follower::open(&path, &resources).map(|copy| copy.sequence());
                     let mut opened = opened.lock().unwrap_or_else(|p| p.into_inner());
-                    let copy =
-                        copy.map_err(|e| (matches!(e, StandbyError::SeedAgain(_)), e.to_string()));
+                    // Only what is marked closed is kept from being served; what cannot be read
+                    // stops the server.
+                    let closes = |e: &StandbyError| {
+                        matches!(e, StandbyError::SeedAgain(_)) && std::fs::read_dir(&path).is_ok()
+                    };
+                    let copy = copy.map_err(|e| (closes(&e), e.to_string()));
                     opened.insert(name.as_str(), copy);
                 }
             });
@@ -186,10 +190,16 @@ pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<Vec<
         let position = match copy {
             Ok(position) => position,
             Err((closes, why)) => {
-                println!("{name:<32} {:>14}  will not be served", "-");
-                problems.push(format!("graph {name} will not be served: {why}"));
                 if *closes {
+                    println!("{name:<32} {:>14}  will not be served", "-");
+                    problems.push(format!("graph {name} will not be served: {why}"));
                     closed.push((*name).to_owned());
+                } else {
+                    println!("{name:<32} {:>14}  cannot be opened", "-");
+                    problems.push(format!(
+                        "graph {name} cannot be opened ({why}): move this directory away, or the \
+                         server will not start"
+                    ));
                 }
                 if **name == config.server.default_database {
                     let without =
