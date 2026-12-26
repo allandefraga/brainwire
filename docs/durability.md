@@ -139,7 +139,8 @@ own; without it a WAL file would live until every family flushed.
 A WAL file is deleted once every family with data in it has been flushed to an
 SST (the WAL TTL and size-limit options are left at RocksDB's defaults, which
 delete obsolete WAL files at once). There is no separate truncation step and
-no setting for it.
+no setting for it. Only the storage library can keep them, for an
+[experimental standby](standby.md).
 
 ```mermaid
 flowchart LR
