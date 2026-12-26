@@ -114,6 +114,8 @@ pub struct Resources {
     records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
     record_pool: std::sync::Arc<crate::records::Pool>,
     pub(crate) readahead: std::sync::Arc<Readahead>,
+    /// RocksDB's counters, one set for every database: a set of its own took 1.3 MB of each.
+    statistics: Options,
 }
 
 /// What a long scan reads ahead, and the part of the configured cache all of them may use for it.
@@ -152,6 +154,14 @@ impl Drop for ReadaheadPlace {
     }
 }
 
+/// Block reads of every database since the process started, by kind of block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockReads {
+    pub kind: &'static str,
+    pub hits: u64,
+    pub misses: u64,
+}
+
 /// The part of the configured cache that holds records (`crate::records`), one in this many.
 const RECORD_SHARE: usize = 4;
 
@@ -184,6 +194,20 @@ impl Resources {
         self.readahead.used.load(Relaxed)
     }
 
+    pub fn block_reads(&self) -> [BlockReads; 3] {
+        use rocksdb::statistics::Ticker::*;
+        [
+            ("data", BlockCacheDataHit, BlockCacheDataMiss),
+            ("index", BlockCacheIndexHit, BlockCacheIndexMiss),
+            ("filter", BlockCacheFilterHit, BlockCacheFilterMiss),
+        ]
+        .map(|(kind, hits, misses)| BlockReads {
+            kind,
+            hits: self.statistics.get_ticker_count(hits),
+            misses: self.statistics.get_ticker_count(misses),
+        })
+    }
+
     pub fn new(config: StoreConfig) -> Resources {
         // LRU, not HyperClockCache: lowering an LRU cache's capacity evicts at once, so the
         // process can give memory back under pressure while idle (a clock cache evicts only
@@ -196,7 +220,14 @@ impl Resources {
             false,
             cache.clone(),
         );
+        // Statistics feed `db.memory()` and the metrics. The tickers are relaxed atomic
+        // increments; `ExceptDetailedTimers` skips every timer and histogram that would add a
+        // clock read to the read path, so the cost is a few ns per block.
+        let mut statistics = Options::default();
+        statistics.enable_statistics();
+        statistics.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
         Resources {
+            statistics,
             readahead: std::sync::Arc::new(Readahead {
                 limit: config.cache_bytes / READAHEAD_SHARE,
                 used: 0.into(),
@@ -366,8 +397,8 @@ pub struct Database {
 /// Block-cache effectiveness, as `CALL db.memory()` reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlockCacheStats {
-    /// Data-block reads this database served from the cache / had to read from disk,
-    /// since it opened. Index and filter blocks are not counted.
+    /// Data-block reads the databases of these resources served from the cache / had to read
+    /// from disk. Index and filter blocks are not counted: see [`Resources::block_reads`].
     pub data_hits: u64,
     pub data_misses: u64,
     /// Bytes in the shared cache now (all databases, memtables included) and its configured size.
@@ -483,12 +514,8 @@ impl Database {
         create: bool,
         create_typed: bool,
     ) -> Result<Database, StoreError> {
-        let mut opts = Options::default();
-        // Statistics feed `db.memory()`'s block-cache hit and miss counts. The tickers are
-        // relaxed atomic increments; `ExceptDetailedTimers` skips every timer and histogram
-        // that would add a clock read to the read path, so the cost is a few ns per block.
-        opts.enable_statistics();
-        opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
+        // A copy counts in the same set.
+        let mut opts = res.statistics.clone();
         opts.create_if_missing(create);
         opts.create_missing_column_families(create);
         opts.set_write_buffer_manager(&res.write_buffers);
@@ -1184,6 +1211,33 @@ mod tests {
         assert_eq!(nested(&txn, 1, &resources), (20_000, 2 << 20));
         assert_eq!(nested(&txn, 6, &resources), (20_000, 4 << 20));
         assert_eq!(resources.readahead_bytes(), 0);
+    }
+
+    /// One set of RocksDB counters serves every database, and tells the kinds of block apart.
+    #[test]
+    fn databases_share_their_counters() {
+        use crate::txn::Cf;
+        let resources = Resources::new(StoreConfig::for_tests());
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| Database::open(&dir.path().join(name), &resources).unwrap();
+        let (one, other) = (open("one"), open("other"));
+        for db in [&one, &other] {
+            let mut txn = db.begin();
+            txn.put(Cf::Node, vec![1; 8], vec![7; 64]);
+            txn.commit().unwrap();
+            db.flush_all().unwrap();
+        }
+        let missed = || resources.block_reads()[0].misses;
+        let before = missed();
+        for db in [&one, &other] {
+            db.begin().get(Cf::Node, &[1; 8]).unwrap().unwrap();
+        }
+        assert_eq!(missed(), before + 2);
+        assert_eq!(one.block_cache_stats().data_misses, missed());
+        assert_eq!(
+            resources.block_reads().map(|r| r.kind),
+            ["data", "index", "filter"]
+        );
     }
 
     #[test]

@@ -283,7 +283,7 @@ flowchart LR
 - Under memory pressure all of it is given back at once, before the block cache shrinks.
 
 `CALL db.memory()` shows whether the cache works: `blockCacheDataHits` and
-`blockCacheDataMisses` (data blocks of this database since it opened; index and
+`blockCacheDataMisses` (data blocks of every graph since the server started; index and
 filter blocks are not counted), `blockCacheUsageBytes` (the shared cache now,
 memtables and hot nodes included) and `blockCacheCapacityBytes` (the size in force). A load
 that leaves the hit rate of your queries unchanged is not evicting them. The
