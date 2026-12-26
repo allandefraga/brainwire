@@ -350,7 +350,7 @@ impl Database {
             let mut options = rocksdb::ReadOptions::default();
             options.set_snapshot(&snapshot);
             options.fill_cache(false);
-            options.set_readahead_size(2 << 20);
+            let _place = self.readahead.take(&mut options);
             let mut it = self.db.raw_iterator_cf_opt(&self.cf(family)?, options);
             it.seek_to_first();
             while let Some(key) = it.key() {

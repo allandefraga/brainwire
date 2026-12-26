@@ -259,6 +259,10 @@ impl ProcessMemory {
         })
     }
 
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }
@@ -423,6 +427,26 @@ pub(crate) fn init_allocator() -> bool {
     #[cfg(target_env = "msvc")]
     {
         false
+    }
+}
+
+/// What the allocator gave out, the pages that hold it, what it keeps resident and what it keeps
+/// mapped without memory. `None` where it is not in use.
+pub(crate) fn allocator_bytes() -> Option<[(&'static str, usize); 4]> {
+    #[cfg(not(target_env = "msvc"))]
+    {
+        use tikv_jemalloc_ctl::stats;
+        tikv_jemalloc_ctl::epoch::advance().ok()?;
+        Some([
+            ("allocated", stats::allocated::read().ok()?),
+            ("active", stats::active::read().ok()?),
+            ("resident", stats::resident::read().ok()?),
+            ("retained", stats::retained::read().ok()?),
+        ])
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        None
     }
 }
 

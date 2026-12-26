@@ -315,6 +315,8 @@ pub struct ServerSection {
     pub default_database: String,
     pub max_message: ByteSize,
     pub max_decoded_message: ByteSize,
+    /// The longest query text; values sent as parameters do not count.
+    pub max_query_text: ByteSize,
     pub io_timeout_ms: u64,
     pub max_connections: usize,
     /// The most connections of one client address; 0 is no limit.
@@ -369,6 +371,7 @@ impl Default for ServerSection {
             data_dir: PathBuf::from("./data"),
             default_database: "default".to_string(),
             max_message: ByteSize(256 << 20),
+            max_query_text: ByteSize(brainwire_cypher::parser::DEFAULT_TEXT_BYTES as u64),
             max_decoded_message: ByteSize(256 << 20),
             io_timeout_ms: 300_000,
             max_connections: 256,
@@ -486,12 +489,13 @@ fn networks<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Network>, Co
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 57] = [
+pub(crate) const KEYS: [&str; 58] = [
     "server.listen",
     "server.data_dir",
     "server.metrics_listen",
     "server.default_database",
     "server.max_message",
+    "server.max_query_text",
     "server.max_decoded_message",
     "server.io_timeout_ms",
     "server.max_connections",
@@ -629,6 +633,7 @@ struct FileServerSection {
     default_database: Option<String>,
     #[serde(default)]
     max_message: Option<ByteSize>,
+    max_query_text: Option<ByteSize>,
     #[serde(default)]
     max_decoded_message: Option<ByteSize>,
     #[serde(default)]
@@ -993,6 +998,10 @@ fn apply_file(
         config.server.max_message = v;
         sources.insert("server.max_message", Source::File(path.to_path_buf()));
     }
+    if let Some(v) = file.server.max_query_text {
+        config.server.max_query_text = v;
+        sources.insert("server.max_query_text", Source::File(path.to_path_buf()));
+    }
     if let Some(v) = file.server.max_decoded_message {
         config.server.max_decoded_message = v;
         sources.insert(
@@ -1213,6 +1222,12 @@ fn apply_env(
     if let Some(v) = env.get(&var) {
         config.server.default_database = v.clone();
         sources.insert("server.default_database", Source::Env(var));
+    }
+
+    let var = env_var_name("server.max_query_text");
+    if let Some(v) = env.get(&var) {
+        config.server.max_query_text = parse_byte_size(v, "server.max_query_text")?;
+        sources.insert("server.max_query_text", Source::Env(var));
     }
 
     let var = env_var_name("server.max_message");
@@ -1608,6 +1623,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.io_timeout_ms must be between 1 and 3600000".into(),
         ));
     }
+    if config.server.max_query_text.0 == 0 {
+        return Err(ConfigError::Invalid(
+            "server.max_query_text must be positive".into(),
+        ));
+    }
     if config.server.max_decoded_message.0 == 0 {
         return Err(ConfigError::Invalid(
             "server.max_decoded_message must be positive".into(),
@@ -1720,6 +1740,8 @@ pub fn default_file() -> String {
          default_database = \"{default_database}\"\n\
          # Largest Bolt message accepted from a client.\n\
          max_message = \"{max_message}\"\n\
+         # The longest query text; values sent as parameters do not count.\n\
+         # max_query_text = \"16MiB\"\n\
          # Requested owned PackStream allocations per message, before query execution (not RSS).\n\
          max_decoded_message = \"{max_decoded_message}\"\n\
          # Complete authenticated request/response IO budget; query execution is separate.\n\
@@ -2009,6 +2031,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "server.metrics_listen" => config.server.metrics_listen.clone(),
         "server.default_database" => config.server.default_database.clone(),
         "server.max_message" => config.server.max_message.to_string(),
+        "server.max_query_text" => config.server.max_query_text.to_string(),
         "server.max_decoded_message" => config.server.max_decoded_message.to_string(),
         "server.io_timeout_ms" => config.server.io_timeout_ms.to_string(),
         "server.query_timeout_ms" => config.server.query_timeout_ms.to_string(),
@@ -3182,6 +3205,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_DEFAULT_DATABASE", "other_db"),
                 ("BRAINWIRE_SERVER_MAX_MESSAGE", "512MiB"),
                 ("BRAINWIRE_SERVER_MAX_DECODED_MESSAGE", "32MiB"),
+                ("BRAINWIRE_SERVER_MAX_QUERY_TEXT", "2MiB"),
                 ("BRAINWIRE_SERVER_IO_TIMEOUT_MS", "12000"),
                 ("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "1250"),
                 ("BRAINWIRE_SERVER_MAX_CONNECTIONS", "77"),

@@ -31,7 +31,7 @@ pub struct Databases {
     id_secret: std::sync::OnceLock<[u8; 32]>,
     housekeeping: crate::housekeeping::Housekeeping,
     /// Online bulk load sessions (`db.bulk.*`) and the databases being published.
-    bulk: crate::bulk_session::Sessions,
+    bulk: Arc<crate::bulk_session::Sessions>,
     publishing: Mutex<std::collections::BTreeSet<String>>,
     default_name: String,
     /// Held by `CREATE DATABASE` and `DROP DATABASE`: one at a time.
@@ -387,10 +387,10 @@ impl Databases {
             standalone,
             id_secret: Default::default(),
             housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
-            bulk: crate::bulk_session::Sessions::new(
+            bulk: Arc::new(crate::bulk_session::Sessions::new(
                 Duration::from_secs(config.housekeeping.bulk_session_idle_secs),
                 Duration::from_secs(config.housekeeping.bulk_publish_drain_timeout_secs),
-            ),
+            )),
             publishing: Mutex::default(),
             default_name: config.server.default_database.clone(),
             ddl: Mutex::default(),
@@ -749,7 +749,7 @@ impl Databases {
         self.resources.memory_usage()
     }
 
-    pub(crate) fn bulk(&self) -> &crate::bulk_session::Sessions {
+    pub(crate) fn bulk(&self) -> &Arc<crate::bulk_session::Sessions> {
         &self.bulk
     }
 

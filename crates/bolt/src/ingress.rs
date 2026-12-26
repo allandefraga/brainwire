@@ -64,16 +64,17 @@ impl Waiting {
 
     /// Whether the message should stop waiting. One that holds memory waits half as long, since
     /// queries may wait for what it holds; and when every byte of the pool is held by waiting
-    /// messages, the youngest gives way at once.
+    /// messages, the youngest of those that hold some gives way at once.
     pub(crate) fn over(&self, patience: Duration) -> bool {
         let line = self.pool.line.lock().expect("ingress line");
         let holds = line.places.get(&self.ticket).copied().unwrap_or(0);
         let patience = if holds > 0 { patience / 2 } else { patience };
         let parked: usize = line.places.values().sum();
+        let mut holders = line.places.iter().filter(|(_, held)| **held > 0);
         let stalled = holds > 0
             && parked > holds
             && parked >= self.pool.reserved.load(Ordering::Acquire)
-            && line.places.keys().next_back() == Some(&self.ticket);
+            && holders.next_back().map(|(ticket, _)| ticket) == Some(&self.ticket);
         stalled || self.since.elapsed() >= patience
     }
 }
@@ -81,6 +82,7 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         let mut line = self.pool.line.lock().expect("ingress line");
         line.places.remove(&self.ticket);
+        crate::metrics::messages_waiting(0, 1);
         self.pool
             .waiting
             .store(line.places.len(), Ordering::Release);
@@ -192,6 +194,7 @@ impl IngressLease {
             Some(waiting) => waiting.ticket,
             None => {
                 line.joined += 1;
+                crate::metrics::messages_waiting(1, 0);
                 line.joined
             }
         };
@@ -253,6 +256,7 @@ impl IngressLease {
                 used.checked_add(extra).filter(|next| *next <= capacity)
             })
             .map_err(|_| Exhausted)?;
+        crate::metrics::message_bytes(extra, 0);
         if let Some(credit) = credit {
             credit.commit();
         }
@@ -265,6 +269,7 @@ impl IngressLease {
         self.bytes -= bytes;
         let bytes = before - self.charged(self.bytes);
         self.pool.reserved.fetch_sub(bytes, Ordering::AcqRel);
+        crate::metrics::message_bytes(0, bytes);
         if let Some(ledger) = &self.pool.ledger {
             ledger.release(bytes);
         }
@@ -409,6 +414,23 @@ mod tests {
             leases.clear();
             assert_eq!(pool.reserved(), 0);
         }
+    }
+    /// Two messages hold the whole pool and a third came later with nothing: it cannot release
+    /// anything, so the younger of the two gives way now and not after the whole wait.
+    #[test]
+    fn a_later_message_that_holds_nothing_does_not_hide_a_stall() {
+        let pool = IngressPool::new(100);
+        let mut all = [60, 40, 0].map(|bytes| {
+            let mut lease = pool.lease();
+            lease.grow(bytes).unwrap();
+            (lease, None)
+        });
+        for (lease, waiting) in &mut all {
+            lease.stand_in_line(waiting);
+        }
+        let hour = Duration::from_secs(3600);
+        let over = |at: usize| all[at].1.as_ref().unwrap().over(hour);
+        assert_eq!([over(0), over(1), over(2)], [false, true, false]);
     }
     #[test]
     fn concurrent_leases_respect_exact_cap_and_release_once() {

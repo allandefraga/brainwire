@@ -1457,9 +1457,19 @@ impl BulkLoader {
         self.budget.saturating_sub(self.held_bytes())
     }
 
+    /// Writes the row buffers to disk before the budget asks for it, because the process is short
+    /// of memory. Where a buffer ends changes nothing of what is loaded. An error ends the load.
+    pub fn flush(&mut self) -> Result<(), BulkError> {
+        self.guard(|load| load.within(0))
+    }
+
     /// Writes the largest buffers to disk once the load is over its budget.
     fn within_budget(&mut self) -> Result<(), BulkError> {
-        while self.held_bytes() > self.budget {
+        self.within(self.budget)
+    }
+
+    fn within(&mut self, most: usize) -> Result<(), BulkError> {
+        while self.held_bytes() > most {
             let largest = self.sorters.iter().map(Sorter::bytes).max().unwrap_or(0);
             if largest == 0 {
                 return Ok(());
@@ -1996,7 +2006,7 @@ mod tests {
 
     #[test]
     fn bulk_and_transactional_loads_store_the_same_content() {
-        for budget in [DEFAULT_BUDGET, 1] {
+        for (budget, early) in [(DEFAULT_BUDGET, false), (DEFAULT_BUDGET, true), (1, false)] {
             let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (_ra, txn_db, catalog) = open(a.path());
             load_by_transactions(&txn_db, &catalog);
@@ -2005,6 +2015,11 @@ mod tests {
             // A tiny budget spills runs of a few rows: overlapping runs in one ingest.
             let mut load = bulk_loader(&bulk_db, &catalog, budget.max(4096));
             feed(&bulk_db, &mut load);
+            // Short of memory, the server writes the buffers before the budget asks.
+            if early {
+                load.flush().unwrap();
+                assert!(load.scratch_bytes() > 0);
+            }
             let prepared = load.finish().unwrap();
             assert_eq!(bulk_db.publish_bulk(prepared).unwrap(), before + 1);
             assert_eq!(bulk_db.commit_sequence(), Some(before + 1));
@@ -2012,7 +2027,7 @@ mod tests {
             for name in COLUMN_FAMILIES {
                 assert_eq!(
                     expected[name], actual[name],
-                    "family {name}, budget {budget}"
+                    "family {name}, budget {budget}, early {early}"
                 );
             }
             assert!(!actual["acl"].is_empty() && !actual["idx"].is_empty());

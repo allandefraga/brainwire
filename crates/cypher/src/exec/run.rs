@@ -13,6 +13,7 @@ use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod pieces;
 mod topk;
 
 pub(super) type Row = Vec<Val>;
@@ -994,11 +995,15 @@ impl Merge {
         };
         self.left -= 1;
         let (input, (_, _, row)) = &mut self.heads[first];
+        // Asked for before it is read: a row can be a list of the size of the limit.
+        let encoded = input.next_bytes()?;
+        budget.retain(encoded)?;
         let Some(record) = input.next_record()? else {
             return Err(ExecError::Spill("truncated sorted run".into()));
         };
         *row = spill::Cursor(&record).vals()?;
         drop(record);
+        budget.release(encoded);
         let bytes = budget::Budget::row_bytes(row);
         budget.retain(bytes)?;
         budget.release(bytes);
@@ -1115,7 +1120,7 @@ impl<'p> Accumulator<'p> {
         self
     }
 
-    /// Retained-byte growth of `work`, added to what a spill gives back.
+    /// Change of the retained bytes in `work`, added to what a spill gives back.
     fn held<T>(
         &mut self,
         ctx: &Context<'_, '_>,
@@ -1123,9 +1128,11 @@ impl<'p> Accumulator<'p> {
     ) -> Result<T, ExecError> {
         let before = ctx.budget.retained();
         let result = work(self);
+        // A minimum or maximum that gives way to a shorter one gives memory back.
         self.held = self
             .held
-            .saturating_add(ctx.budget.retained().saturating_sub(before));
+            .saturating_add(ctx.budget.retained())
+            .saturating_sub(before);
         result
     }
 
@@ -1157,16 +1164,14 @@ impl<'p> Accumulator<'p> {
     fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         self.spill_state(ctx)?;
         let spilled = self.spilled.as_mut().expect("created above");
-        if self.plan.aggregate.is_some() {
+        if let Some(agg) = &self.plan.aggregate {
             self.groups = HashMap::new();
             for group in std::mem::take(&mut self.group_list) {
                 ctx.budget.tick()?;
                 let key = Key(group.key);
-                spilled.writer(spill::partition(&key, 0))?.record(|out| {
-                    spill::put_vals(out, &key.0);
-                    spill::put_u64(out, group.first);
-                    encode_states(out, &group.states, &group.seen);
-                })?;
+                let writer = spilled.writer(spill::partition(&key, 0))?;
+                let group = (group.first, group.states, group.seen);
+                pieces::write(writer, &key, group, &agg.aggs)?;
             }
         } else {
             // Rows of these keys are already in `out`: write markers that suppress
@@ -1621,7 +1626,13 @@ impl<'p> Accumulator<'p> {
         // Records are read in write order, so a key's partials fold in row order.
         for run in runs {
             let mut input = run.reader()?;
-            while let Some(record) = input.next_record()? {
+            loop {
+                let reading = ctx.budget.scope();
+                ctx.budget.charge(input.next_bytes()?)?;
+                let Some(record) = input.next_record()? else {
+                    break;
+                };
+                drop(reading);
                 ctx.budget.tick()?;
                 let mut cursor = spill::Cursor(&record);
                 let key = Key(cursor.vals()?);
@@ -1771,16 +1782,14 @@ fn merge_state(
         (AggState::Min(a), AggState::Min(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_lt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
         (AggState::Max(a), AggState::Max(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_gt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
@@ -1808,6 +1817,17 @@ fn merge_state(
         }
         _ => unreachable!("merged states come from the same aggregate"),
     }
+    Ok(())
+}
+
+/// The value a `min` or `max` holds from now on. Its text or list is retained; the value itself is
+/// part of its group.
+fn keep_one(held: &mut Option<Val>, value: Val, budget: &Budget<'_>) -> Result<(), ExecError> {
+    let payload = |v: &Val| v.bytes() - std::mem::size_of::<Val>();
+    let old = held.take().map_or(0, |old| payload(&old));
+    budget.release(old);
+    budget.retain(payload(&value))?;
+    *held = Some(value);
     Ok(())
 }
 
@@ -1873,7 +1893,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_lt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Max(current) => {
@@ -1881,7 +1901,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_gt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Collect(items) => {
@@ -1991,7 +2011,7 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
                 if items.is_empty() {
                     return Ok(Val::Null);
                 }
-                items.sort_by(f64::total_cmp);
+                items.sort_unstable_by(f64::total_cmp);
                 let position = fraction * (items.len() - 1) as f64;
                 let (low, high) = (position.floor() as usize, position.ceil() as usize);
                 Val::Float(items[low] + (items[high] - items[low]) * (position - low as f64))

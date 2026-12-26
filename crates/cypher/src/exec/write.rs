@@ -253,12 +253,25 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
             Value::Temporal(t) => serde_json::json!({ t.type_name(): t.to_string() }),
         }
     }
+    // At least what the JSON text takes: properties far too large are refused before they are
+    // copied.
+    fn least(value: &Value) -> usize {
+        match value {
+            Value::Str(s) => s.len(),
+            Value::List(items) => items.iter().map(least).sum(),
+            Value::Map(map) => map.iter().map(|(k, v)| k.len() + least(v)).sum(),
+            _ => 1,
+        }
+    }
+    let too_large =
+        || semantic("MERGE without entity_id: properties too large to identify the node");
+    if props.iter().map(|(k, v)| k.len() + least(v)).sum::<usize>() > 1000 {
+        return Err(too_large());
+    }
     let text = serde_json::to_string(&json(&Value::Map(props.clone())))
         .map_err(|e| semantic(e.to_string()))?;
     if text.len() > 1000 {
-        return Err(semantic(
-            "MERGE without entity_id: properties too large to identify the node",
-        ));
+        return Err(too_large());
     }
     Ok(format!("~{text}"))
 }

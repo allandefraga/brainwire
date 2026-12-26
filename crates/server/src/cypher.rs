@@ -58,6 +58,9 @@ pub fn run(
     let env = std::env::vars().collect();
     let loaded = crate::config::load(config.or(implicit.as_deref()), &env)
         .map_err(|e| format!("config: {e}"))?;
+    brainwire_cypher::limit_query_text(
+        usize::try_from(loaded.config.server.max_query_text.0).unwrap_or(usize::MAX),
+    );
     let memory = loaded.config.memory;
     let resources = Resources::new(StoreConfig {
         cache_bytes: usize::try_from(memory.cache.0)

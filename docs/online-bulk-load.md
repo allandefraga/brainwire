@@ -14,7 +14,7 @@ writes.
 
 | Call | Does | Yields |
 | --- | --- | --- |
-| `db.bulk.begin(labels, rels, budgetBytes?)` | opens a session for these labels and relationship types. `budgetBytes` caps the memory of the load, whatever its size (default 1 GiB, from 1 MiB to 16 GiB) | `session, boundedMemory` |
+| `db.bulk.begin(labels, rels, budgetBytes?)` | opens a session for these labels and relationship types. `budgetBytes` caps the memory of the load, whatever its size (default a third of `memory.limit`, at most 1 GiB; from 1 MiB to 16 GiB) | `session, boundedMemory` |
 | `db.bulk.nodes(session, label, rows)` | adds nodes. Each row is `{key, props, acl?, repeated?}`; `acl` is spelled as in `db.setNodeAcls` (`allow`, `deny`, `connectorIds`, `sources`, `sourceTable`) | `accepted` |
 | `db.bulk.edges(session, rel, srcLabel, dstLabel, rows)` | adds relationships. Each row is `{src, dst, props?, repeated?}`, with the keys of the end nodes. An end node may be in this load or already in the database | `accepted, missing, missingIndex` |
 | `db.bulk.publish(session)` | writes everything to the database and ends the session | `nodes, edges, millis` |
@@ -169,7 +169,7 @@ flowchart LR
   L -->|"in the database"| D[(database)]
   L -->|"in this load"| X[("key index<br/>on disk")]
   C --> B["buffers"]
-  B -->|"budget reached"| S[("sorted runs<br/>on disk")]
+  B -->|"budget reached, or<br/>memory is short"| S[("sorted runs<br/>on disk")]
   S -->|"publish"| M["merge: finds a key<br/>given twice"]
   M --> P["ingest, one commit"]
 ```
@@ -178,6 +178,12 @@ flowchart LR
 key index. Beside it, the server uses its usual block cache to read end nodes, and
 the batches being read. A larger budget makes a load faster, not possible: more end
 nodes come from the cache, and there are fewer runs to merge.
+
+Without `budgetBytes`, a session takes a third of `memory.limit` and at most 1 GiB: about
+150 MiB in a container of 512 MiB, 300 MiB in one of 1 GiB, and 1 GiB from 4 GiB up. When the
+server gets short of memory all the same, it writes the buffers of the open sessions to
+disk before their budget is reached, and the load goes on; the result is the same.
+`db.bulk.status()` shows what a session holds as `heldBytes`.
 
 **Disk.** Rows wait in `bulk-load.tmp/` inside the database's directory, compressed
 as they will be stored. Have free, beside the final size of the load:

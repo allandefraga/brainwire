@@ -92,6 +92,7 @@ impl Run {
         Ok(Decoder {
             input: BufReader::with_capacity(BUFFER, File::open(&self.path).map_err(io)?),
             left: self.bytes,
+            next: None,
         })
     }
 }
@@ -147,7 +148,12 @@ impl Writer {
         self.out
             .write_all(&(self.buf.len() as u32).to_le_bytes())
             .and_then(|()| self.out.write_all(&self.buf))
-            .map_err(io)
+            .map_err(io)?;
+        // Nobody accounts for it, and the next record may be small.
+        if self.buf.capacity() > 8 * BUFFER {
+            self.buf = Vec::new();
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<Run, ExecError> {
@@ -160,16 +166,28 @@ impl Writer {
 pub(super) struct Decoder {
     input: BufReader<File>,
     left: u64,
+    next: Option<usize>,
 }
 
 impl Decoder {
+    /// How many bytes [`Self::next_record`] will allocate; 0 at the end.
+    pub fn next_bytes(&mut self) -> Result<usize, ExecError> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        if let Some(next) = self.next {
+            return Ok(next);
+        }
+        let mut len = [0u8; 4];
+        self.input.read_exact(&mut len).map_err(io)?;
+        Ok(*self.next.insert(u32::from_le_bytes(len) as usize))
+    }
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, ExecError> {
         if self.left == 0 {
             return Ok(None);
         }
-        let mut len = [0u8; 4];
-        self.input.read_exact(&mut len).map_err(io)?;
-        let mut record = vec![0u8; u32::from_le_bytes(len) as usize];
+        let mut record = vec![0u8; self.next_bytes()?];
+        self.next = None;
         self.input.read_exact(&mut record).map_err(io)?;
         self.left -= record.len() as u64 + 4;
         Ok(Some(record))

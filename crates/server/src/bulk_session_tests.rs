@@ -797,6 +797,63 @@ fn a_keyless_pair_sent_twice_without_the_flag_is_refused() {
     assert!(ok(&mut admin, "default", VISITS, &[]).is_empty());
 }
 
+/// Near the memory limit no call is admitted, so a session must give its rows back by itself; and
+/// a small container gets a small budget unless the call asks for one.
+#[test]
+fn a_session_writes_its_rows_to_disk_when_memory_is_short() {
+    const PEOPLE: i64 = 3000;
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    let long = "n".repeat(8 << 10);
+    let load = |e: &mut DbEngine, from: i64| {
+        for from in (from..from + PEOPLE / 2).step_by(500) {
+            let rows = (from..from + 500).map(|i| person(&format!("p{i}"), &long, i, None));
+            nodes(e, "default", &session, "Person", rows.collect());
+        }
+    };
+    load(&mut admin, 0);
+    let bulk = fx.dbs.bulk();
+    let full = bulk.held();
+    assert!(full.0 > super::WORTH_FLUSHING && full.1 == 1, "{full:?}");
+    // Read while another session starts, which keeps the map's lock.
+    {
+        let _starts = bulk.map();
+        assert_eq!(bulk.held(), full);
+    }
+    // A flush that panics does not end the relief for ever.
+    let relieving = &bulk.relieving;
+    relieving.store(true, std::sync::atomic::Ordering::Release);
+    let guard = super::Relieving(std::sync::Arc::clone(bulk));
+    let panics = std::thread::spawn(move || {
+        let _guard = guard;
+        panic!("a flush that fails");
+    });
+    assert!(panics.join().is_err());
+    assert!(!relieving.load(std::sync::atomic::Ordering::Acquire));
+    bulk.relieve();
+    let started = std::time::Instant::now();
+    while bulk.held().0 >= super::WORTH_FLUSHING {
+        assert!(started.elapsed().as_secs() < 60, "{:?}", bulk.held());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    load(&mut admin, PEOPLE / 2);
+    publish(&mut admin, "default", &session).unwrap();
+    let found = ok(
+        &mut admin,
+        "default",
+        "MATCH (p:Person) WHERE size(p.name) = 8192 RETURN count(p)",
+        &[],
+    );
+    assert_eq!(found, [[PackValue::Int(PEOPLE)]]);
+    assert_eq!(bulk.held(), (0, 0));
+
+    let container = |mib: u64| Some(mib << 20);
+    assert_eq!(super::default_budget(container(460)), (460 << 20) / 3);
+    assert_eq!(super::default_budget(container(3686)), 1 << 30);
+    assert_eq!(super::default_budget(None), 1 << 30);
+}
+
 /// Several connections feed one session with the least budget there is, far under its rows. A client that calls
 /// `db.bulk.begin` without YIELD learns that no size is too big for it.
 #[test]

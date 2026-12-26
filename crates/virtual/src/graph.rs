@@ -848,8 +848,11 @@ impl VirtualTxn {
             Some(rest) => (true, rest),
             None => (false, query),
         };
-        let parsed =
-            brainwire_cypher::parse(text).map_err(|e| VirtualError::Syntax(e.to_string()))?;
+        let parsed = budget.parse(text).map_err(|e| match e {
+            ExecError::Syntax(e) => VirtualError::Syntax(e.to_string()),
+            e => exec(e),
+        })?;
+        let parsed = &parsed.query;
         let clauses = || parsed.deep_clauses().into_iter();
         if clauses().any(is_fulltext) {
             return Err(VirtualError::FulltextUnavailable);

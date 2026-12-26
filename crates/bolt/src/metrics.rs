@@ -22,7 +22,21 @@ struct Counters {
     client_errors: AtomicU64,
     transient_errors: AtomicU64,
     database_errors: AtomicU64,
+    /// Refusals for want of memory, by [`REASONS`], and those of no known reason.
+    memory_refused: [AtomicU64; REASONS.len() + 1],
+    message_bytes: AtomicU64,
+    messages_waiting: AtomicU64,
 }
+
+/// Why memory was refused, as the error tells its client.
+pub const REASONS: [&str; 6] = [
+    "statement_limit",
+    "query_pool",
+    "process_limit",
+    "process_monitor",
+    "cgroup",
+    "ingress",
+];
 
 static COUNTERS: std::sync::LazyLock<Counters> = std::sync::LazyLock::new(Counters::default);
 
@@ -41,6 +55,12 @@ pub struct Snapshot {
     pub client_errors: u64,
     pub transient_errors: u64,
     pub database_errors: u64,
+    /// Refusals for want of memory, by [`REASONS`], and last those of no known reason.
+    pub memory_refused: [u64; REASONS.len() + 1],
+    /// Memory that messages of clients hold while they are read and run.
+    pub message_bytes: u64,
+    /// Messages that wait for such memory.
+    pub messages_waiting: u64,
 }
 
 pub fn snapshot() -> Snapshot {
@@ -55,6 +75,9 @@ pub fn snapshot() -> Snapshot {
         client_errors: c.client_errors.load(Relaxed),
         transient_errors: c.transient_errors.load(Relaxed),
         database_errors: c.database_errors.load(Relaxed),
+        memory_refused: std::array::from_fn(|i| c.memory_refused[i].load(Relaxed)),
+        message_bytes: c.message_bytes.load(Relaxed),
+        messages_waiting: c.messages_waiting.load(Relaxed),
     }
 }
 
@@ -218,6 +241,21 @@ pub(crate) fn failed(code: &str) {
         _ => &c.database_errors,
     }
     .fetch_add(1, Relaxed);
+}
+
+pub(crate) fn memory_refused(reason: &str) {
+    let known = REASONS.iter().position(|r| *r == reason);
+    COUNTERS.memory_refused[known.unwrap_or(REASONS.len())].fetch_add(1, Relaxed);
+}
+
+pub(crate) fn message_bytes(taken: usize, given_back: usize) {
+    COUNTERS.message_bytes.fetch_add(taken as u64, Relaxed);
+    COUNTERS.message_bytes.fetch_sub(given_back as u64, Relaxed);
+}
+
+pub(crate) fn messages_waiting(more: u64, fewer: u64) {
+    COUNTERS.messages_waiting.fetch_add(more, Relaxed);
+    COUNTERS.messages_waiting.fetch_sub(fewer, Relaxed);
 }
 
 #[cfg(test)]

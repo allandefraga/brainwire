@@ -111,41 +111,37 @@ pub(super) fn is_admin(access: &AccessContext) -> bool {
     }
 }
 
-/// Does `query` call `db.bulk.publish`? Publishing takes the database exclusively, so the
-/// engine ends the caller's transaction (which keeps the database open) before running it.
-pub(super) fn ends_transaction(query: &str) -> bool {
-    query.contains("db.bulk.publish")
-        && brainwire_cypher::parse(query).is_ok_and(|parsed| {
-            parsed
-                .clauses
-                .iter()
-                .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
-        })
+/// Whether `query` may call one of these procedures. Only gates the parse; the syntax tree
+/// decides.
+pub(super) fn may_call(query: &str) -> bool {
+    [
+        "dbms.vgraph.",
+        "db.hybrid.",
+        "dbms.housekeeping.",
+        "db.bulk.",
+    ]
+    .iter()
+    .any(|prefix| query.contains(prefix))
 }
 
-/// The procedure of these that `query` calls, its columns, and the parsed query.
-#[allow(clippy::type_complexity)]
+/// Does `parsed` call `db.bulk.publish`? Publishing takes the database exclusively, so the
+/// engine ends the caller's transaction (which keeps the database open) before running it.
+pub(super) fn ends_transaction(parsed: &brainwire_cypher::ast::Query) -> bool {
+    parsed
+        .clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
+}
+
+/// The procedure of these that `parsed` calls, and its columns.
 fn called(
-    query: &str,
-) -> Option<(
-    brainwire_cypher::ast::Query,
-    &'static str,
-    &'static [&'static str],
-)> {
-    // Only gates the parse; the syntax tree decides.
-    if !query.contains("dbms.vgraph.")
-        && !query.contains("db.hybrid.")
-        && !query.contains("dbms.housekeeping.")
-        && !query.contains("db.bulk.")
-    {
-        return None;
-    }
-    let parsed = brainwire_cypher::parse(query).ok()?;
+    parsed: &brainwire_cypher::ast::Query,
+) -> Option<(&'static str, &'static [&'static str])> {
     let mut clauses = parsed
         .clauses
         .iter()
         .chain(parsed.unions.iter().flat_map(|(_, part)| part));
-    let (name, columns) = clauses.find_map(|c| match c {
+    clauses.find_map(|c| match c {
         Clause::Call { name, .. } => PROCEDURES
             .iter()
             .chain(crate::housekeeping::PROCEDURES.iter())
@@ -153,8 +149,7 @@ fn called(
             .find(|(p, _)| p == name)
             .copied(),
         _ => None,
-    })?;
-    Some((parsed, name, columns))
+    })
 }
 
 fn observes(procedure: &str) -> bool {
@@ -163,16 +158,16 @@ fn observes(procedure: &str) -> bool {
         .any(|read| procedure.ends_with(read))
 }
 
-/// Does `query` call one of these procedures that changes something, at once and whatever
+/// Does `parsed` call one of these procedures that changes something, at once and whatever
 /// becomes of its transaction?
-pub(super) fn changes(query: &str) -> bool {
-    called(query).is_some_and(|(_, name, _)| !observes(name))
+pub(super) fn changes(parsed: &brainwire_cypher::ast::Query) -> bool {
+    called(parsed).is_some_and(|(name, _)| !observes(name))
 }
 
-/// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
+/// `None` when `parsed` calls none of these procedures; otherwise its result. `graph` is the
 /// session's database (`db.hybrid.*` act on it).
 pub(super) fn call(
-    query: &str,
+    parsed: &brainwire_cypher::ast::Query,
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
     // The transaction reads under visibility: it acts for a caller, never as an admin.
@@ -182,12 +177,12 @@ pub(super) fn call(
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
-    let (parsed, name, columns) = called(query)?;
+    let (name, columns) = called(parsed)?;
     if restricted {
         return Some(Err(forbidden()));
     }
     Some(run(
-        &parsed, name, columns, params, access, write, databases, graph,
+        parsed, name, columns, params, access, write, databases, graph,
     ))
 }
 

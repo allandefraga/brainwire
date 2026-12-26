@@ -15,7 +15,7 @@
 //! by `(`). A backtick-quoted identifier is never a keyword, whatever text it
 //! holds, so it gets its own token kind (`QuotedIdent`).
 
-use crate::parser::ParseError;
+use crate::parser::{ask, ParseError, Room};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tok {
@@ -75,25 +75,55 @@ pub(crate) struct Spanned {
 
 /// Scans `src` into a flat token stream, always ending with one `Tok::Eof`.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Spanned>, ParseError> {
+    tokenize_within(src, &mut |_, _| true)
+}
+
+/// [`tokenize`] that asks `room` before it takes memory; see `parser::parse_within`.
+pub(crate) fn tokenize_within(src: &str, room: Room<'_>) -> Result<Vec<Spanned>, ParseError> {
+    // Names and strings are copies of the text.
+    ask(room, src.len(), false, 0)?;
+    let mut out: Vec<Spanned> = Vec::new();
+    scan(src, |token| {
+        if out.len() == out.capacity() {
+            let more = out.capacity().max(64);
+            let bytes = more * std::mem::size_of::<Spanned>();
+            ask(room, bytes, false, token.start)?;
+            out.reserve_exact(more);
+        }
+        out.push(token);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Shows every token [`tokenize`] would give, without keeping them.
+pub(crate) fn each_token(src: &str, mut see: impl FnMut(&Tok)) -> Result<(), ParseError> {
+    scan(src, |token| {
+        see(&token.tok);
+        Ok(())
+    })
+}
+
+fn scan(
+    src: &str,
+    mut each: impl FnMut(Spanned) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
     let mut lx = Lexer {
         src,
         iter: src.char_indices().peekable(),
     };
-    let mut out = Vec::new();
     loop {
         lx.skip_trivia();
         let start = lx.offset();
         let Some((_, c)) = lx.peek() else {
-            out.push(Spanned {
+            return each(Spanned {
                 tok: Tok::Eof,
                 start,
                 end: start,
             });
-            break;
         };
-        out.push(lx.scan_token(c, start)?);
+        each(lx.scan_token(c, start)?)?;
     }
-    Ok(out)
 }
 
 struct Lexer<'a> {

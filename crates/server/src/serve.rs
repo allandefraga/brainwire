@@ -132,6 +132,9 @@ pub fn run(
         if let Err(e) = disk_reserve::keep(data_dir, free_bytes()) {
             eprintln!("warning: cannot keep the disk reserve: {e}");
         }
+        brainwire_cypher::limit_query_text(
+            usize::try_from(loaded.config.server.max_query_text.0).unwrap_or(usize::MAX),
+        );
         if loaded.config.server.query_spill_mib > 0 {
             brainwire_cypher::configure_spill(
                 loaded.config.server.data_dir.join(".spill").join("query"),
@@ -181,14 +184,15 @@ pub fn run(
                 let (cache, memtables) = databases.memory_usage();
                 let query = databases.query_pool().usage();
                 format!(
-                    "cache={cache} memtables={memtables} query_reserved={} query_rejections={} query_waits={} query_waits_refused={}",
-                    query.reserved_bytes, query.rejections, query.waits, query.waits_refused
+                    "cache={cache} memtables={memtables} bulk={} query_reserved={} query_rejections={} query_waits={} query_waits_refused={}",
+                    databases.bulk().held().0, query.reserved_bytes, query.rejections, query.waits, query.waits_refused
                 )
             }, |relieving| crate::memory_pressure::PressureGuard::shared().excess(relieving),
             move |excess| {
                 let Some(databases) = relieved.upgrade() else { return };
                 match excess {
                     Some(excess) => {
+                        databases.bulk().relieve();
                         let before = databases.resources().shed_bytes();
                         let shed = usize::try_from(excess).unwrap_or(usize::MAX);
                         let capacity = databases.resources().shed_cache(shed);

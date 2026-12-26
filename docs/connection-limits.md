@@ -26,6 +26,7 @@ A property can hold a text of 100 MB or more. Three settings bound it:
 | Setting | Why |
 | --- | --- |
 | `server.max_message`, `server.max_decoded_message` | The request that carries it (256 MiB each) |
+| `server.max_query_text` | The statement whose text is longer (16 MiB), or whose tree does not fit `memory.query` |
 | `memory.ingress` | Holds the request twice, as it arrived and decoded |
 | `memory.query` | One statement that writes or returns it needs several times its size |
 

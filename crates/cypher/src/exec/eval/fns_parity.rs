@@ -52,66 +52,69 @@ fn position(index: i64, len: usize, extra: i64) -> Option<usize> {
     (0..len + extra).contains(&at).then_some(at as usize)
 }
 
-/// Charge `bytes` of output before building it.
-fn admit(ctx: &Context<'_, '_>, bytes: usize) -> Result<(), ExecError> {
-    ctx.budget.charge(bytes)?;
-    ctx.budget.check_deadline()
-}
-
-fn json(v: &Val, out: &mut String, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
-    ctx.budget.tick()?;
+fn json(v: &Val, out: &mut Growing<'_, '_, '_>) -> Result<(), ExecError> {
+    out.ctx.budget.tick()?;
     match v {
-        Val::Null => out.push_str("null"),
-        Val::Bool(b) => out.push_str(&b.to_string()),
-        Val::Int(i) => out.push_str(&i.to_string()),
-        Val::Float(f) if f.is_finite() => out.push_str(&format!("{f}")),
-        Val::Float(_) => out.push_str("null"),
-        Val::Str(s) => json_string(s, out),
+        Val::Null => out.push("null")?,
+        Val::Bool(b) => out.push(if *b { "true" } else { "false" })?,
+        Val::Int(i) => out.push(&i.to_string())?,
+        Val::Float(f) if f.is_finite() => out.push(&f.to_string())?,
+        Val::Float(_) => out.push("null")?,
+        Val::Str(s) => json_string(s, out)?,
         Val::List(items) => {
-            out.push('[');
+            out.push("[")?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(",")?;
                 }
-                json(item, out, ctx)?;
+                json(item, out)?;
             }
-            out.push(']');
+            out.push("]")?;
         }
         Val::Map(map) => {
-            out.push('{');
+            out.push("{")?;
             for (i, (k, item)) in map.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.push(",")?;
                 }
-                json_string(k, out);
-                out.push(':');
-                json(item, out, ctx)?;
+                json_string(k, out)?;
+                out.push(":")?;
+                json(item, out)?;
             }
-            out.push('}');
+            out.push("}")?;
         }
-        Val::Temporal(t) => json_string(&t.to_string(), out),
+        Val::Temporal(t) => json_string(&t.to_string(), out)?,
         other => return Err(type_error("toJSON", other)),
     }
-    if out.len() > 64 << 20 {
+    if out.out.len() > 64 << 20 {
         return Err(semantic("toJSON output is too large"));
     }
     Ok(())
 }
 
-fn json_string(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+fn json_string(s: &str, out: &mut Growing<'_, '_, '_>) -> Result<(), ExecError> {
+    out.push("\"")?;
+    let mut plain = 0;
+    for (at, c) in s.char_indices() {
+        let code;
+        let escaped = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            c if (c as u32) < 0x20 => {
+                code = format!("\\u{:04x}", c as u32);
+                &code
+            }
+            _ => continue,
+        };
+        out.push(&s[plain..at])?;
+        out.push(escaped)?;
+        plain = at + c.len_utf8();
     }
-    out.push('"');
+    out.push(&s[plain..])?;
+    out.push("\"")
 }
 
 fn vector(v: &Val, what: &str) -> Result<Option<Vec<f64>>, ExecError> {
@@ -279,7 +282,7 @@ pub(super) fn call(
             (Val::Null, _) | (_, Val::Null) => Val::Null,
             (Val::Str(a), Val::Str(b)) => {
                 admit(ctx, a.len() + b.len())?;
-                Val::Str(format!("{a}{b}"))
+                Val::Str([a.as_str(), b].concat())
             }
             (Val::Str(_), other) | (other, _) => return Err(type_error("||", other)),
         },
@@ -293,21 +296,29 @@ pub(super) fn call(
                 Some(Val::Null) => return Ok(Val::Null),
                 Some(other) => return Err(type_error(name, other)),
             };
-            let mut out = String::new();
+            // Measured, admitted, then built at its exact size.
+            let mut bytes = 0usize;
             for (i, item) in items.iter().enumerate() {
                 ctx.budget.tick()?;
                 let Val::Str(s) = item else {
                     return Err(type_error(name, item));
                 };
-                if i > 0 {
-                    out.push_str(delimiter);
-                }
-                out.push_str(s);
-                if out.len() > (64 << 20) {
+                bytes += s.len() + if i > 0 { delimiter.len() } else { 0 };
+                if bytes > (64 << 20) {
                     return Err(semantic("string.join output is too large"));
                 }
             }
-            admit(ctx, out.len())?;
+            admit(ctx, bytes)?;
+            let mut out = String::with_capacity(bytes);
+            for (i, item) in items.iter().enumerate() {
+                ctx.budget.tick()?;
+                if i > 0 {
+                    out.push_str(delimiter);
+                }
+                if let Val::Str(s) = item {
+                    out.push_str(s);
+                }
+            }
             Val::Str(out)
         }
         "string.matchregex" => {
@@ -322,17 +333,19 @@ pub(super) fn call(
                 .group_len(regex_automata::PatternID::ZERO);
             let mut matches = vec![];
             for caps in regex.captures_iter(text) {
-                ctx.budget.tick()?;
-                let mut row = Vec::with_capacity(groups);
-                for g in 0..groups {
-                    row.push(match caps.get_group(g) {
-                        Some(span) => Val::Str(text[span.range()].to_string()),
-                        None => Val::Null,
-                    });
-                }
-                let row = Val::List(row);
-                ctx.budget.charge(row.bytes())?;
-                matches.push(row);
+                // Nested groups may each repeat the whole text.
+                let spans = || (0..groups).map(|g| caps.get_group(g));
+                let bytes = spans().flatten().map(|span| span.range().len());
+                ctx.budget.charge(
+                    bytes
+                        .sum::<usize>()
+                        .saturating_add((groups + 1) * std::mem::size_of::<Val>()),
+                )?;
+                let row = spans().map(|span| match span {
+                    Some(span) => Val::Str(text[span.range()].to_string()),
+                    None => Val::Null,
+                });
+                matches.push(Val::List(row.collect()));
             }
             ctx.budget.check_deadline()?;
             Val::List(matches)
@@ -347,32 +360,33 @@ pub(super) fn call(
             let (Some(text), Some(regex), Some(with)) = (text, regex, with) else {
                 return Ok(Val::Null);
             };
-            let mut out = String::new();
+            let mut out = Growing::new(ctx);
             let mut last = 0;
             for m in regex.find_iter(text) {
                 ctx.budget.tick()?;
-                ctx.budget.charge(m.start() - last + with.len() + 1)?;
-                out.push_str(&text[last..m.start()]);
-                out.push_str(with);
+                out.push(&text[last..m.start()])?;
+                out.push(with)?;
                 last = m.end();
             }
-            out.push_str(&text[last..]);
-            ctx.budget.charge(text.len())?;
+            out.push(&text[last..])?;
             ctx.budget.check_deadline()?;
-            Val::Str(out)
+            out.done()
         }
         "tostringlist" => match take(&mut args, 0) {
             Val::Null => Val::Null,
             Val::List(items) => Val::List(
                 items
-                    .iter()
+                    .into_iter()
                     .map(|v| match v {
-                        Val::Str(_) | Val::Int(_) | Val::Float(_) | Val::Bool(_) => {
-                            text(v).map(Val::Str)
+                        Val::Str(_) => Ok(v),
+                        Val::Int(_) | Val::Float(_) | Val::Bool(_) => {
+                            let v = Val::Str(text(&v)?);
+                            ctx.budget.charge(v.bytes())?;
+                            Ok(v)
                         }
                         _ => Ok(Val::Null),
                     })
-                    .collect::<Result<_, _>>()?,
+                    .collect::<Result<_, ExecError>>()?,
             ),
             other => return Err(type_error(name, &other)),
         },
@@ -381,15 +395,20 @@ pub(super) fn call(
             let Some(s) = str_arg(&args[0], name)? else {
                 return Ok(Val::Null);
             };
-            Val::Str(match args.get(1) {
-                None => s.trim().to_string(),
+            let kept = match args.get(1) {
+                None => s.trim(),
                 Some(Val::Null) => return Ok(Val::Null),
                 Some(Val::Str(chars)) => {
-                    let chars: HashSet<char> = chars.chars().collect();
-                    s.trim_matches(|c| chars.contains(&c)).to_string()
+                    // One by one: `collect` would make room for as many as the text is long.
+                    let mut set = HashSet::new();
+                    for c in chars.chars() {
+                        set.insert(c);
+                    }
+                    s.trim_matches(|c| set.contains(&c))
                 }
                 Some(other) => return Err(type_error(name, other)),
-            })
+            };
+            copy(kept, ctx)?
         }
         "char_length" | "character_length" => match str_arg(&args[0], name)? {
             None => Val::Null,
@@ -444,6 +463,9 @@ pub(super) fn call(
             let Some(ascending) = bool_arg(&args, 1, true, name)? else {
                 return Ok(Val::Null);
             };
+            // What a stable sort works in.
+            ctx.budget
+                .charge_work(items.len().saturating_mul(std::mem::size_of::<Val>()))?;
             ctx.budget.check_deadline()?;
             items.sort_by(|a, b| {
                 let o = sort_cmp(a, b);
@@ -461,6 +483,11 @@ pub(super) fn call(
                 return Ok(Val::Null);
             };
             // Sort positions by value, keep the first occurrence of each run of equals.
+            ctx.budget.charge_work(
+                items
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<usize>() + 1),
+            )?;
             let mut order: Vec<usize> = (0..items.len()).collect();
             ctx.budget.check_deadline()?;
             order.sort_by(|&a, &b| sort_cmp(&items[a], &items[b]).then(a.cmp(&b)));
@@ -540,6 +567,8 @@ pub(super) fn call(
             };
             if !duplicates {
                 admit(ctx, items.iter().chain(&new).map(Val::bytes).sum())?;
+                ctx.budget
+                    .charge_work(items.len().saturating_mul(std::mem::size_of::<Val>()))?;
                 let mut seen = HashSet::with_capacity(items.len());
                 for v in &items {
                     ctx.budget.tick()?;
@@ -556,6 +585,7 @@ pub(super) fn call(
                 new = fresh;
             }
             admit(ctx, new.iter().map(Val::bytes).sum())?;
+            items.reserve_exact(new.len());
             items.splice(at..at, new);
             Val::List(items)
         }
@@ -586,10 +616,9 @@ pub(super) fn call(
         },
         "randomuuid" => Val::Str(uuid::Uuid::new_v4().to_string()),
         "tojson" => {
-            let mut out = String::new();
-            json(&args[0], &mut out, ctx)?;
-            admit(ctx, out.len())?;
-            Val::Str(out)
+            let mut out = Growing::new(ctx);
+            json(&args[0], &mut out)?;
+            out.done()
         }
         "point" => {
             let Val::Map(m) = &args[0] else {

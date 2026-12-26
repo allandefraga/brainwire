@@ -24,6 +24,50 @@ std::thread_local! { static REGEX_COMPILATIONS: std::cell::Cell<usize> = const {
 
 mod fns_parity;
 
+/// Admits `bytes` of a value before any of it is allocated: every function and operator that
+/// builds something as large as the caller's data asks here first. [`call`] and [`arith`] end the
+/// admission with their scope and charge the finished value in its place, so `bytes` is what that
+/// value takes and never more.
+fn admit(ctx: &Context<'_, '_>, bytes: usize) -> Result<(), ExecError> {
+    ctx.budget.charge(bytes)?;
+    ctx.budget.check_deadline()
+}
+
+/// A copy of `s`, admitted first.
+fn copy(s: &str, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    admit(ctx, s.len())?;
+    Ok(Val::Str(s.to_owned()))
+}
+
+/// A text whose length is known only at its end. Its buffer is admitted each time before it
+/// grows, to at most twice the text.
+struct Growing<'t, 'c, 'b> {
+    out: String,
+    ctx: &'t Context<'c, 'b>,
+}
+impl<'t, 'c, 'b> Growing<'t, 'c, 'b> {
+    fn new(ctx: &'t Context<'c, 'b>) -> Self {
+        Self {
+            out: String::new(),
+            ctx,
+        }
+    }
+    fn push(&mut self, s: &str) -> Result<(), ExecError> {
+        let (length, capacity) = (self.out.len() + s.len(), self.out.capacity());
+        if length > capacity {
+            let grown = length.max(capacity.saturating_mul(2));
+            admit(self.ctx, grown - capacity)?;
+            self.out.reserve_exact(grown - self.out.len());
+        }
+        self.out.push_str(s);
+        Ok(())
+    }
+    fn done(mut self) -> Val {
+        self.out.shrink_to_fit();
+        Val::Str(self.out)
+    }
+}
+
 fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError> {
     compile_regex_mode(pattern, true)
 }
@@ -315,7 +359,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             return Ok(truth(cmp(&a, *op, &b)));
         }
         Expr::Chain(first, rest) => return chain(first, rest, row, ctx),
-        Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?)?,
+        Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?, ctx)?,
         Expr::Neg(a) => match eval(a, row, ctx)? {
             Val::Null => Val::Null,
             Val::Int(i) => Val::Int(
@@ -387,7 +431,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             let bound = |e: &Option<Box<Expr>>| -> Result<Option<Val>, ExecError> {
                 e.as_ref().map(|e| eval(e, row, ctx)).transpose()
             };
-            slice(base, bound(from)?, bound(to)?)?
+            slice(base, bound(from)?, bound(to)?, ctx)?
         }
         Expr::Case {
             operand,
@@ -858,30 +902,45 @@ fn round_number(x: f64, precision: u32) -> f64 {
     }
 }
 
-fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
+fn arith(a: Val, op: ArithOp, b: Val, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
     if a.is_null() || b.is_null() {
         return Ok(Val::Null);
     }
+    let _scope = ctx.budget.scope();
+    let joined = |mut a: String, b: &str| {
+        admit(ctx, a.len().saturating_add(b.len()))?;
+        a.reserve_exact(b.len());
+        a.push_str(b);
+        Ok::<_, ExecError>(Val::Str(a))
+    };
+    let slots = |n: usize| admit(ctx, n.saturating_mul(std::mem::size_of::<Val>()));
     let overflow = || ExecError::statement(ARITHMETIC, "integer overflow");
     Ok(match (op, a, b) {
         (ArithOp::Add, Val::List(mut a), Val::List(b)) => {
+            slots(a.len() + b.len())?;
+            a.reserve_exact(b.len());
             a.extend(b);
             Val::List(a)
         }
         (ArithOp::Add, Val::List(mut a), b) => {
+            slots(a.len() + 1)?;
+            a.reserve_exact(1);
             a.push(b);
             Val::List(a)
         }
         (ArithOp::Add, a, Val::List(b)) => {
-            let mut out = vec![a];
+            slots(b.len() + 1)?;
+            let mut out = Vec::with_capacity(b.len() + 1);
+            out.push(a);
             out.extend(b);
             Val::List(out)
         }
         (op, a, b) if matches!(a, Val::Temporal(_)) || matches!(b, Val::Temporal(_)) => {
             temporal::arith(&a, op, &b)?
         }
-        (ArithOp::Add, Val::Str(a), b) => Val::Str(a + &text(&b)?),
-        (ArithOp::Add, a, Val::Str(b)) => Val::Str(text(&a)? + &b),
+        (ArithOp::Add, Val::Str(a), Val::Str(b)) => joined(a, &b)?,
+        (ArithOp::Add, Val::Str(a), b) => joined(a, &text(&b)?)?,
+        (ArithOp::Add, a, Val::Str(b)) => joined(text(&a)?, &b)?,
         (op, Val::Int(a), Val::Int(b)) => match op {
             ArithOp::Add => Val::Int(a.checked_add(b).ok_or_else(overflow)?),
             ArithOp::Sub => Val::Int(a.checked_sub(b).ok_or_else(overflow)?),
@@ -1018,7 +1077,12 @@ fn index_value(base: Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, Exec
     })
 }
 
-fn slice(base: Val, from: Option<Val>, to: Option<Val>) -> Result<Val, ExecError> {
+fn slice(
+    base: Val,
+    from: Option<Val>,
+    to: Option<Val>,
+    ctx: &Context<'_, '_>,
+) -> Result<Val, ExecError> {
     let items = match base {
         Val::Null => return Ok(Val::Null),
         Val::List(items) => items,
@@ -1040,6 +1104,8 @@ fn slice(base: Val, from: Option<Val>, to: Option<Val>) -> Result<Val, ExecError
         vec![]
     } else {
         let count = (to - from) as usize;
+        let _scope = ctx.budget.scope();
+        admit(ctx, count.saturating_mul(std::mem::size_of::<Val>()))?;
         // Collect may reuse the entire input allocation for a tiny slice.
         let mut out = Vec::with_capacity(count);
         out.extend(items.into_iter().skip(from as usize).take(count));
@@ -1138,7 +1204,10 @@ fn call(name: &str, args: &[Expr], row: &[Val], ctx: &Context<'_, '_>) -> Result
         .iter()
         .map(|e| eval(e, row, ctx))
         .collect::<Result<Vec<_>, _>>()?;
-    let result = function(name, values, ctx)?;
+    let result = {
+        let _scope = ctx.budget.scope();
+        function(name, values, ctx)?
+    };
     ctx.budget.charge(result.bytes())?;
     Ok(result)
 }
@@ -1214,8 +1283,12 @@ fn split_parts<'a>(
     Ok(Val::List(output))
 }
 
+/// Where the character `n` of `s` begins; the end of `s` when it has no more than `n`.
+fn char_offset(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map_or(s.len(), |(at, _)| at)
+}
+
 fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
-    let first = || args.first().cloned().unwrap_or(Val::Null);
     let one = |args: &[Val]| arity(name, args, 1, 1);
     Ok(match name {
         "nullif" => {
@@ -1228,31 +1301,31 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "id" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Node(id) => Val::Int(graph::shown_id(ctx, id).0 as i64),
-                Val::Rel(rel) => Val::Int(graph::shown_rel(ctx, &rel)),
-                other => return Err(type_error("id", &other)),
+                Val::Node(id) => Val::Int(graph::shown_id(ctx, *id).0 as i64),
+                Val::Rel(rel) => Val::Int(graph::shown_rel(ctx, rel)),
+                other => return Err(type_error("id", other)),
             }
         }
         "elementid" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Node(id) if super::hybrid::is_virtual(id) => {
-                    Val::Str(super::hybrid::element_id(ctx, id)?)
+                Val::Node(id) if super::hybrid::is_virtual(*id) => {
+                    Val::Str(super::hybrid::element_id(ctx, *id)?)
                 }
-                Val::Rel(rel) if super::hybrid::is_virtual_rel(&rel) => {
-                    Val::Str(super::hybrid::rel_element_id(ctx, &rel)?)
+                Val::Rel(rel) if super::hybrid::is_virtual_rel(rel) => {
+                    Val::Str(super::hybrid::rel_element_id(ctx, rel)?)
                 }
-                Val::Node(id) => Val::Str(graph::shown_id(ctx, id).element_id()),
-                Val::Rel(rel) => Val::Str(graph::shown_rel_element(ctx, &rel)),
-                other => return Err(type_error("elementId", &other)),
+                Val::Node(id) => Val::Str(graph::shown_id(ctx, *id).element_id()),
+                Val::Rel(rel) => Val::Str(graph::shown_rel_element(ctx, rel)),
+                other => return Err(type_error("elementId", other)),
             }
         }
         "labels" => {
             one(&args)?;
-            match first() {
+            match args[0] {
                 Val::Null => Val::Null,
                 // The id alone gives the label; only a query that wrote can have deleted the node.
                 Val::Node(id)
@@ -1263,50 +1336,64 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     return Err(graph::deleted("node"));
                 }
                 Val::Node(id) => Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())]),
-                other => return Err(type_error("labels", &other)),
+                ref other => return Err(type_error("labels", other)),
             }
         }
         "type" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Rel(rel) => Val::Str(graph::type_of(ctx, &rel)?.to_string()),
-                other => return Err(type_error("type", &other)),
+                Val::Rel(rel) => Val::Str(graph::type_of(ctx, rel)?.to_string()),
+                other => return Err(type_error("type", other)),
             }
         }
         "properties" => {
             one(&args)?;
-            properties(&first(), ctx)?
+            match args.pop().unwrap() {
+                map @ Val::Map(_) => map,
+                base => properties(&base, ctx)?,
+            }
         }
         "keys" => {
             one(&args)?;
-            match properties(&first(), ctx)? {
+            let map = match args.pop().unwrap() {
+                map @ Val::Map(_) => map,
+                base => properties(&base, ctx)?,
+            };
+            match map {
                 Val::Map(map) => Val::List(map.into_keys().map(Val::Str).collect()),
                 _ => Val::Null,
             }
         }
         "startnode" | "endnode" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
                 Val::Rel(rel) => Val::Node(if name == "startnode" {
                     rel.source
                 } else {
                     rel.target
                 }),
-                other => return Err(type_error(name, &other)),
+                other => return Err(type_error(name, other)),
             }
         }
         "nodes" | "relationships" | "length" => {
             one(&args)?;
-            match first() {
+            let slots = |n: usize| admit(ctx, n.saturating_mul(std::mem::size_of::<Val>()));
+            match &args[0] {
                 Val::Null => Val::Null,
                 Val::Path(path) => match name {
-                    "nodes" => Val::List(path.nodes.iter().copied().map(Val::Node).collect()),
-                    "relationships" => Val::List(path.rels.iter().copied().map(Val::Rel).collect()),
+                    "nodes" => {
+                        slots(path.nodes.len())?;
+                        Val::List(path.nodes.iter().copied().map(Val::Node).collect())
+                    }
+                    "relationships" => {
+                        slots(path.rels.len())?;
+                        Val::List(path.rels.iter().copied().map(Val::Rel).collect())
+                    }
                     _ => Val::Int(path.rels.len() as i64),
                 },
-                other => return Err(type_error(name, &other)),
+                other => return Err(type_error(name, other)),
             }
         }
         "size" => {
@@ -1352,16 +1439,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "tostring" | "tostringornull" => {
             one(&args)?;
-            match first() {
+            match args.pop().unwrap() {
                 Val::Null => Val::Null,
                 Val::Temporal(t) => Val::Str(t.to_string()),
-                v @ (Val::Str(_) | Val::Int(_) | Val::Float(_) | Val::Bool(_)) => {
-                    Val::Str(text(&v)?)
-                }
-                other if name == "tostringornull" => {
-                    let _ = other;
-                    Val::Null
-                }
+                v @ Val::Str(_) => v,
+                v @ (Val::Int(_) | Val::Float(_) | Val::Bool(_)) => Val::Str(text(&v)?),
+                _ if name == "tostringornull" => Val::Null,
                 other => return Err(type_error("toString", &other)),
             }
         }
@@ -1395,14 +1478,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             let Some(s) = str_arg(&args[0], name)? else {
                 return Ok(Val::Null);
             };
-            Val::Str(
-                match name {
-                    "trim" => s.trim(),
-                    "ltrim" => s.trim_start(),
-                    _ => s.trim_end(),
-                }
-                .to_string(),
-            )
+            let kept = match name {
+                "trim" => s.trim(),
+                "ltrim" => s.trim_start(),
+                _ => s.trim_end(),
+            };
+            copy(kept, ctx)?
         }
         "replace" => {
             arity(name, &args, 3, 3)?;
@@ -1467,11 +1548,9 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     "substring bounds must be nonnegative",
                 ));
             }
-            let chars = s.chars().skip(start as usize);
-            Val::Str(match length {
-                Some(n) => chars.take(n as usize).collect(),
-                None => chars.collect(),
-            })
+            let s = &s[char_offset(s, start as usize)..];
+            let end = length.map_or(s.len(), |n| char_offset(s, n as usize));
+            copy(&s[..end], ctx)?
         }
         "left" | "right" => {
             arity(name, &args, 2, 2)?;
@@ -1486,11 +1565,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             }
             let count = s.chars().count();
             let n = (n as usize).min(count);
-            Val::Str(if name == "left" {
-                s.chars().take(n).collect()
+            let kept = if name == "left" {
+                &s[..char_offset(s, n)]
             } else {
-                s.chars().skip(count - n).collect()
-            })
+                &s[char_offset(s, count - n)..]
+            };
+            copy(kept, ctx)?
         }
         "split" => {
             arity(name, &args, 2, 2)?;
@@ -1513,7 +1593,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match args.pop().unwrap() {
                 Val::Null => Val::Null,
-                Val::Str(s) => Val::Str(s.chars().rev().collect()),
+                Val::Str(s) => {
+                    admit(ctx, s.len())?;
+                    let mut out = String::with_capacity(s.len());
+                    out.extend(s.chars().rev());
+                    Val::Str(out)
+                }
                 Val::List(mut items) => {
                     items.reverse();
                     Val::List(items)
@@ -1547,7 +1632,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "abs" | "ceil" | "floor" | "sqrt" | "sign" | "exp" | "log" | "log10" => {
             arity(name, &args, 1, 2)?;
-            match (name, first()) {
+            match (name, &args[0]) {
                 (_, Val::Null) => Val::Null,
                 ("abs", Val::Int(i)) => Val::Int(
                     i.checked_abs()
@@ -1555,8 +1640,8 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 ),
                 ("sign", Val::Int(i)) => Val::Int(i.signum()),
                 (_, v) => {
-                    let Some(x) = float(&v) else {
-                        return Err(type_error(name, &v));
+                    let Some(x) = float(v) else {
+                        return Err(type_error(name, v));
                     };
                     match name {
                         "abs" => Val::Float(x.abs()),
@@ -1584,7 +1669,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 Val::List(mut items) => match name {
                     "head" => items.into_iter().next().unwrap_or(Val::Null),
                     "last" => items.pop().unwrap_or(Val::Null),
-                    _ => Val::List(items.into_iter().skip(1).collect()),
+                    _ => {
+                        if !items.is_empty() {
+                            items.remove(0);
+                        }
+                        Val::List(items)
+                    }
                 },
                 other => return Err(type_error(name, &other)),
             }

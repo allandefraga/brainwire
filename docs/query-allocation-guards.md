@@ -143,9 +143,59 @@ transaction. Parsing, Bolt transport, a single storage operation, commit and
 long analytics/native calls are not preempted and can exceed the deadline.
 This is not hard cancellation or a total network request deadline.
 
+## Large values
+
+Functions, operators and aggregations that build something as large as the data (`string.join`,
+`toJSON`, `replace`, the regular expression functions, `+` and `||` on texts and lists, `split`,
+slices, `list.*`, `collect`, `min` and `max`) charge the value **before** they allocate it, and give
+back what they charged beyond it when they return. A statement that asks for more than its limit is
+refused with nothing built, so many of them at once cannot pass the memory of the container.
+
+A group that moves to disk because its list (or DISTINCT set) is long is written and read back in
+pieces of about 1 MiB, so there is never a second copy of it in memory. A single row or value is
+still written whole.
+
+## Long query texts
+
+A text becomes a tree of up to some 200 times its length, so the parser asks for its memory too, in
+the same `memory.query`, before it reads the tokens and before it builds the tree. The tree is held
+until the statement ends. A text of a few hundred words asks for nothing.
+
+| Text | Answer |
+| --- | --- |
+| Longer than `server.max_query_text` (16 MiB by default) | `Neo.ClientError.Statement.SyntaxError`: it never runs, so drivers do not repeat it |
+| Its tree does not fit the limit of one statement | `Neo.ClientError.Statement.MemoryLimitExceeded`, not repeated either |
+| It fits, but other statements hold the memory now | It waits, then `Neo.TransientError.General.MemoryPressure`, which drivers repeat |
+
+Send values as parameters (`UNWIND $rows AS row`), not as text: a parameter takes a fraction of the
+memory, and the plan is the same for every batch. A path written out with thousands of hops takes
+the square of its length.
+
+A text of more than 1 KB is weighed first, so one that can never fit is refused at once. **Whoever
+waits holds nothing**: a statement waits for the room of its text, and for its turn if it is known to
+be heavy, before the text is parsed. One that gives way to others lets go of its tree too, and is
+parsed again when its turn comes.
+
+```mermaid
+flowchart LR
+  A[Text arrives] --> B[Weigh it]
+  B --> C{Room for its tree,<br/>and a heavy slot if it needs one?}
+  C -- no --> W[Wait, holding nothing]
+  W --> C
+  C -- yes --> D[Parse and run]
+  D -- memory is short and nothing was sent --> E[Give everything back]
+  E --> W
+  D --> F[Answer]
+```
+
+The oldest goes first. While there is no room for it, younger ones that fit pass it: for the first
+seconds, and then by turns that double, so a very large text neither stops the others nor waits for
+ever. Together the trees take at most half of `memory.query`, so the statements have room to go on.
+The transaction timeout and a client that leaves end this wait like any other.
+
 ## Remaining boundaries
 
-Parser/transport allocations, allocator overhead, individual storage decoding,
+Transport allocations, allocator overhead, individual storage decoding,
 RocksDB commit internals and all final-response serialization are not fully
 reserved before allocation. One operation can overshoot before a check. Eager
 operators remain conservative rather than refunding every temporary allocation.

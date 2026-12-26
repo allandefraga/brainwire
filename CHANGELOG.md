@@ -53,6 +53,38 @@
   `server.max_connections`. The liveness probe of the Kubernetes manifests is now `handshake`,
   which needs no login: with `live`, a changed health credential restarted the server. See
   [connection limits](docs/connection-limits.md#health-probes-of-a-full-server).
+- **A function charges a large value before it builds it.** Texts, lists and JSON made by
+  functions, operators, regular expressions and aggregations now take their place in `memory.query`
+  first, so statements that ask for too much are refused with nothing allocated. No statement needs
+  a larger limit than before, except that `min` and `max` now count the value they hold, and
+  several (`string.join`, `toJSON`, `||`, the regular expression functions) need less. A
+  long `collect()` or DISTINCT set that spills goes to disk in pieces and not through a copy in memory.
+  See [large values](docs/query-allocation-guards.md#large-values).
+- **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
+  place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
+  (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
+  holding nothing, short queries go on, and the server stays up. **Upgrade note:** a text of
+  literal values may now meet the limit of one statement. With the defaults of a 512 MiB server
+  (`memory.query` of 128 MiB) the longest that run are `UNWIND [{id: …, name: …, city: …}, …]` of
+  1.8 MiB (39,000 rows), `IN [ids]` of 3.4 MiB (164,000 ids) and a list of one-digit numbers of
+  0.5 MiB (290,000); they grow with `memory.query`. Send longer lists as parameters. See
+  [long query texts](docs/query-allocation-guards.md#long-query-texts).
+- **Waiting messages no longer wait for each other.** When large messages held all of
+  `memory.ingress`, the youngest gave way only if no other message came after it. It now does at once.
+- **A bulk load fits its server.** Without `budgetBytes` a session takes a third of `memory.limit`, at
+  most 1 GiB (as before from 4 GiB of memory up), and when the server gets short of memory it writes
+  its rows to disk early instead of stalling. A load of 450 MB finishes in a container of 512 MiB with
+  the defaults, and stores the same content. See
+  [bulk load](docs/online-bulk-load.md#any-size-in-bounded-memory).
+- **Many long scans at once take little memory.** What they read ahead (2 MiB each) is now bounded for
+  all of them together, by an eighth of `memory.cache`; the scans beyond that read ahead less. See
+  [what a long scan reads ahead](docs/memory-defaults.md#what-a-long-scan-reads-ahead).
+- **Metrics tell who holds the memory.** `GET /metrics` has memory by holder and what nobody accounts
+  for, blocks found in the cache by kind, refusals by reason, bytes written to disk by sorts, bulk
+  loads, the allocator, the container and files that wait for compaction, with three alerts and six
+  panels. See [metrics](docs/metrics.md).
+- **An empty graph costs less memory.** The counters of RocksDB, 1.3 MB for each graph, are now one set
+  for the server. `blockCacheDataHits` and `blockCacheDataMisses` of `db.memory()` count all graphs.
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of

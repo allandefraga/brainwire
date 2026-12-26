@@ -294,6 +294,7 @@ impl Parser<'_> {
         kind: SubqueryKind,
         body: impl FnOnce(&mut Self) -> Result<Query, ParseError>,
     ) -> Result<ParsedExpr, ParseError> {
+        ask(self.room, PART_BYTES, true, start)?;
         let outside = std::mem::take(&mut self.deepest);
         let query = self.deeper(body)?;
         let inside = std::mem::replace(&mut self.deepest, outside);
