@@ -3,39 +3,10 @@
 use brainwire_core::value::Value;
 use brainwire_cypher::{ExecError, ExecutionLimits, QueryTransaction};
 use brainwire_store::db::{Database, Resources, StoreConfig};
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-struct Peak;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(bytes: usize) {
-    let live = LIVE.fetch_add(bytes, Relaxed) + bytes;
-    PEAK.fetch_max(live, Relaxed);
-}
-
-unsafe impl GlobalAlloc for Peak {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        grew(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
-        // Both copies may exist for a moment.
-        grew(new);
-        let moved = unsafe { System.realloc(ptr, layout, new) };
-        LIVE.fetch_sub(layout.size(), Relaxed);
-        moved
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Peak = Peak;
+mod peak;
+use peak::measured;
 
 /// The parameters `query` names: all that is sent is charged.
 fn named(params: &BTreeMap<String, Value>, query: &str) -> BTreeMap<String, Value> {
@@ -79,10 +50,7 @@ fn no_statement_holds_more_than_its_limit() {
         };
         let mut tx = QueryTransaction::begin_with_limits(&db, limits).unwrap();
         let params = named(&params, query);
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
-        let result = tx.run(query, &params).map(|result| result.rows.len());
-        (result, PEAK.load(Relaxed) - before)
+        measured(|| tx.run(query, &params).map(|result| result.rows.len()))
     };
     run("RETURN size($one)").0.unwrap();
     let mut wrong = Vec::new();
