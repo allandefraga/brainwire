@@ -101,7 +101,7 @@ impl Stand {
     /// they never wait for much longer than they had already.
     fn lets_pass(&self, grace: Duration) -> bool {
         let turns = self.since.elapsed().as_nanos() / grace.as_nanos().max(1);
-        (turns + 1).ilog2() % 2 == 0
+        (turns + 1).ilog2().is_multiple_of(2)
     }
 }
 /// Results of earlier RUNs that a transaction may hold while it waits for a slot: 1/1024 of the

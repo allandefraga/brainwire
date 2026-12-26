@@ -12,7 +12,11 @@
 - **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
   place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
   (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
-  or are refused, short queries go on, and the server stays up. See
+  holding nothing, short queries go on, and the server stays up. **Upgrade note:** a text of
+  literal values may now meet the limit of one statement. With the defaults of a 512 MiB server
+  (`memory.query` of 128 MiB) the longest that run are `UNWIND [{id: …, name: …, city: …}, …]` of
+  1.8 MiB (39,000 rows), `IN [ids]` of 3.4 MiB (164,000 ids) and a list of one-digit numbers of
+  0.5 MiB (290,000); they grow with `memory.query`. Send longer lists as parameters. See
   [long query texts](docs/query-allocation-guards.md#long-query-texts).
 - **Waiting messages no longer wait for each other.** When large messages held all of
   `memory.ingress`, the youngest gave way only if no other message came after it. It now does at once.
