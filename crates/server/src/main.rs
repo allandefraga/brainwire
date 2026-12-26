@@ -77,7 +77,7 @@ enum Commands {
         #[arg(long, conflicts_with = "cluster_config")]
         refuse_empty: bool,
     },
-    /// Look at an experimental standby.
+    /// Look at an experimental standby, or make it the primary.
     Standby {
         #[command(subcommand)]
         command: StandbyCommands,
@@ -212,6 +212,20 @@ enum StandbyCommands {
         config: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Make this standby the primary; its server must be stopped. Refuses while the old primary
+    /// answers, or when a copy cannot be served as it is.
+    Promote {
+        /// Config file of that server; otherwise uses ./brainwire.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Its standby configuration, of either role.
+        #[arg(long)]
+        standby_config: PathBuf,
+        /// Promote in spite of the problems found. The old primary has to be off: what it wrote
+        /// after the last copied position is lost.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -500,6 +514,28 @@ fn raise_open_files() -> u64 {
     getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
 }
 
+fn run_standby(command: StandbyCommands) -> Result<(), String> {
+    let load = |file: Option<PathBuf>| {
+        let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
+        let file = file.or_else(|| config::find_file(&cwd));
+        let loaded = config::load(file.as_deref(), &std::env::vars().collect());
+        Ok::<_, String>(loaded.map_err(|e| format!("config: {e}"))?.config)
+    };
+    match command {
+        StandbyCommands::Status { config, json } => {
+            standby::print_status(&load(config)?.server.data_dir, json)
+        }
+        StandbyCommands::Promote {
+            config,
+            standby_config,
+            force,
+        } => {
+            let pair = standby::StandbyConfig::load(&standby_config)?;
+            standby::promote(&load(config)?, &pair, force)
+        }
+    }
+}
+
 fn main() {
     // Before the first thread starts: the standard library reads it once.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
@@ -541,17 +577,7 @@ fn main() {
                 refuse_empty,
             )
         }
-        Commands::Standby {
-            command: StandbyCommands::Status { config, json },
-        } => {
-            let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"));
-            cwd.and_then(|cwd| {
-                let file = config.or_else(|| config::find_file(&cwd));
-                let loaded = config::load(file.as_deref(), &std::env::vars().collect())
-                    .map_err(|e| format!("config: {e}"))?;
-                standby::print_status(&loaded.config.server.data_dir, json)
-            })
-        }
+        Commands::Standby { command } => run_standby(command),
         Commands::Cluster {
             cluster_config,
             command,

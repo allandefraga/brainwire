@@ -134,23 +134,37 @@ impl Wire {
 struct Main {
     runtime: Runtime,
     databases: Arc<Databases>,
+    primary: Arc<Primary>,
 }
+
+/// Where nobody listens.
+const NOBODY: ([u8; 4], u16) = ([127, 0, 0, 1], 1);
 
 impl Main {
     fn start(dir: &Path) -> (Main, SocketAddr) {
+        Main::start_on(dir, "primary", NOBODY.into()).unwrap()
+    }
+
+    /// The primary on the directory `name`, whose other server is at `peer`.
+    fn start_on(dir: &Path, name: &str, peer: SocketAddr) -> Result<(Main, SocketAddr), String> {
         let runtime = runtime();
         let (listener, address) = listen(&runtime);
-        let config = configuration(dir, Role::Primary, address);
-        let server = server(&dir.join("primary"));
-        let instance = prepare(&server.server.data_dir, &config).unwrap();
+        let config = configuration(dir, Role::Primary, peer);
+        let server = server(&dir.join(name));
+        let pair = runtime.block_on(prepare(&server.server.data_dir, &config))?;
         let kept = Some((config.retention_secs, config.min_free.0));
         let databases = Arc::new(Databases::open_for_standby(&server, kept).unwrap());
         databases.start_index_workers();
-        let data_dir = &server.server.data_dir;
+        let place = (&*server.server.data_dir, server.server.auth_file.clone());
         let _in = runtime.enter();
-        Primary::start(&config, listener, &databases, data_dir, instance).unwrap();
+        let primary = Primary::start(&config, listener, &databases, place, pair).unwrap();
         drop(_in);
-        (Main { runtime, databases }, address)
+        let main = Main {
+            runtime,
+            databases,
+            primary,
+        };
+        Ok((main, address))
     }
 
     fn stop(self) {
@@ -181,6 +195,8 @@ struct Pair {
     peer: SocketAddr,
     wires: Runtime,
     checks: u32,
+    /// Of the standby; no copy arrives while it is out of reach.
+    min_free: ByteSize,
 }
 
 impl Pair {
@@ -197,6 +213,7 @@ impl Pair {
             peer,
             wires,
             checks: 0,
+            min_free: ByteSize(1),
         }
     }
 
@@ -204,6 +221,7 @@ impl Pair {
         let runtime = runtime();
         let config = StandbyConfig {
             check_mib_per_sec: self.checks,
+            min_free: self.min_free,
             ..configuration(self.dir.path(), Role::Standby, self.peer)
         };
         let resources = crate::databases::resources(&server(&self.copies())).unwrap();
@@ -631,7 +649,7 @@ fn a_standby_that_goes_silent_or_floods_costs_the_primary_no_commit() {
         *pair.wire.to.lock().unwrap(),
     );
     for _ in 0..40 {
-        let link = config.link().unwrap();
+        let link = config.link(FIRST_EPOCH).unwrap();
         flood.spawn(async move {
             loop {
                 if let Ok(mut connection) = link.call(RELEASE).await {
@@ -715,7 +733,7 @@ fn pretend<F: std::future::Future<Output = ()> + Send>(
     let (theirs, ours) = (runtime(), runtime());
     let (listener, address) = listen(&theirs);
     let config = configuration(dir.path(), Role::Standby, address);
-    let link = Arc::new(config.link().unwrap());
+    let link = Arc::new(config.link(FIRST_EPOCH).unwrap());
     let handle = move |mut connection: Connection| {
         let answer = answer.clone();
         async move {
@@ -730,6 +748,12 @@ fn pretend<F: std::future::Future<Output = ()> + Send>(
                     };
                     connection.say(&graphs).await.unwrap();
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                } else if let Ask::Definitions { have: digest } = ask {
+                    let same = definitions::Definitions {
+                        digest,
+                        ..Default::default()
+                    };
+                    connection.say(&Answer::Definitions(same)).await.unwrap();
                 } else {
                     return answer(ask, connection).await;
                 }
@@ -822,15 +846,19 @@ fn no_copy_is_made_or_received_on_a_nearly_full_disk() {
             ..configuration(dir.path(), of, address)
         };
         let theirs = dir.path().join("primary");
-        let instance = prepare(&theirs, &config(Role::Primary)).unwrap();
+        let nobody = StandbyConfig {
+            peer: SocketAddr::from(NOBODY).to_string(),
+            ..config(Role::Primary)
+        };
+        let pair = main.block_on(prepare(&theirs, &nobody)).unwrap();
         let databases = Arc::new(Databases::open_all(&server(&theirs)).unwrap());
         let _in = main.enter();
         Primary::start(
             &config(Role::Primary),
             listener,
             &databases,
-            &theirs,
-            instance,
+            (&*theirs, None),
+            pair,
         )
         .unwrap();
         drop(_in);
@@ -863,11 +891,12 @@ fn a_directory_keeps_its_role() {
     for refused in [
         Databases::open_all(&standalone).err(),
         Databases::open_existing(&standalone, "default").err(),
-        prepare(
-            &pair.copies(),
-            &configuration(pair.dir.path(), Role::Primary, pair.peer),
-        )
-        .err(),
+        pair.wires
+            .block_on(prepare(
+                &pair.copies(),
+                &configuration(pair.dir.path(), Role::Primary, pair.peer),
+            ))
+            .err(),
     ] {
         let why = refused.unwrap();
         assert!(why.contains("tandby"), "{why}");
@@ -885,12 +914,478 @@ fn a_directory_keeps_its_role() {
         let resources = crate::databases::resources(&server(data_dir)).unwrap();
         Standby::start(&config, data_dir, resources).err().unwrap()
     };
+    assert!(start(&pair.dir.path().join("primary")).contains("in use"));
+    pair.main.take().unwrap().stop();
     assert!(start(&pair.dir.path().join("primary")).contains("Primary"));
     let own = pair.dir.path().join("own");
     drop(Databases::open_all(&server(&own)).unwrap());
     assert!(start(&own).contains("graphs of its own"));
     assert!(!own.join(MARKER).exists());
     // Without the file the primary goes on alone.
-    pair.main.take().unwrap().stop();
     drop(Databases::open_all(&server(&pair.dir.path().join("primary"))).unwrap());
+}
+
+impl Pair {
+    /// `brainwire standby promote` on the copies.
+    fn promote(&self, force: bool) -> Result<(), String> {
+        let peer = *self.wire.to.lock().unwrap();
+        let pair = configuration(self.dir.path(), Role::Standby, peer);
+        promote(&server(&self.copies()), &pair, force)
+    }
+
+    fn marker(&self, side: &str) -> Marker {
+        read_marker(&self.dir.path().join(side)).unwrap().unwrap()
+    }
+
+    /// The primary is gone; the names of its graphs.
+    fn lose_primary(&mut self) -> Vec<String> {
+        let names = self.databases().names();
+        self.main.take().unwrap().stop();
+        names
+    }
+}
+
+fn value(databases: &Databases, name: &str, key: &str) -> Option<Value> {
+    use brainwire_store::graph::{get_node, nodes_of_type};
+    let database = databases.get(name).unwrap();
+    let ty = database
+        .catalog()
+        .unwrap()
+        .unwrap()
+        .node_type("P")
+        .unwrap()
+        .id;
+    let txn = database.begin();
+    let nodes = nodes_of_type(&txn, ty).unwrap();
+    let mut nodes = nodes
+        .into_iter()
+        .map(|id| get_node(&txn, id).unwrap().unwrap());
+    let row = nodes.find(|node| node.entity_id == key)?.row;
+    let numbers = row
+        .columns
+        .into_values()
+        .filter(|v| matches!(v, Value::Int(_)));
+    numbers.into_iter().next()
+}
+
+#[test]
+fn a_promoted_copy_takes_over_and_the_old_primary_stays_closed() {
+    let mut pair = Pair::new();
+    for name in ["a", "b"] {
+        pair.create(name);
+        write(&pair.databases().get(name).unwrap(), "x", 1, 100);
+    }
+    pair.start();
+    pair.caught_up();
+    let refused = |pair: &Pair, force: bool, why: &str| {
+        let said = pair.promote(force).unwrap_err();
+        assert!(said.contains(why), "{said}");
+        let marker = pair.marker("standby");
+        assert!(marker.role == Role::Standby && marker.epoch == 1);
+    };
+    // Not under a server that runs, whatever is asked for.
+    refused(&pair, true, "in use");
+    pair.stop();
+    // Not beside a primary that runs. Nothing changed: it follows on.
+    refused(&pair, false, "nothing was changed");
+    write(&pair.databases().get("a").unwrap(), "y", 2, 100);
+    pair.start();
+    pair.caught_up();
+    let seeds = pair.status().seeds;
+    assert_eq!(seeds, 0);
+    pair.stop();
+    let names = pair.lose_primary();
+    pair.promote(false).unwrap();
+    pair.promote(false).unwrap();
+    let marker = pair.marker("standby");
+    assert!(marker.role == Role::Primary && marker.epoch == 2);
+    assert_ne!(marker.instance, pair.marker("primary").instance);
+
+    // The promoted server, and a call from it that nobody answers.
+    let (main, address) = Main::start_on(pair.dir.path(), "standby", NOBODY.into()).unwrap();
+    assert_eq!(main.databases.names(), names);
+    assert_eq!(value(&main.databases, "a", "y"), Some(Value::Int(2)));
+    write(&main.databases.get("a").unwrap(), "z", 3, 100);
+    assert!(!pair.copies().join("a").join("standby.following").exists());
+    // The old primary comes back: it learns of it before it opens a graph, and for good.
+    for peer in [address, NOBODY.into()] {
+        let why = Main::start_on(pair.dir.path(), "primary", peer)
+            .err()
+            .unwrap();
+        assert!(why.contains("was promoted (epoch 2"), "{why}");
+    }
+    let old = pair.dir.path().join("primary");
+    let why = Databases::open_all(&server(&old)).err().unwrap();
+    assert!(why.contains("was replaced"), "{why}");
+    // Its copy of the old history is not followed on, an empty directory is.
+    std::fs::rename(&old, pair.dir.path().join("kept")).unwrap();
+    let follower = StandbyConfig {
+        check_mib_per_sec: 1024,
+        ..configuration(pair.dir.path(), Role::Standby, address)
+    };
+    let ours = runtime();
+    let follow = |data_dir: &Path| {
+        let resources = crate::databases::resources(&server(data_dir)).unwrap();
+        let _in = ours.enter();
+        Standby::start(&follower, data_dir, resources).unwrap()
+    };
+    let standby = follow(&old);
+    let until = Instant::now() + Duration::from_secs(60);
+    let level = |status: Status| {
+        status.epoch == 2
+            && status.checked_bytes > 0
+            && names.iter().all(|name| {
+                let latest = main.databases.get(name).unwrap().latest_sequence();
+                let graph = status.graphs.get(name);
+                graph.is_some_and(|g| g.sequence == latest && g.state == "following")
+            })
+    };
+    while !level(standby.shared.status()) {
+        let shown = describe(&standby.shared.status(), now_ms());
+        assert!(Instant::now() < until, "{shown}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ours.block_on(standby.stop()));
+    main.stop();
+    for name in names {
+        same(&pair.copies().join(&name), &old.join(&name));
+    }
+}
+
+#[test]
+fn a_copy_of_the_old_history_does_not_follow_the_promoted_server() {
+    let mut pair = Pair::new();
+    pair.start();
+    pair.caught_up();
+    pair.stop();
+    // The primary was itself promoted meanwhile, as far as this copy can tell.
+    pair.main.take().unwrap().stop();
+    let data = pair.dir.path().join("primary");
+    let marker = Marker {
+        epoch: 5,
+        ..pair.marker("primary")
+    };
+    write_marker(&data, &marker).unwrap();
+    let (main, address) = Main::start(pair.dir.path());
+    pair.main = Some(main);
+    *pair.wire.to.lock().unwrap() = address;
+    pair.start();
+    pair.wait("refused", |s| {
+        s.error
+            .as_ref()
+            .is_some_and(|e| e.contains("empty directory"))
+    });
+    assert_eq!(pair.marker("standby").epoch, 1);
+}
+
+#[test]
+fn a_running_primary_takes_no_commit_once_its_standby_was_promoted() {
+    let mut pair = Pair::new();
+    let (fence, peer) = Wire::start(&pair.wires, NOBODY.into());
+    pair.main.take().unwrap().stop();
+    let start = |pair: &Pair| Main::start_on(pair.dir.path(), "primary", peer).unwrap();
+    let (main, address) = start(&pair);
+    pair.main = Some(main);
+    *pair.wire.to.lock().unwrap() = address;
+    pair.create("a");
+    pair.start();
+    pair.caught_up();
+    pair.stop();
+    // Somebody insists, while the old primary runs.
+    assert!(pair.promote(false).is_err());
+    pair.promote(true).unwrap();
+    let (promoted, address) = Main::start_on(pair.dir.path(), "standby", address).unwrap();
+    // As long as they do not reach each other, both take commits.
+    write(&pair.databases().get("a").unwrap(), "lost", 1, 10);
+    write(&promoted.databases.get("a").unwrap(), "kept", 1, 10);
+    *fence.to.lock().unwrap() = address;
+    let main = pair.main.as_ref().unwrap();
+    let stopped = async {
+        let wait = stop_or_replaced(std::future::pending(), Some(main.primary.clone()));
+        tokio::time::timeout(Duration::from_secs(30), wait).await
+    };
+    pair.wires.block_on(stopped).expect("it stops");
+    let database = main.databases.get("a").unwrap();
+    let before = database.latest_sequence();
+    let mut txn = database.begin();
+    let catalog = database.catalog().unwrap().unwrap();
+    brainwire_store::graph::merge_node(&mut txn, &catalog, "P", "late", &BTreeMap::new()).unwrap();
+    let why = txn.commit().unwrap_err().to_string();
+    assert!(why.contains("was promoted"), "{why}");
+    assert_eq!(database.latest_sequence(), before);
+    drop(database);
+    assert_eq!(pair.marker("primary").fenced, Some(2));
+    // The new one goes on.
+    write(&promoted.databases.get("a").unwrap(), "more", 2, 10);
+    assert!(pair.marker("standby").fenced.is_none());
+
+    // The promotion was a mistake: the old primary can be taken back, by the same rules.
+    pair.main.take().unwrap().stop();
+    let old = server(&pair.dir.path().join("primary"));
+    let config = |peer| configuration(pair.dir.path(), Role::Primary, peer);
+    assert!(promote(&old, &config(address), false).is_err());
+    promoted.stop();
+    promote(&old, &config(address), false).unwrap();
+    assert!(pair.marker("primary").fenced.is_none() && pair.marker("primary").epoch == 3);
+    let (main, address) = start(&pair);
+    assert_eq!(value(&main.databases, "a", "lost"), Some(Value::Int(1)));
+    let why = Main::start_on(pair.dir.path(), "standby", address)
+        .err()
+        .unwrap();
+    assert!(why.contains("epoch 3"), "{why}");
+    main.stop();
+}
+
+#[test]
+fn a_later_epoch_of_another_pair_stops_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = runtime();
+    let (listener, address) = listen(&theirs);
+    let stranger = StandbyConfig {
+        cluster_id: "two".into(),
+        ..configuration(dir.path(), Role::Primary, NOBODY.into())
+    };
+    let link = Arc::new(stranger.link(9).unwrap());
+    let nothing = |_: Connection| async {};
+    theirs.spawn(link.serve(listener, RELEASE, nothing, |_: LinkError| {}));
+    let (main, _) = Main::start_on(dir.path(), "primary", address).unwrap();
+    let link = configuration(dir.path(), Role::Primary, address).link(FIRST_EPOCH);
+    let asked = primary::promoted(link.as_ref().unwrap());
+    let why = main.runtime.block_on(asked).unwrap_err();
+    assert!(why.unwrap().contains("not proven"));
+    // Nor does an empty standby join it.
+    let config = configuration(dir.path(), Role::Standby, address);
+    let copies = dir.path().join("standby");
+    let resources = crate::databases::resources(&server(&copies)).unwrap();
+    let _in = theirs.enter();
+    let standby = Standby::start(&config, &copies, resources).unwrap();
+    drop(_in);
+    hears(&standby, "wrong token or cluster ID");
+    assert_eq!(read_marker(&copies).unwrap().unwrap().epoch, FIRST_EPOCH);
+    assert!(theirs.block_on(standby.stop()));
+    main.stop();
+}
+
+#[test]
+fn a_copy_that_is_not_whole_is_never_served() {
+    let mut pair = Pair::new();
+    pair.checks = 1024;
+    for name in ["differs", "missing", "stale", "torn", "whole"] {
+        pair.create(name);
+        write(&pair.databases().get(name).unwrap(), "x", 1, 100);
+    }
+    pair.start();
+    pair.caught_up();
+    pair.stop();
+    {
+        // One sequence further, by another row than the primary's.
+        let database = pair.databases().get("differs").unwrap();
+        let before = database.latest_sequence();
+        write(&database, "x", 2, 100);
+        let path = pair.copies().join("differs");
+        let names = DB::list_cf(&Options::default(), &path).unwrap();
+        let db = DB::open_cf(&Options::default(), &path, names).unwrap();
+        for i in before..database.latest_sequence() {
+            db.put(format!("stray{i}"), b"").unwrap();
+        }
+    }
+    // As after a change that the log cannot carry.
+    let identity = pair.dir.path().join("primary/stale/standby.identity");
+    std::fs::remove_file(identity).unwrap();
+    pair.restart_primary();
+    std::fs::remove_dir_all(pair.copies().join("missing")).unwrap();
+    // No new copy arrives any more, so each trouble stays.
+    pair.min_free = ByteSize(1 << 60);
+    pair.start();
+    pair.wait("found", |s| {
+        s.mismatches == 1
+            && s.graphs["stale"].stale.is_some()
+            && s.graphs["differs"].stale.is_some()
+            && s.graphs["whole"].state == "following"
+            && s.graphs["missing"].state != "following"
+    });
+    std::thread::sleep(STATUS_EVERY * 2);
+    pair.stop();
+    pair.lose_primary();
+    std::fs::create_dir(pair.copies().join(".arriving-missing")).unwrap();
+    let current = pair.copies().join("torn").join("CURRENT");
+    std::fs::write(current, "MANIFEST-999999\n").unwrap();
+    // The text goes to the operator's terminal; what decides is in the list.
+    let mut problems = Vec::new();
+    promote::copies(&server(&pair.copies()), &mut problems).unwrap();
+    let said = problems.join("\n");
+    for name in ["differs", "torn"] {
+        assert!(
+            said.contains(&format!("graph {name} will not be served")),
+            "{said}"
+        );
+    }
+    assert!(
+        said.contains("graph missing was never copied whole"),
+        "{said}"
+    );
+    assert!(
+        said.contains("graph stale stays at an old moment"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("whole will") && !said.contains("graph whole"),
+        "{said}"
+    );
+    assert!(pair.promote(false).is_err());
+    assert!(pair.marker("standby").role == Role::Standby);
+    pair.promote(true).unwrap();
+    for _ in 0..2 {
+        let (main, _) = Main::start_on(pair.dir.path(), "standby", NOBODY.into()).unwrap();
+        assert_eq!(main.databases.names(), ["default", "stale", "whole"]);
+        assert_eq!(value(&main.databases, "stale", "x"), Some(Value::Int(1)));
+        assert!(!pair.copies().join(".arriving-missing").exists());
+        main.stop();
+    }
+}
+
+#[test]
+fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
+    use brainwire_virtual::{catalog, hybrid};
+    let mut pair = Pair::new();
+    let (theirs, ours) = (pair.dir.path().join("primary"), pair.copies());
+    let define = |name: &str, path: &str| {
+        let text = format!(
+            r#"{{"version":"1","source":{{"kind":"files","tables":{{"t":{{"path":"{path}","format":"parquet"}}}}}},
+               "nodes":[{{"label":"A","table":"t","key":["id"]}}]}}"#
+        );
+        let mapping = brainwire_virtual::mapping::VirtualMapping::from_json(&text).unwrap();
+        catalog::replace(&theirs, name, &mapping).unwrap();
+    };
+    define("kept", "/data/one.parquet");
+    define("changed", "/data/one.parquet");
+    define("dropped", "/data/one.parquet");
+    define("leaks", "/data/password=HUSH.parquet");
+    let link = r#"{"version":"1","attach":["kept"],"links":[{"type":"R","virtual":"kept","table":"t","key":["id"],
+        "source":{"label":"A","columns":["id"]},"target":{"label":"P","columns":["p"]}}]}"#;
+    let link = hybrid::HybridDefinition::from_json(link).unwrap();
+    hybrid::save(&theirs, "default", &link).unwrap();
+    let broken = catalog::definitions_dir(&theirs).join("broken.json");
+    std::fs::write(&broken, r#"{"password": "HUSH"}"#).unwrap();
+    pair.start();
+    pair.caught_up();
+    let copied = |pair: &Pair, name: &str| {
+        let theirs = catalog::read_raw(&pair.dir.path().join("primary"), name).ok();
+        let ours = catalog::read_raw(&pair.copies(), name).ok();
+        theirs.is_some() && ours == theirs
+    };
+    pair.wait("left out", |s| s.left_out.len() == 2);
+    for name in ["kept", "changed", "dropped"] {
+        assert!(copied(&pair, name), "{name}");
+    }
+    assert_eq!(hybrid::load(&ours, "default").unwrap(), Some(link));
+    let shown = describe(&pair.status(), now_ms());
+    assert!(
+        shown.contains("leaks is not copied: it seems to hold a credential"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("broken is not copied: it does not load"),
+        "{shown}"
+    );
+    // They follow, and the same after a restart; only what changed is written.
+    define("changed", "/data/two.parquet");
+    catalog::remove(&theirs, "dropped").unwrap();
+    hybrid::remove(&theirs, "default").unwrap();
+    std::fs::remove_file(&broken).unwrap();
+    pair.wait("followed", |s| {
+        s.left_out.len() == 1
+            && copied(&pair, "changed")
+            && !catalog::definitions_dir(&ours)
+                .join("dropped.json")
+                .exists()
+            && hybrid::load(&ours, "default").unwrap().is_none()
+    });
+    pair.stop();
+    let kept = catalog::definitions_dir(&ours).join("kept.json");
+    let written = std::fs::metadata(&kept).unwrap().modified().unwrap();
+    pair.start();
+    pair.wait("again", |s| s.connected && s.left_out.len() == 1);
+    std::thread::sleep(STATUS_EVERY * 2);
+    pair.stop();
+    assert_eq!(
+        std::fs::metadata(&kept).unwrap().modified().unwrap(),
+        written
+    );
+    // Nowhere on this side.
+    let mut left = vec![ours.clone()];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                left.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(!bytes.windows(4).any(|w| w == b"HUSH"), "{path:?}");
+            }
+        }
+    }
+    // Definitions are graphs of a server's own: no standby begins on them.
+    pair.lose_primary();
+    assert!(definitions::any(&ours).unwrap());
+    pair.promote(false).unwrap();
+}
+
+#[test]
+fn what_looks_like_a_credential_is_one() {
+    for text in [
+        "postgres:host=db password=x",
+        "postgres:host=db PASSWORD = 'x'",
+        "postgres://user:x@db/lake",
+        "s3://bucket/t?X-Amz-Signature=x",
+        "s3://bucket/t?X-Amz-Security-Token=x",
+        "https://account.blob.example/t?sv=1&sig=x",
+        "https://account.blob.example/t?sv=1&s%69g%3Dx",
+        "https://host/t?access_token=x",
+        "AccountKey=x;",
+        "AKIAABCDEFGHIJKLMNOP",
+        "secret: x",
+    ] {
+        assert!(definitions::secret(text), "{text}");
+    }
+    for text in [
+        "/data/tokens.parquet",
+        "password_hash",
+        "postgres:host=db dbname=lake user=reader",
+        "abfss://container@account.dfs.example/t",
+        "s3://bucket/passwords/2024/*.parquet",
+        "https://host/t.parquet",
+    ] {
+        assert!(!definitions::secret(text), "{text}");
+    }
+}
+
+#[test]
+fn another_access_policy_is_no_reason_to_serve() {
+    let mut pair = Pair::new();
+    pair.start();
+    pair.caught_up();
+    pair.wait("policy", |s| s.policy.as_deref() == Some(""));
+    std::thread::sleep(STATUS_EVERY * 2);
+    pair.stop();
+    pair.lose_primary();
+    let policy = pair.dir.path().join("policy.json");
+    let mut config = server(&pair.copies());
+    let hash = "0".repeat(64);
+    let text = format!(
+        r#"{{"principals":[{{"id":"a","token_sha256":"{hash}","graphs":{{"default":"read"}},"instance_admin":false}}]}}"#
+    );
+    std::fs::write(&policy, text).unwrap();
+    config.server.auth_file = Some(policy.clone());
+    let mut problems = Vec::new();
+    promote::copies(&config, &mut problems).unwrap();
+    assert!(
+        problems.len() == 1 && problems[0].contains("access policy"),
+        "{problems:?}"
+    );
+    // One that does not load is no policy at all.
+    std::fs::write(&policy, "{").unwrap();
+    let to = configuration(pair.dir.path(), Role::Standby, NOBODY.into());
+    assert!(promote(&config, &to, true).is_err());
+    assert!(pair.marker("standby").role == Role::Standby);
 }

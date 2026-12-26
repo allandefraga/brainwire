@@ -35,8 +35,15 @@ pub fn free_address() -> String {
 }
 
 pub fn command(dir: &Path, extra: &[(&str, &str)]) -> Command {
+    let mut c = command_of(dir, "serve", &[]);
+    c.envs(extra.iter().copied()).stdout(Stdio::null());
+    c
+}
+
+/// Any command with the configuration of that server.
+pub fn command_of(dir: &Path, name: &str, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_brainwire"));
-    c.current_dir(dir).arg("serve");
+    c.current_dir(dir).arg(name).args(args);
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("BRAINWIRE_")) {
         c.env_remove(key);
     }
@@ -47,15 +54,18 @@ pub fn command(dir: &Path, extra: &[(&str, &str)]) -> Command {
         .env("BRAINWIRE_MEMORY_MEMTABLES", "16MiB")
         .env("BRAINWIRE_MEMORY_QUERY", "16MiB")
         // A debug build on a busy machine: the time limit is not what these tests are about.
-        .env("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "300000")
-        .envs(extra.iter().copied())
-        .stdout(Stdio::null());
+        .env("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "300000");
     c
 }
 
 pub fn start(dir: &Path, extra: &[(&str, &str)]) -> Server {
+    start_with(dir, extra, &[])
+}
+
+pub fn start_with(dir: &Path, extra: &[(&str, &str)], args: &[&str]) -> Server {
     let address = free_address();
     let child = command(dir, extra)
+        .args(args)
         .env("BRAINWIRE_SERVER_LISTEN", &address)
         .stderr(std::fs::File::create(dir.join("server.log")).unwrap())
         .spawn()

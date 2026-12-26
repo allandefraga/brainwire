@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use brainwire_replication::link::{Connection, LinkError};
+use brainwire_replication::link::{Connection, LinkError, LinkSettings};
 use brainwire_replication::network::TransportError;
 use brainwire_store::standby::{Place, StandbyError};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
+use super::definitions::Definitions;
 use super::*;
 use crate::databases::Databases;
 
@@ -28,11 +29,22 @@ type Known = BTreeMap<String, Option<(String, u64)>>;
 pub(crate) struct Primary {
     databases: Weak<Databases>,
     data_dir: PathBuf,
-    instance: String,
+    policy: Option<PathBuf>,
+    pair: Pair,
     min_free: u64,
     seeds: Semaphore,
     status: Mutex<Status>,
     complained: Mutex<Option<Instant>>,
+    /// The other server was promoted: this one stops.
+    replaced: tokio::sync::watch::Sender<bool>,
+}
+
+/// What [`prepare`] found: which directory this is, and the way to the other server.
+pub(crate) struct Pair {
+    instance: String,
+    link: Arc<LinkSettings>,
+    epoch: u64,
+    _held: std::fs::File,
 }
 
 /// What a failed answer means for the connection.
@@ -70,12 +82,71 @@ impl Drop for Remove {
     }
 }
 
-/// Before the graphs open: what this directory is.
-pub(crate) fn prepare(data_dir: &Path, config: &StandbyConfig) -> Result<String, String> {
+/// Before the graphs open: what this directory is, and whether the other server took its place.
+/// A server that does not answer is no reason to wait for: that is how a standby looks, too.
+pub(crate) async fn prepare(data_dir: &Path, config: &StandbyConfig) -> Result<Pair, String> {
+    let held = hold(data_dir)?;
     let marker = claim_directory(data_dir, config)?;
-    marker
-        .instance
-        .ok_or("the primary's directory has no instance".into())
+    let missing = "the primary's directory has no instance";
+    let pair = Pair {
+        instance: marker.instance.ok_or(missing)?,
+        link: Arc::new(config.link(marker.epoch)?),
+        epoch: marker.epoch,
+        _held: held,
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(3), promoted(&pair.link)).await;
+    if let Ok(Ok(epoch)) = asked {
+        fence(data_dir, epoch)?;
+        refuse_standby_directory(data_dir)?;
+    }
+    Ok(pair)
+}
+
+/// The epoch of the other server if it was promoted; else what it answers, `None` for nothing.
+pub(super) async fn promoted(link: &LinkSettings) -> Result<u64, Option<String>> {
+    Err(Some(match link.call(RELEASE).await {
+        // A standby does not listen, and a machine that is gone does not either.
+        Err(LinkError::Transport(TransportError::Unreachable | TransportError::Timeout)) => {
+            return Err(None)
+        }
+        Err(LinkError::Epoch { theirs, ours }) if theirs > ours => {
+            match link.call_at(theirs, RELEASE).await {
+                Ok(_) => return Ok(theirs),
+                Err(e) => format!("the server at `peer` is at epoch {theirs}, and not proven to be the other one of this pair: {e}"),
+            }
+        }
+        Err(LinkError::Epoch { theirs, .. }) => format!(
+            "the server that this one replaced still runs, at epoch {theirs}. Stop it: what it \
+             writes is lost"
+        ),
+        Err(e) => format!("cannot ask whether the other server was promoted: {e}"),
+        Ok(_) => "the server at `peer` is a primary too, at the same epoch: is `peer` the address \
+                  of this one?"
+            .into(),
+    }))
+}
+
+/// Note for good that the standby was promoted, at the epoch it has now.
+fn fence(data_dir: &Path, epoch: u64) -> Result<(), String> {
+    let marker = read_marker(data_dir)?.ok_or("the marker of the primary is gone")?;
+    let fenced = Some(epoch);
+    write_marker(data_dir, &Marker { fenced, ..marker })
+}
+
+/// `stop`, or that the standby was promoted.
+pub(crate) async fn stop_or_replaced(
+    stop: impl std::future::Future<Output = ()>,
+    primary: Option<Arc<Primary>>,
+) {
+    let Some(primary) = primary else {
+        return stop.await;
+    };
+    let mut replaced = primary.replaced.subscribe();
+    drop(primary);
+    tokio::select! {
+        () = stop => {}
+        Ok(_) = replaced.wait_for(|replaced| *replaced) => {}
+    }
 }
 
 impl Primary {
@@ -83,22 +154,25 @@ impl Primary {
         config: &StandbyConfig,
         listener: TcpListener,
         databases: &Arc<Databases>,
-        data_dir: &Path,
-        instance: String,
+        (data_dir, policy): (&Path, Option<PathBuf>),
+        pair: Pair,
     ) -> Result<Arc<Self>, String> {
-        let link = Arc::new(config.link()?);
+        let link = pair.link.clone();
         let primary = Arc::new(Primary {
             databases: Arc::downgrade(databases),
             data_dir: data_dir.to_owned(),
-            instance,
+            policy,
             min_free: config.min_free.0,
             seeds: Semaphore::new(SEEDS),
             status: Mutex::new(Status {
                 role: Some(Role::Primary),
                 release: RELEASE.into(),
+                epoch: pair.epoch,
                 ..Status::default()
             }),
+            pair,
             complained: Mutex::default(),
+            replaced: tokio::sync::watch::channel(false).0,
         });
         let this = primary.clone();
         let handle = move |connection| this.clone().answer(connection);
@@ -118,7 +192,42 @@ impl Primary {
                 tokio::time::sleep(STATUS_EVERY).await;
             }
         });
+        tokio::spawn(primary.clone().look_for_promotion());
         Ok(primary)
+    }
+
+    /// Protects only while the two servers reach each other: one that is cut off goes on.
+    async fn look_for_promotion(self: Arc<Self>) {
+        let mut said = String::new();
+        loop {
+            tokio::time::sleep(FENCE_EVERY).await;
+            let trouble = match promoted(&self.pair.link).await {
+                Ok(epoch) => return self.replaced(epoch).await,
+                Err(trouble) => trouble.unwrap_or_default(),
+            };
+            if trouble != said && !trouble.is_empty() {
+                eprintln!("warning: standby: {trouble}");
+            }
+            said = trouble;
+        }
+    }
+
+    async fn replaced(&self, epoch: u64) {
+        if let Some(databases) = self.databases.upgrade() {
+            databases.resources().refuse_commits();
+        }
+        eprintln!(
+            "standby: the other server was promoted (epoch {epoch}, this one is at {}). This one \
+             takes no more commits and stops",
+            self.pair.epoch
+        );
+        let data_dir = self.data_dir.clone();
+        let written = tokio::task::spawn_blocking(move || fence(&data_dir, epoch)).await;
+        if let Ok(Err(e)) = written {
+            // The next start asks again before it opens a graph.
+            eprintln!("error: standby: {e}");
+        }
+        self.replaced.send_replace(true);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Status> {
@@ -171,6 +280,7 @@ impl Primary {
                 } => self.pull(&mut connection, &graph, identity, after).await,
                 Ask::Seed { graph } => self.seed(&mut connection, &graph).await,
                 Ask::Check { graph, from } => self.check(&mut connection, &graph, from).await,
+                Ask::Definitions { have } => self.definitions(&mut connection, have).await,
             };
             let ended = match answered {
                 Ok(()) => continue,
@@ -263,7 +373,7 @@ impl Primary {
             let nothing = before.is_some() && changed.is_empty() && gone.is_empty();
             if !nothing || started.elapsed() >= WATCH {
                 let answer = Answer::Graphs {
-                    instance: self.instance.clone(),
+                    instance: self.pair.instance.clone(),
                     complete: before.is_none(),
                     changed,
                     gone,
@@ -272,6 +382,24 @@ impl Primary {
             }
             tokio::time::sleep(LOOK).await;
         }
+    }
+
+    async fn definitions(&self, connection: &mut Connection, have: String) -> Result<(), Failure> {
+        let (data_dir, policy) = (self.data_dir.clone(), self.policy.clone());
+        let read =
+            tokio::task::spawn_blocking(move || Definitions::read(&data_dir, policy.as_deref()));
+        let mut all = connection
+            .while_working(read)
+            .await?
+            .map_err(later)?
+            .map_err(later)?;
+        if all.digest == have {
+            all = Definitions {
+                digest: have,
+                ..Definitions::default()
+            };
+        }
+        Ok(connection.say(&Answer::Definitions(all)).await?)
     }
 
     async fn pull(

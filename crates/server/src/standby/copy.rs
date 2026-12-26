@@ -22,8 +22,8 @@ const RETRY_LAST: Duration = Duration::from_secs(30);
 /// Graphs that ask at once, each for a page, and graphs copied at once.
 const PULLS: usize = 8;
 const SEEDS: usize = 2;
-/// Begins the directory name of a copy that is still arriving.
-const ARRIVING: &str = ".arriving-";
+/// How often the definitions of virtual graphs are compared.
+const DEFINITIONS_EVERY: Duration = Duration::from_secs(5);
 /// Sequences the primary was seen at that a copy did not reach yet. ponytail: when there are
 /// more, every second one goes, and the lag of that graph gets coarser.
 const SEEN: usize = 256;
@@ -51,6 +51,8 @@ pub(crate) struct Shared {
     /// One for each open copy, to wait for at the end.
     open: Arc<()>,
     spawn: tokio::sync::mpsc::UnboundedSender<(String, Arc<Graph>)>,
+    /// Neither a second server nor a promotion uses the directory meanwhile.
+    _held: std::fs::File,
 }
 
 /// What the primary says of a graph.
@@ -93,6 +95,7 @@ impl State {
 
     fn follows(&mut self) {
         self.shown.state = "following".into();
+        self.shown.stale = None;
         self.shown.error = None;
     }
 
@@ -197,8 +200,34 @@ fn number(release: &str) -> Option<[u64; 3]> {
 }
 
 impl Shared {
+    /// Whether this copy may follow a primary at a later epoch: only while it holds nothing yet.
+    fn join(&self, epoch: u64) -> Result<(), Trouble> {
+        let mut marker = lock(&self.marker);
+        if marker.instance.is_some() || !lock(&self.graphs).is_empty() {
+            return Err(later(format!(
+                "the primary was promoted (epoch {epoch}, this copy is at {}): its history is \
+                 another one. Start this standby with an empty directory",
+                marker.epoch
+            )));
+        }
+        let before = std::mem::replace(&mut marker.epoch, epoch);
+        write_marker(&self.data_dir, &marker).map_err(|e| {
+            marker.epoch = before;
+            Trouble::Later(e)
+        })?;
+        self.link.join(epoch);
+        Ok(())
+    }
+
     async fn call(&self) -> Result<Connection, Trouble> {
-        let connection = self.link.call(RELEASE).await?;
+        let connection = match self.link.call(RELEASE).await {
+            Err(LinkError::Epoch { theirs, ours }) if theirs > ours => {
+                let connection = self.link.call_at(theirs, RELEASE).await?;
+                self.join(theirs)?;
+                connection
+            }
+            connection => connection?,
+        };
         // A newer primary may write what this release cannot read.
         if number(&connection.release).is_none_or(|theirs| Some(theirs) > number(RELEASE)) {
             return Err(later(format!(
@@ -232,6 +261,7 @@ impl Shared {
         let mut status = lock(&self.status).clone();
         status.written_ms = now_ms();
         status.connected = *self.connected.borrow();
+        status.epoch = lock(&self.marker).epoch;
         status.checked_bytes = self.checked_bytes.load(Relaxed);
         let graphs = lock(&self.graphs);
         let shown = |(name, graph): (&String, &Arc<Graph>)| {
@@ -286,7 +316,13 @@ impl Shared {
         lock(&self.status)
             .peer_release
             .clone_from(&connection.release);
+        let (mut have, mut compared) = (String::new(), None::<Instant>);
         loop {
+            // After `know`: definitions of another primary's directory change nothing here.
+            if compared.is_some_and(|at| at.elapsed() >= DEFINITIONS_EVERY) {
+                have = self.definitions(&mut connection, have).await?;
+                compared = Some(Instant::now());
+            }
             let asked = now_ms();
             connection.say(&Ask::Watch).await?;
             let answer = connection.hear(MAX_ANSWER).await?;
@@ -309,6 +345,10 @@ impl Shared {
                 return Err(NONSENSE);
             }
             self.know(&instance)?;
+            if compared.is_none() {
+                have = self.definitions(&mut connection, have).await?;
+                compared = Some(Instant::now());
+            }
             for name in changed.keys() {
                 self.graph(name, GraphStatus::default());
             }
@@ -344,6 +384,53 @@ impl Shared {
             *retry = RETRY_FIRST;
             if !self.connected.send_replace(true) {
                 eprintln!("standby: connected, release {}", connection.release);
+            }
+        }
+    }
+
+    /// Take over the primary's definitions of virtual graphs if they are not those of the digest
+    /// `have`; the digest of what is here now.
+    async fn definitions(
+        &self,
+        connection: &mut Connection,
+        have: String,
+    ) -> Result<String, Trouble> {
+        let ask = Ask::Definitions { have: have.clone() };
+        connection.say(&ask).await?;
+        let mut all = match connection.hear(MAX_ANSWER).await? {
+            Answer::Definitions(all) => all,
+            // The graphs go on without them.
+            Answer::Unavailable(why) => {
+                lock(&self.status).left_out = [("(all of them)".to_owned(), why)].into();
+                return Ok(String::new());
+            }
+            _ => return Err(NONSENSE),
+        };
+        if all.digest == have {
+            return Ok(have);
+        }
+        let mut names = all.virtuals.keys().chain(all.hybrids.keys());
+        if !names.all(|name| crate::databases::valid_name(name)) {
+            return Err(NONSENSE);
+        }
+        let data_dir = self.data_dir.clone();
+        let written = spawn_blocking(move || all.write(&data_dir).map(|()| all)).await;
+        let mut status = lock(&self.status);
+        match written.map_err(later)? {
+            Ok(all) => {
+                if status.left_out != all.left_out {
+                    for (name, why) in &all.left_out {
+                        eprintln!("standby: definition of virtual graph {name} not copied: {why}");
+                    }
+                }
+                status.left_out = all.left_out;
+                status.policy = all.policy;
+                Ok(all.digest)
+            }
+            Err(why) => {
+                eprintln!("standby: definitions of virtual graphs: {why}");
+                status.left_out = [("(all of them)".to_owned(), why)].into();
+                Ok(String::new())
             }
         }
     }
@@ -483,7 +570,9 @@ impl Shared {
         };
         spawn_blocking(install).await.map_err(later)??;
         lock(&self.status).seeds += 1;
-        lock(&graph.state).equal_at = None;
+        let mut state = lock(&graph.state);
+        state.equal_at = None;
+        state.shown.stale = None;
         Ok(())
     }
 
@@ -556,8 +645,16 @@ impl Shared {
             check.1 = sequence;
         }
         let from = check.0.clone();
-        let agrees = on(held, move |follower| follower.agrees(&from, &checked)).await?;
-        if !agrees {
+        let agrees = on(held, move |follower| {
+            let agrees = follower.agrees(&from, &checked)?;
+            if !agrees {
+                follower.distrust()?;
+            }
+            Ok(agrees)
+        });
+        if !agrees.await? {
+            // Nothing more is written to it, also when the new copy has to wait.
+            *held = None;
             lock(&self.status).mismatches += 1;
             let family = &check.0 .0;
             eprintln!("standby: DIFFERENCE: graph {name} at sequence {sequence}, from family {family:?}: the copy does not hold what the primary holds. Copying it again; check both disks");
@@ -644,6 +741,9 @@ impl Shared {
             }
             let mut done = self.step(&name, &graph, &mut held, &mut check).await;
             if let Err(Trouble::SeedAgain(why)) = &done {
+                if self.data_dir.join(&name).symlink_metadata().is_ok() {
+                    lock(&graph.state).shown.stale = Some(why.clone());
+                }
                 // One that is told so again and again must not copy without a pause.
                 let pause = seeded.map_or(Duration::ZERO, |at| {
                     (RETRY_LAST / 3).saturating_sub(at.elapsed())
@@ -742,8 +842,9 @@ impl Standby {
         data_dir: &Path,
         resources: Resources,
     ) -> Result<Self, String> {
-        let link = config.link()?;
+        let held = hold(data_dir)?;
         let marker = claim_directory(data_dir, config)?;
+        let link = config.link(marker.epoch)?;
         let mut copies = Vec::new();
         for entry in std::fs::read_dir(data_dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -771,11 +872,14 @@ impl Standby {
                 role: Some(Role::Standby),
                 release: RELEASE.into(),
                 contact_ms: before.contact_ms,
+                left_out: before.left_out,
+                policy: before.policy,
                 ..Status::default()
             }),
             checked_bytes: AtomicU64::new(0),
             open: Arc::new(()),
             spawn,
+            _held: held,
         });
         for name in copies {
             // How old it is counts from before this start.

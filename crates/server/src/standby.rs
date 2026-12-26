@@ -2,7 +2,9 @@
 //! this one (experimental, docs/standby.md). Off unless the file is given.
 
 mod copy;
+mod definitions;
 mod primary;
+mod promote;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,17 +19,22 @@ use crate::cluster::TlsConfig;
 use crate::size::ByteSize;
 
 pub(crate) use copy::Standby;
-pub(crate) use primary::{prepare, Primary};
+pub(crate) use primary::{prepare, stop_or_replaced, Primary};
+pub(crate) use promote::promote;
 
 pub(crate) const RELEASE: &str = env!("CARGO_PKG_VERSION");
 /// Which side of which pair a data directory belongs to.
 const MARKER: &str = ".brainwire-standby.json";
+/// Begins the directory name of a copy that is still arriving.
+pub(crate) const ARRIVING: &str = ".arriving-";
 /// Checkpoints on their way to the standby: hard links, cleaned at each start.
 pub(crate) const SEEDS_DIR: &str = ".standby-seeds";
 const STATUS: &str = ".standby-status.json";
 const STATUS_EVERY: Duration = Duration::from_secs(2);
-/// Until there is a promotion, both sides are always at the first epoch.
-const EPOCH: u64 = 1;
+/// A new pair begins here; each promotion adds one (promote.rs).
+const FIRST_EPOCH: u64 = 1;
+/// How often the primary asks the other server whether it was promoted.
+const FENCE_EVERY: Duration = Duration::from_secs(5);
 /// Log records in one answer, and rows in one content check.
 const PAGE: usize = 4 << 20;
 /// A commit larger than this does not go over the link: the graph is copied again.
@@ -94,24 +101,24 @@ impl StandbyConfig {
                     .into(),
             );
         }
-        config.link()?;
+        config.link(FIRST_EPOCH)?;
         Ok(config)
     }
 
-    fn link(&self) -> Result<LinkSettings, String> {
+    fn link(&self, epoch: u64) -> Result<LinkSettings, String> {
         let tls = self.tls.as_ref().map(|tls| TlsFiles {
             cert: tls.cert.clone(),
             key: tls.key.clone(),
             ca: tls.ca.clone(),
         });
         let id = self.cluster_id.clone();
-        LinkSettings::load(id, &self.peer, &self.token_file, tls.as_ref(), EPOCH)
+        LinkSettings::load(id, &self.peer, &self.token_file, tls.as_ref(), epoch)
             .map_err(|e| format!("standby configuration: {e}"))
     }
 }
 
 #[derive(Serialize, Deserialize)]
-struct Marker {
+pub(crate) struct Marker {
     version: u8,
     role: Role,
     cluster_id: String,
@@ -119,6 +126,24 @@ struct Marker {
     /// Made with the primary's data directory. A standby keeps to the first one it met, so an
     /// empty disk under the primary's name takes no copy away.
     instance: Option<String>,
+    /// On a primary: the later epoch its standby was seen at. It serves no more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fenced: Option<u64>,
+}
+
+impl Marker {
+    fn refuse_fenced(&self, data_dir: &Path) -> Result<(), String> {
+        let Some(epoch) = self.fenced else {
+            return Ok(());
+        };
+        Err(format!(
+            "{} was replaced: its standby was promoted (epoch {epoch}, this one is at {}). Do not \
+             write here: keep the directory to look at, and start this server as the standby \
+             with an empty one",
+            data_dir.display(),
+            self.epoch
+        ))
+    }
 }
 
 fn read_marker(data_dir: &Path) -> Result<Option<Marker>, String> {
@@ -134,6 +159,23 @@ fn read_marker(data_dir: &Path) -> Result<Option<Marker>, String> {
         return Err(format!("{} is of a newer release", path.display()));
     }
     Ok(Some(marker))
+}
+
+/// Held on a data directory by the server of a pair that uses it, and by a promotion.
+fn hold(data_dir: &Path) -> Result<std::fs::File, String> {
+    let show = data_dir.display();
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("cannot create {show}: {e}"))?;
+    let file = std::fs::File::open(data_dir).map_err(|e| format!("cannot open {show}: {e}"))?;
+    // A program that another thread starts holds a copy of the lock for an instant.
+    for _ in 0..200 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!(
+        "{show} is in use: stop the server that runs on it first"
+    ))
 }
 
 fn write_marker(data_dir: &Path, marker: &Marker) -> Result<(), String> {
@@ -160,12 +202,12 @@ fn replace(path: &Path, text: &[u8], durable: bool) -> Result<(), String> {
 
 /// The marker of `data_dir` for this start, made at the first one.
 fn claim_directory(data_dir: &Path, config: &StandbyConfig) -> Result<Marker, String> {
-    std::fs::create_dir_all(data_dir)
-        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
     if let Some(marker) = read_marker(data_dir)? {
         if marker.role != config.role || marker.cluster_id != config.cluster_id {
             return Err(format!(
-                "{} is the {:?} of cluster {:?}, not the {:?} of {:?}. There is no promotion yet",
+                "{} is the {:?} of cluster {:?}, not the {:?} of {:?}. Only `brainwire standby \
+                 promote` makes a standby the primary; a primary becomes a standby with an empty \
+                 directory",
                 data_dir.display(),
                 marker.role,
                 marker.cluster_id,
@@ -173,12 +215,11 @@ fn claim_directory(data_dir: &Path, config: &StandbyConfig) -> Result<Marker, St
                 config.cluster_id
             ));
         }
-        if marker.epoch != EPOCH {
-            return Err(format!("{} is at a later epoch", data_dir.display()));
-        }
+        marker.refuse_fenced(data_dir)?;
         return Ok(marker);
     }
-    if config.role == Role::Standby && !stored(data_dir)?.is_empty() {
+    let own = || Ok::<_, String>(!stored(data_dir)?.is_empty() || definitions::any(data_dir)?);
+    if config.role == Role::Standby && own()? {
         return Err(format!(
             "{} has graphs of its own: a standby starts with an empty directory",
             data_dir.display()
@@ -189,8 +230,9 @@ fn claim_directory(data_dir: &Path, config: &StandbyConfig) -> Result<Marker, St
         version: 1,
         role: config.role,
         cluster_id: config.cluster_id.clone(),
-        epoch: EPOCH,
+        epoch: FIRST_EPOCH,
         instance,
+        fenced: None,
     };
     write_marker(data_dir, &marker)?;
     Ok(marker)
@@ -200,10 +242,11 @@ fn claim_directory(data_dir: &Path, config: &StandbyConfig) -> Result<Marker, St
 pub(crate) fn refuse_standby_directory(data_dir: &Path) -> Result<(), String> {
     match read_marker(data_dir)? {
         Some(marker) if marker.role == Role::Standby => Err(format!(
-            "{} belongs to a standby; use it with serve --standby-config only",
+            "{} belongs to a standby; use it with serve --standby-config only, or promote it",
             data_dir.display()
         )),
-        _ => Ok(()),
+        Some(marker) => marker.refuse_fenced(data_dir),
+        None => Ok(()),
     }
 }
 
@@ -240,6 +283,10 @@ enum Ask {
         graph: String,
         from: Place,
     },
+    /// The definitions of virtual graphs, unless they are those of this digest.
+    Definitions {
+        have: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -272,6 +319,7 @@ enum Answer {
         bytes: u64,
         hash: String,
     },
+    Definitions(definitions::Definitions),
     SeedAgain(String),
     /// Not now: ask again.
     Unavailable(String),
@@ -299,6 +347,14 @@ pub(crate) struct Status {
     pub seeds: u64,
     pub checked_bytes: u64,
     pub mismatches: u64,
+    #[serde(default)]
+    pub epoch: u64,
+    /// Definitions of virtual graphs that the primary did not send, and why.
+    #[serde(default)]
+    pub left_out: BTreeMap<String, String>,
+    /// SHA-256 of the primary's access policy file; empty without one. None until it was told.
+    #[serde(default)]
+    pub policy: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -308,6 +364,9 @@ pub(crate) struct GraphStatus {
     pub latest: u64,
     /// The copy has every commit that the primary had made by then, on this server's clock.
     pub holds_until_ms: Option<u64>,
+    /// Why a whole new copy is needed: the present one stays at an earlier moment.
+    #[serde(default)]
+    pub stale: Option<String>,
     pub error: Option<String>,
 }
 
@@ -373,8 +432,9 @@ fn describe(status: &Status, now: u64) -> String {
     };
     let _ = writeln!(
         out,
-        "{role} {}, other side {}, last contact {}",
+        "{role} {} at epoch {}, other side {}, last contact {}",
         status.release,
+        status.epoch,
         if status.peer_release.is_empty() {
             "unknown"
         } else {
@@ -415,6 +475,9 @@ fn describe(status: &Status, now: u64) -> String {
                 .as_ref()
                 .map_or(String::new(), |e| format!("  {e}"))
         );
+    }
+    for (name, why) in &status.left_out {
+        let _ = writeln!(out, "virtual graph definition {name} is not copied: {why}");
     }
     out
 }

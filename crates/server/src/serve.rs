@@ -53,6 +53,10 @@ pub fn run(
     {
         return Err("a standby copies a standalone server without the request ledger".into());
     }
+    let (paired, data_dir) = (
+        standby_config.is_some(),
+        loaded.config.server.data_dir.clone(),
+    );
     let protected = matches!(credentials.auth, AuthMode::Required(_));
     let max_message = usize::try_from(loaded.config.server.max_message.0)
         .map_err(|_| "server.max_message exceeds platform address size")?;
@@ -106,10 +110,10 @@ pub fn run(
                 return Ok(None);
             }
             Some(standby) => {
-                let instance = crate::standby::prepare(data_dir, standby)?;
+                let pair = crate::standby::prepare(data_dir, standby).await?;
                 let at = standby.listen.ok_or("standby configuration: no `listen`")?;
                 let link = TcpListener::bind(at).await.map_err(|e| format!("cannot bind {at} for the standby: {e}"))?;
-                Some((standby, instance, link))
+                Some((standby, pair, link))
             }
             None => None,
         };
@@ -208,8 +212,9 @@ pub fn run(
             None
         };
         let copies = copies
-            .map(|(config, instance, link)| {
-                crate::standby::Primary::start(config, link, &databases, data_dir, instance)
+            .map(|(config, pair, link)| {
+                let policy = loaded.config.server.auth_file.clone();
+                crate::standby::Primary::start(config, link, &databases, (data_dir, policy), pair)
             })
             .transpose()?;
         if let Some(listener) = metrics {
@@ -220,12 +225,13 @@ pub fn run(
                 memory_limit: loaded.config.memory.limit.0,
                 started: std::time::Instant::now(),
                 audit: audit.clone(),
-                standby: copies.map(crate::standby::Side::Primary),
+                standby: copies.clone().map(crate::standby::Side::Primary),
             })?;
         }
         // Registered after the stores open, so a signal during recovery still
         // stops at once (crash-safe), and before the first accept.
         let stop = termination().map_err(|e| format!("cannot install signal handlers: {e}"))?;
+        let stop = crate::standby::stop_or_replaced(stop, copies);
         let stores = Arc::clone(&databases);
         let default_name = loaded.config.server.default_database.clone();
         println!(
@@ -282,6 +288,10 @@ pub fn run(
         return Ok(());
     };
     close_stores(stores);
+    if paired {
+        // The other server was promoted: this one did not stop because it was told to.
+        crate::standby::refuse_standby_directory(&data_dir)?;
+    }
     if open == 0 {
         eprintln!("brainwire: drained; all sessions closed");
         Ok(())

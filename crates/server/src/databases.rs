@@ -410,7 +410,10 @@ impl Databases {
         {
             let entry = entry.map_err(|e| format!("cannot list database entry: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(DROPPED) || name == crate::standby::SEEDS_DIR {
+            if name.starts_with(DROPPED)
+                || name.starts_with(crate::standby::ARRIVING)
+                || name == crate::standby::SEEDS_DIR
+            {
                 // A stop between a DROP DATABASE and the end of its cleaning up, or in a copy.
                 fs::remove_dir_all(entry.path())
                     .map_err(|e| format!("cannot remove dropped database {name}: {e}"))?;
