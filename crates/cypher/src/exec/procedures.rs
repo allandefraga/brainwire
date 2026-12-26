@@ -1423,12 +1423,12 @@ fn visible_schema(
     if ctx.catalog.virtual_source.is_some() {
         return Ok(None);
     }
-    let table_visibility = brainwire_core::acl::ReadVisibility {
+    let table_visibility = std::sync::Arc::new(brainwire_core::acl::ReadVisibility {
         allow_all: true,
         table_scope: policy.table_scope.clone(),
         denied_tables: policy.denied_tables.clone(),
         ..Default::default()
-    };
+    });
     let node_visible = |id| {
         let _scope = ctx.budget.scope();
         store::existing_node_visible_with_control::<ExecError>(

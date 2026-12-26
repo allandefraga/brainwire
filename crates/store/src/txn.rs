@@ -10,6 +10,7 @@
 //! enough to predate it fails closed (`Conflict`) at commit if it touched
 //! anything, instead of silently skipping a check it can no longer make.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -809,6 +810,26 @@ impl Database {
     }
 }
 
+/// The formats a commit is the first to need. Their markers are made once nothing but the write
+/// itself can stop it: a commit that is refused must not shut out the versions before them.
+struct NewFormats {
+    temporal: bool,
+    extended_index: bool,
+}
+
+impl NewFormats {
+    /// Durable when it returns, so before the first row or catalog of the format.
+    fn mark(&self, db: &Database) -> Result<(), StoreError> {
+        if self.temporal {
+            db.ensure_temporal_format()?;
+        }
+        if self.extended_index {
+            db.ensure_extended_index_format()?;
+        }
+        Ok(())
+    }
+}
+
 impl<'db> Txn<'db> {
     /// What was written since the last call.
     pub fn take_changes(&mut self) -> Changes {
@@ -1374,6 +1395,41 @@ impl<'db> Txn<'db> {
         Ok(())
     }
 
+    /// The keys of `[lo, hi)`, pending writes included, in key order or, with `back`, from the
+    /// last to the first. For a read that ends after a few keys, or that merges several.
+    pub fn walk_keys(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        hi: &[u8],
+        back: bool,
+    ) -> Result<KeyWalk<'_>, StoreError> {
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_lower_bound(lo);
+        options.set_iterate_upper_bound(hi);
+        let mut disk = self
+            .snapshot
+            .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options);
+        // A map refuses a range that ends before it starts.
+        let bounds = (cf, lo.to_vec())..(cf, hi.max(lo).to_vec());
+        let staged = self
+            .writes
+            .range(bounds)
+            .map(|((_, k), v)| (k, v.is_some()));
+        let staged: StagedKeys<'_> = if back {
+            disk.seek_to_last();
+            Box::new(staged.rev())
+        } else {
+            disk.seek_to_first();
+            Box::new(staged)
+        };
+        Ok(KeyWalk {
+            disk,
+            staged: staged.peekable(),
+            back,
+        })
+    }
+
     /// Stream a prefix while tracking concurrent inserts, updates and deletes.
     pub fn visit_prefix_for_update<E: From<StoreError>>(
         &mut self,
@@ -1677,6 +1733,18 @@ impl<'db> Txn<'db> {
         })
     }
 
+    /// Whether the staged catalog declares an index in the form of v0.46.
+    fn stages_extended_index(&self) -> bool {
+        let catalog = self
+            .writes
+            .get(&(Cf::Meta, crate::graph::CATALOG_KEY.to_vec()));
+        catalog.and_then(|value| value.as_deref()).is_some_and(|c| {
+            // One that does not read is not this check's to report.
+            serde_json::from_slice::<brainwire_core::schema::Catalog>(c)
+                .is_ok_and(|c| c.has_extended_index())
+        })
+    }
+
     /// Whether this transaction stages a node or adjacency change.
     pub(crate) fn stages_graph_changes(&self) -> bool {
         [Cf::Node, Cf::Out].into_iter().any(|cf| {
@@ -1831,10 +1899,11 @@ impl<'db> Txn<'db> {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
         // Here, not where rows are encoded: this is the one place every row passes, a replicated
-        // batch included, and a transaction that never commits must not change the format.
-        if !db.has_temporal_format() && self.stages_temporals() {
-            db.ensure_temporal_format()?;
-        }
+        // batch included.
+        let formats = NewFormats {
+            temporal: !db.has_temporal_format() && self.stages_temporals(),
+            extended_index: !db.has_extended_index_format() && self.stages_extended_index(),
+        };
         if self.vector_format {
             db.ensure_vector_format()?;
         }
@@ -1888,7 +1957,7 @@ impl<'db> Txn<'db> {
             } else {
                 db.committer.lock()
             };
-            return self.commit_alone(st, batch, request, delta);
+            return self.commit_alone(st, batch, request, delta, formats);
         }
         let mut st = db.committer.lock();
         while st.draining > 0 && !st.unknown_write {
@@ -1904,6 +1973,7 @@ impl<'db> Txn<'db> {
             self.done = true;
             return Err(TxnError::Conflict.into());
         }
+        formats.mark(db)?;
         let seq = st
             .assigned
             .checked_add(1)
@@ -1960,6 +2030,7 @@ impl<'db> Txn<'db> {
         mut batch: rocksdb::WriteBatch,
         request: Option<crate::db::request_ledger::PreparedRequest>,
         delta: Option<crate::counts::Delta>,
+        formats: NewFormats,
     ) -> Result<u64, crate::db::request_ledger::LedgerError> {
         let db = self.db;
         if st.unknown_write {
@@ -1986,6 +2057,7 @@ impl<'db> Txn<'db> {
             return Err(TxnError::Conflict.into());
         }
         if writes || request.is_some() {
+            formats.mark(db)?;
             let seq = next_sequence;
             put_marker(db, &mut batch, seq)?;
             self.count(&mut st, &mut batch, delta, seq)?;
@@ -3663,6 +3735,49 @@ mod group_commit_tests {
             assert_eq!(txn.get(Cf::Note, &[i]).unwrap(), Some(vec![i]));
         }
         assert_eq!(txn.get(Cf::Note, b"last").unwrap(), Some(vec![2]));
+    }
+}
+
+/// Pending writes, and whether each leaves its key in place.
+type StagedKeys<'t> = Box<dyn Iterator<Item = (&'t Vec<u8>, bool)> + 't>;
+
+/// See [`Txn::walk_keys`].
+pub struct KeyWalk<'t> {
+    disk: rocksdb::DBRawIteratorWithThreadMode<'t, rocksdb::DB>,
+    staged: std::iter::Peekable<StagedKeys<'t>>,
+    back: bool,
+}
+
+impl KeyWalk<'_> {
+    pub fn next_key(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
+        loop {
+            self.disk.status()?;
+            let order = match (self.disk.key(), self.staged.peek()) {
+                (None, None) => return Ok(None),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(disk), Some((staged, _))) if self.back => staged.as_slice().cmp(disk),
+                (Some(disk), Some((staged, _))) => disk.cmp(staged.as_slice()),
+            };
+            let mut found = None;
+            if order.is_le() {
+                found = self.disk.key().map(<[u8]>::to_vec);
+                if self.back {
+                    self.disk.prev();
+                } else {
+                    self.disk.next();
+                }
+            }
+            if order.is_ge() {
+                found = self
+                    .staged
+                    .next()
+                    .and_then(|(key, kept)| kept.then(|| key.clone()));
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
     }
 }
 

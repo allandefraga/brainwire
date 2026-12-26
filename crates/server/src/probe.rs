@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use brainwire_bolt::chunk::encode_message;
 use brainwire_bolt::handshake::MAGIC;
 use brainwire_bolt::packstream::{pack, unpack_with_limit, PackValue};
+use brainwire_bolt::session::{PROBE_AGENT, PROBE_QUERY};
 use clap::ValueEnum;
 
 const MAX_PROBE_RESPONSE: usize = 64 * 1024;
@@ -25,7 +26,11 @@ pub enum Mode {
     Ready,
 }
 
-pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
+pub fn run(address: &str, mode: Mode, timeout_ms: u64, proxy_protocol: bool) -> Result<(), String> {
+    let who = Who {
+        agent: PROBE_AGENT,
+        proxy_protocol,
+    };
     if !(1..=30_000).contains(&timeout_ms) {
         return Err("--timeout-ms must be between 1 and 30000".into());
     }
@@ -35,15 +40,16 @@ pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
             timeout_ms,
             MAX_PROBE_RESPONSE,
             client_tls()?,
+            who,
         )?;
         return Ok(());
     }
-    let mut client = BoltClient::connect(address, timeout_ms, MAX_PROBE_RESPONSE)?;
+    let mut client = BoltClient::connect_as(who, address, timeout_ms, MAX_PROBE_RESPONSE)?;
     if matches!(mode, Mode::Ready) {
         client.send(
             0x10,
             vec![
-                PackValue::String("RETURN 1 AS ready".into()),
+                PackValue::String(PROBE_QUERY.into()),
                 PackValue::Map(vec![]),
                 PackValue::Map(vec![]),
             ],
@@ -60,6 +66,13 @@ pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// How a client begins: its name in HELLO, and the header of a proxy or none.
+#[derive(Clone, Copy)]
+struct Who {
+    agent: &'static str,
+    proxy_protocol: bool,
+}
+
 /// The two bounded, synchronous read-only clients share framing and deadlines.
 pub(crate) struct BoltClient {
     stream: Box<dyn Transport + Send>,
@@ -69,6 +82,19 @@ pub(crate) struct BoltClient {
 
 impl BoltClient {
     pub(crate) fn connect(address: &str, timeout_ms: u64, max_wire: usize) -> Result<Self, String> {
+        let who = Who {
+            agent: "brainwire/",
+            proxy_protocol: false,
+        };
+        Self::connect_as(who, address, timeout_ms, max_wire)
+    }
+
+    fn connect_as(
+        who: Who,
+        address: &str,
+        timeout_ms: u64,
+        max_wire: usize,
+    ) -> Result<Self, String> {
         let address = parse_address(address)?;
         let credentials = crate::client_auth::Credentials::load()?;
         let tls = client_tls()?;
@@ -80,7 +106,7 @@ impl BoltClient {
         {
             return Err("refusing to send Bolt credentials over plaintext to a non-loopback address. Configure BRAINWIRE_BOLT_TLS_CA_FILE, use a loopback tunnel endpoint, or set BRAINWIRE_ALLOW_PLAINTEXT_BOLT_AUTH=1 only after verifying network encryption".into());
         }
-        let mut client = Self::hello(address, timeout_ms, max_wire, tls)?;
+        let mut client = Self::hello(address, timeout_ms, max_wire, tls, who)?;
         let auth = credentials
             .as_ref()
             .map(|credentials| credentials.logon())
@@ -96,12 +122,17 @@ impl BoltClient {
         timeout_ms: u64,
         max_wire: usize,
         tls: Option<Arc<rustls::ClientConfig>>,
+        who: Who,
     ) -> Result<Self, String> {
         let timeout = Duration::from_millis(timeout_ms);
         let deadline = Instant::now() + timeout;
         let stream = TcpStream::connect_timeout(&address, timeout)
             .map_err(|e| format!("cannot connect to {address}: {e}"))?;
         let mut socket = DeadlineSocket { stream, deadline };
+        if who.proxy_protocol {
+            let sent = socket.write_all(&brainwire_bolt::proxy::LOCAL_HEADER);
+            sent.map_err(|e| format!("Bolt request write: {e}"))?;
+        }
         let stream: Box<dyn Transport + Send> = if let Some(config) = tls {
             let name = rustls::pki_types::ServerName::IpAddress(address.ip().to_canonical().into());
             let mut connection = rustls::ClientConnection::new(config, name)
@@ -127,7 +158,15 @@ impl BoltClient {
         if version != [0, 0, 4, 5] {
             return Err(format!("unexpected Bolt version response: {version:?}"));
         }
-        client.send(0x01, vec![PackValue::Map(vec![])])?;
+        // A full server keeps places for who says it is a probe.
+        let agent = format!("{}{}", who.agent, env!("CARGO_PKG_VERSION"));
+        client.send(
+            0x01,
+            vec![PackValue::Map(vec![(
+                "user_agent".into(),
+                PackValue::String(agent),
+            )])],
+        )?;
         success(client.receive()?)?;
         Ok(client)
     }
@@ -195,7 +234,6 @@ impl BoltClient {
 
     pub(crate) fn receive(&mut self) -> Result<PackValue, String> {
         let mut body = Vec::new();
-        let mut noops = 0;
         loop {
             let mut size = [0u8; 2];
             self.read(&mut size)?;
@@ -204,10 +242,7 @@ impl BoltClient {
                 if !body.is_empty() {
                     break;
                 }
-                noops += 1;
-                if noops > 16 {
-                    return Err("too many empty Bolt chunks".into());
-                }
+                // The server is alive and still at it. The deadline and the wire limit hold.
                 continue;
             }
             if size > self.remaining_wire {
@@ -399,7 +434,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let writer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // A minute of signs of life, an answer, and then nothing but those.
             stream.write_all(&[0; 34]).unwrap();
+            stream.write_all(&[0, 3, 0xb1, 0x70, 0xa0, 0, 0]).unwrap();
+            let _ = stream.write_all(&[0; MAX_PROBE_RESPONSE + 2]);
         });
         let stream = TcpStream::connect(addr).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -408,7 +446,8 @@ mod tests {
             deadline,
             remaining_wire: MAX_PROBE_RESPONSE,
         };
-        assert!(client.receive().unwrap_err().contains("too many empty"));
+        success(client.receive().unwrap()).unwrap();
+        assert!(client.receive().unwrap_err().contains("wire limit"));
         writer.join().unwrap();
     }
     #[test]

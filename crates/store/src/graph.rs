@@ -4,6 +4,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use brainwire_core::acl::{AclError, ElementTables, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
@@ -186,7 +187,7 @@ pub fn sparse_projection_with_control(
 pub fn sparse_projection_with_visibility_and_control(
     txn: &Txn<'_>,
     options: &ProjectionOptions,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     mut control: impl FnMut(usize) -> Result<(), ProjectionError>,
 ) -> Result<SparseGraphProjection, ProjectionError> {
     if let Some(policy) = visibility {
@@ -784,12 +785,15 @@ const MAX_LIST_ENTRIES: usize = 256;
 /// scalar begins with either, so a lookup or range over scalars never meets a list.
 const ELEMENT: u8 = b'e';
 const LONG_LIST: u8 = b'l';
+/// The whole entry of a list with no element to index: every value that is not null has an
+/// entry, so that an index can tell what [`visit_index_ordered`] cannot put in order.
+const NO_ELEMENT: u8 = b'm';
 /// The whole entry of a value that is no list and has no encoding (NaN, a map, bytes): only
 /// [`visit_by_list_element`] asks whether there is one.
 const OTHER: u8 = b'x';
 
 /// The entries the index of `field` holds for node `id` with `row`, in order: none, one for a
-/// value that is no list, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
+/// value that is no list, or those of a list when the index has them ([`NodeType::index_extended`]).
 pub(crate) fn index_keys(
     field_prefix: &[u8],
     row: &Row,
@@ -819,6 +823,9 @@ pub(crate) fn index_keys(
             }
             elements.sort_unstable();
             elements.dedup();
+            if elements.is_empty() {
+                return vec![key(&[&[NO_ELEMENT]])];
+            }
             if elements.len() > MAX_LIST_ENTRIES {
                 return vec![key(&[&[LONG_LIST]])];
             }
@@ -1196,48 +1203,6 @@ pub fn node_from_bytes_with_control<E: From<GraphError> + From<StoreError>>(
     Ok(NodeRecord { id, entity_id, row })
 }
 
-fn get_node_and_acl_with_control<E: From<GraphError> + From<StoreError>>(
-    txn: &Txn,
-    id: NodeId,
-    control: &mut impl FnMut(usize) -> Result<(), E>,
-) -> Result<Option<(NodeRecord, Option<NodeAcl>, usize)>, E> {
-    let key = id.0.to_be_bytes();
-    txn.with_get(Cf::Node, &key, |node_bytes| {
-        let Some(node_bytes) = node_bytes else {
-            return Ok(None);
-        };
-        node_and_acl_from_bytes(txn, id, node_bytes, control).map(Some)
-    })
-}
-
-fn node_and_acl_from_bytes<E: From<GraphError> + From<StoreError>>(
-    txn: &Txn,
-    id: NodeId,
-    node_bytes: &[u8],
-    control: &mut impl FnMut(usize) -> Result<(), E>,
-) -> Result<(NodeRecord, Option<NodeAcl>, usize), E> {
-    let key = id.0.to_be_bytes();
-    {
-        let node_charge = estimate_node_allocation(node_bytes)?;
-        txn.with_get(Cf::Acl, &key, |acl_bytes| {
-            let acl_charge = acl_bytes
-                .map(estimate_acl_allocation)
-                .transpose()?
-                .unwrap_or(0);
-            node_charge.checked_add(acl_charge).ok_or_else(|| {
-                StoreError::Corrupt("visibility allocation estimate overflow".into())
-            })?;
-            control(node_charge)?;
-            if acl_charge != 0 {
-                control(acl_charge)?;
-            }
-            let (entity_id, row) = decode_node(node_bytes)?;
-            let acl = acl_bytes.map(decode_node_acl).transpose()?;
-            Ok((NodeRecord { id, entity_id, row }, acl, node_charge))
-        })
-    }
-}
-
 /// Fetch a node and its private ACL through point reads, decode the row once,
 /// and return whether it is visible under `policy` and the retained node
 /// estimate. `Some((record, false, _))`
@@ -1247,20 +1212,17 @@ pub fn get_node_with_visibility_and_control<E: From<GraphError> + From<StoreErro
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<(NodeRecord, bool, usize)>, E> {
-    policy.validate().map_err(GraphError::from)?;
-    control(0)?;
-    Ok(
-        get_node_and_acl_with_control(txn, id, &mut control)?.map(|(record, acl, node_charge)| {
-            let visible = policy.is_visible(
-                acl.as_ref(),
-                has_document_id(Some(catalog), id, &record.row),
-            );
-            (record, visible, node_charge)
-        }),
-    )
+    hold_policy(policy)?;
+    txn.with_get(Cf::Node, &id.0.to_be_bytes(), |node_bytes| {
+        let Some(bytes) = node_bytes else {
+            return control(0).map(|()| None);
+        };
+        node_with_visibility_from_bytes_and_control(txn, catalog, id, bytes, policy, control)
+            .map(Some)
+    })
 }
 
 /// [`get_node_with_visibility_and_control`] for a stored node value the
@@ -1270,17 +1232,30 @@ pub fn node_with_visibility_from_bytes_and_control<E: From<GraphError> + From<St
     catalog: &Catalog,
     id: NodeId,
     node_bytes: &[u8],
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(NodeRecord, bool, usize), E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
-    let (record, acl, node_charge) = node_and_acl_from_bytes(txn, id, node_bytes, &mut control)?;
-    let visible = policy.is_visible(
-        acl.as_ref(),
-        has_document_id(Some(catalog), id, &record.row),
-    );
-    Ok((record, visible, node_charge))
+    let node_charge = estimate_node_allocation(node_bytes)?;
+    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        let acl_charge = acl_bytes
+            .map(estimate_acl_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        node_charge
+            .checked_add(acl_charge)
+            .ok_or_else(|| StoreError::Corrupt("visibility allocation estimate overflow".into()))?;
+        control(node_charge)?;
+        if acl_charge != 0 {
+            control(acl_charge)?;
+        }
+        let (entity_id, row) = decode_node(node_bytes)?;
+        let visible = acl_verdict(acl_bytes, policy, &mut control)?
+            .settle(|| Ok::<_, E>(has_document_id(Some(catalog), id, &row)))?;
+        let record = NodeRecord { id, entity_id, row };
+        Ok((record, visible, node_charge))
+    })
 }
 
 fn estimate_acl_allocation(bytes: &[u8]) -> Result<usize, StoreError> {
@@ -1392,7 +1367,7 @@ pub fn node_visible(
     id: NodeId,
     policy: &ReadVisibility,
 ) -> Result<bool, GraphError> {
-    node_visible_with_control(txn, catalog, id, policy, |_| Ok(()))
+    node_visible_with_control(txn, catalog, id, &Arc::new(policy.clone()), |_| Ok(()))
 }
 
 /// Check visibility without owning node properties. Stored node bytes are still validated;
@@ -1403,10 +1378,10 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     let key = id.0.to_be_bytes();
     txn.with_get(Cf::Node, &key, |node_bytes| {
@@ -1429,10 +1404,10 @@ pub fn node_bytes_visible_with_control<E: From<GraphError> + From<StoreError>>(
     catalog: &Catalog,
     id: NodeId,
     node_bytes: &[u8],
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
     acl_visible(txn, id, policy, &mut control, || {
@@ -1448,10 +1423,10 @@ pub fn existing_node_visible_with_control<E: From<GraphError> + From<StoreError>
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     acl_visible(txn, id, policy, &mut control, || {
         txn.with_get(Cf::Node, &id.0.to_be_bytes(), |bytes| {
@@ -1473,7 +1448,7 @@ fn stored_document(
 fn acl_visible<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     control: &mut impl FnMut(usize) -> Result<(), E>,
     document: impl FnOnce() -> Result<bool, StoreError>,
 ) -> Result<bool, E> {
@@ -1504,27 +1479,43 @@ impl Verdict {
 
 /// Judging costs the reader's limit nothing: the size of a hidden node's ACL would tell of it.
 /// What it allocates ends with the call, but for the decisions kept, and `MAX_ACL_BYTES` bounds it.
-fn acl_verdict<E: From<StoreError>>(
+fn acl_verdict<E: From<GraphError> + From<StoreError>>(
     acl_bytes: Option<&[u8]>,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     control: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Verdict, E> {
     control(0)?;
-    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
+    ACL_DECISIONS.with(|cell| {
+        let mut decisions = cell.borrow_mut();
+        decisions.hold(policy).map_err(GraphError::from)?;
+        Ok(decisions.decide(policy, acl_bytes)?)
+    })
+}
+
+/// Refuse an invalid policy. The one this thread judged with last was found valid then.
+fn hold_policy(policy: &Arc<ReadVisibility>) -> Result<(), GraphError> {
+    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().hold(policy))?)
 }
 
 /// Visibility decided per distinct ACL row: nodes of one table set share their ACL bytes, so
 /// a scan decodes and judges each distinct row once instead of once per node. The decisions
-/// belong to one policy, compared by value (never by address), and are dropped when the
-/// policy changes.
+/// belong to one valid policy and are dropped when another one is held. The policy is shared,
+/// not copied: while a thread holds it nothing can change it or be given its address, so the
+/// same `Arc` is the same policy, and a node costs the same for 1 principal as for 5,000. A
+/// thread keeps the last policy it judged with, and no other.
 #[derive(Default)]
 struct AclDecisions {
-    policy: Option<ReadVisibility>,
+    policy: Option<Arc<ReadVisibility>>,
+    /// The places of the principals in the order of their names, once [`SORT_AFTER`] rows are
+    /// decided; empty until then.
+    sorted: Vec<u32>,
     decided: std::collections::HashMap<Box<[u8]>, Verdict>,
 }
 
 /// Distinct ACL rows remembered per policy and thread.
 const ACL_DECISIONS_MAX: usize = 1024;
+/// Distinct ACL rows judged by going through the principals. Sorting them costs about as much.
+const SORT_AFTER: usize = 32;
 
 thread_local! {
     static ACL_DECISIONS: std::cell::RefCell<AclDecisions> =
@@ -1532,26 +1523,49 @@ thread_local! {
 }
 
 impl AclDecisions {
+    /// Make `policy` the one the decisions belong to; an equal one keeps them.
+    fn hold(&mut self, policy: &Arc<ReadVisibility>) -> Result<(), AclError> {
+        let held = self.policy.as_ref();
+        if held.is_none_or(|held| !Arc::ptr_eq(held, policy)) {
+            if held != Some(policy) {
+                policy.validate()?;
+                self.decided.clear();
+                self.sorted.clear();
+            }
+            self.policy = Some(Arc::clone(policy));
+        }
+        Ok(())
+    }
+
+    /// `policy` is the one held.
     fn decide(
         &mut self,
         policy: &ReadVisibility,
         acl_bytes: Option<&[u8]>,
     ) -> Result<Verdict, StoreError> {
-        if self.policy.as_ref() != Some(policy) {
-            self.policy = Some(policy.clone());
-            self.decided.clear();
-        }
         let key = acl_bytes.unwrap_or_default();
         if let Some(&verdict) = self.decided.get(key) {
             return Ok(verdict);
         }
         let acl = acl_bytes.map(decode_node_acl).transpose()?;
-        let row = policy.is_visible(acl.as_ref(), false);
+        let names = &policy.principals;
+        if self.sorted.is_empty() && self.decided.len() >= SORT_AFTER {
+            self.sorted.extend(0..names.len() as u32);
+            self.sorted.sort_unstable_by_key(|&at| &names[at as usize]);
+        }
+        let judge = |document| match self.sorted.as_slice() {
+            [] => policy.is_visible(acl.as_ref(), document),
+            sorted => policy.is_visible_by(acl.as_ref(), document, |list| {
+                let place = |name| sorted.binary_search_by_key(&name, |&at| &names[at as usize]);
+                list.iter().any(|name| place(name).is_ok())
+            }),
+        };
+        let row = judge(false);
         let verdict = Verdict {
             row,
             document: match policy.knowledge_grants {
                 None => row,
-                Some(_) => policy.is_visible(acl.as_ref(), true),
+                Some(_) => judge(true),
             },
         };
         if self.decided.len() < ACL_DECISIONS_MAX {
@@ -1631,10 +1645,10 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
     lo: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     let documents = policy.knowledge_grants.is_some();
     let kept = txn.acl_page(lo.0, documents);
     let page = match &kept {
@@ -1977,7 +1991,7 @@ pub fn visit_by_list_element<E: From<GraphError> + From<StoreError>>(
     for (from, to) in [
         (0, ELEMENT),
         (ELEMENT + 1, LONG_LIST),
-        (LONG_LIST + 1, 0xFF),
+        (NO_ELEMENT + 1, 0xFF),
     ] {
         let any = txn.visit_range::<Halt<E>>(Cf::Idx, &key(from), &key(to), |_, _| Err(Halt::Done));
         match any {
@@ -2123,10 +2137,10 @@ pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
     id: NodeId,
     node_bytes: &[u8],
     acl_bytes: Option<&[u8]>,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
     Ok(acl_verdict(acl_bytes, policy, &mut control)?
@@ -2137,7 +2151,7 @@ pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
 /// read by forward iterators instead of a point read each. The policy must be valid.
 pub struct NodeJudge<'a, 'db> {
     catalog: &'a Catalog,
-    policy: &'a ReadVisibility,
+    policy: &'a Arc<ReadVisibility>,
     acls: SortedReader<'a, 'db>,
     nodes: SortedReader<'a, 'db>,
 }
@@ -2146,9 +2160,9 @@ impl<'a, 'db> NodeJudge<'a, 'db> {
     pub fn new(
         txn: &'a Txn<'db>,
         catalog: &'a Catalog,
-        policy: &'a ReadVisibility,
+        policy: &'a Arc<ReadVisibility>,
     ) -> Result<Self, GraphError> {
-        policy.validate()?;
+        hold_policy(policy)?;
         Ok(Self {
             catalog,
             policy,
@@ -2323,6 +2337,70 @@ fn number_ranges(
     ranges
 }
 
+/// The key ranges of the index of `field` that hold every value between two bounds, or every
+/// text with a prefix; `None` when the index cannot say.
+fn index_ranges(
+    ty: &NodeType,
+    field: &str,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+    prefix: Option<&str>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let field_prefix = index_field_prefix(ty.id, field);
+    let key = |tag: u8, tail: &[u8]| {
+        let mut key = field_prefix.clone();
+        key.push(tag);
+        key.extend_from_slice(tail);
+        key
+    };
+    let upper_end = |mut key: Vec<u8>| {
+        key.extend_from_slice(&[0xFF; 9]);
+        key
+    };
+    if let Some(prefix) = prefix {
+        let lo = key(b's', &text_head(prefix)[1..]);
+        let mut hi = lo.clone();
+        hi.push(0xFF);
+        hi.extend_from_slice(&[0xFF; 9]);
+        return Some(vec![(lo, hi)]);
+    }
+    if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
+        // Every number between the two is indexed. The query's predicate performs the exact
+        // comparisons.
+        return Some(
+            number_ranges(lower, upper)
+                .into_iter()
+                .map(|(tag, from, to)| (key(tag, &from), upper_end(key(tag, &to))))
+                .collect(),
+        );
+    }
+    // String, date and time ranges are complete in the v2 index. Other comparable values
+    // (e.g. lists) have no range encoding.
+    let bound = |value: &Value| match value {
+        Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
+        Value::Str(_) => index_value(value),
+        Value::Temporal(value) => temporal_bound(value),
+        _ => None,
+    };
+    let (lo, hi) = (lower.map(bound), upper.map(bound));
+    let tag = match (&lo, &hi) {
+        (Some(None), _) | (_, Some(None)) | (None, None) => return None,
+        (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return None,
+        (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
+    };
+    let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
+    let hi = hi
+        .flatten()
+        .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
+    Some(vec![(lo, hi)])
+}
+
+/// The node at the end of an index key.
+fn index_entry_node(key: &[u8]) -> Result<NodeId, StoreError> {
+    let tail = key.get(key.len().saturating_sub(8)..);
+    node_id_value(tail.ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))?)
+}
+
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
 /// when no ready index can answer: strings, dates and times, and numbers. An index that
@@ -2340,60 +2418,152 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
         return Ok(false);
     }
-    let field_prefix = index_field_prefix(ty.id, field);
-    let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = vec![];
-    let key = |tag: u8, tail: &[u8]| {
-        let mut key = field_prefix.clone();
-        key.push(tag);
-        key.extend_from_slice(tail);
-        key
+    let Some(ranges) = index_ranges(ty, field, lower, upper, prefix) else {
+        return Ok(false);
     };
-    let upper_end = |mut key: Vec<u8>| {
-        key.extend_from_slice(&[0xFF; 9]);
-        key
-    };
-    if let Some(prefix) = prefix {
-        let lo = key(b's', &text_head(prefix)[1..]);
-        let mut hi = lo.clone();
-        hi.push(0xFF);
-        hi.extend_from_slice(&[0xFF; 9]);
-        ranges.push((lo, hi));
-    } else if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
-        // Every number between the two is indexed. The query's predicate performs the exact
-        // comparisons.
-        for (tag, from, to) in number_ranges(lower, upper) {
-            ranges.push((key(tag, &from), upper_end(key(tag, &to))));
-        }
-    } else {
-        // String, date and time ranges are complete in the v2 index. Other comparable values
-        // (e.g. lists) have no range encoding.
-        let bound = |value: &Value| match value {
-            Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
-            Value::Str(_) => index_value(value),
-            Value::Temporal(value) => temporal_bound(value),
-            _ => None,
-        };
-        let (lo, hi) = (lower.map(bound), upper.map(bound));
-        let tag = match (&lo, &hi) {
-            (Some(None), _) | (_, Some(None)) | (None, None) => return Ok(false),
-            (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return Ok(false),
-            (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
-        };
-        let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
-        let hi = hi
-            .flatten()
-            .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
-        ranges.push((lo, hi));
-    }
     for (lo, hi) in ranges {
-        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {
-            let tail = key
-                .get(key.len().saturating_sub(8)..)
-                .ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))?;
-            visit(node_id_value(tail).map_err(GraphError::from)?)
-        })?;
+        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| visit(index_entry_node(key)?))?;
     }
     Ok(true)
+}
+
+/// Where [`visit_index_ordered`] finds the value of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    /// After every value visited before it.
+    Next,
+    /// Beside the value visited last: equal to it, or in an order the index does not know (long
+    /// texts that begin alike, one instant in two zones).
+    Beside,
+    /// Not in order: a list, a map, NaN or a duration. These come before all others.
+    Unordered,
+}
+
+/// The nodes [`visit_index_range`] visits, in the order `ORDER BY` gives their values. Without
+/// bounds and prefix, every node whose `field` is not null, in an index that has them all
+/// ([`NodeType::index_extended`]). Returns `false`, visiting nothing, when no ready index can.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_index_ordered<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn<'_>,
+    ty: &NodeType,
+    field: &str,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+    prefix: Option<&str>,
+    descending: bool,
+    mut visit: impl FnMut(NodeId, Placed) -> Result<(), E>,
+) -> Result<bool, E> {
+    if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
+        return Ok(false);
+    }
+    let field_prefix = index_field_prefix(ty.id, field);
+    let at = field_prefix.len();
+    let every = |tag: u8| {
+        let key = |tag: u8| [&field_prefix[..], &[tag]].concat();
+        (key(tag), key(tag + 1))
+    };
+    let (mut ranges, unordered) = if lower.or(upper).is_none() && prefix.is_none() {
+        if !ty.index_extended(field) {
+            return Ok(false);
+        }
+        let (least, most) = (f64::NEG_INFINITY, f64::INFINITY);
+        let (least, most) = (Value::Float(least), Value::Float(most));
+        // The order across types: see `sort_key` of a temporal value and `rank` in the executor.
+        let mut ranges = b"ZLDTCsb".map(every).to_vec();
+        ranges.extend(index_ranges(ty, field, Some(&least), Some(&most), None).unwrap_or_default());
+        let unordered = [b'P', ELEMENT, LONG_LIST, NO_ELEMENT, OTHER].map(every);
+        (ranges, unordered.to_vec())
+    } else {
+        match index_ranges(ty, field, lower, upper, prefix) {
+            Some(ranges) => (ranges, vec![]),
+            None => return Ok(false),
+        }
+    };
+    for (lo, hi) in unordered {
+        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {
+            visit(index_entry_node(key)?, Placed::Unordered)
+        })?;
+    }
+    // Numbers are up to four ranges: integers and other floats, each by sign, whose first bit is
+    // set for the negative ones. Those of one sign are read side by side.
+    let is_number = |key: &[u8]| matches!(key[at], b'i' | b'f');
+    let is_negative = |key: &[u8]| key[at + 1] & 0x80 != 0;
+    let first_number = ranges
+        .iter()
+        .position(|(lo, _)| is_number(lo))
+        .unwrap_or(ranges.len());
+    let numbers = ranges.split_off(first_number);
+    let (negative, positive) = numbers.into_iter().partition(|(lo, _)| is_negative(lo));
+    let mut stages: Vec<Vec<_>> = ranges.into_iter().map(|range| vec![range]).collect();
+    stages.extend([negative, positive]);
+    if descending {
+        stages.reverse();
+    }
+    let mut last: Option<Vec<u8>> = None;
+    for stage in stages {
+        let mut walks = Vec::with_capacity(stage.len());
+        for (lo, hi) in stage {
+            // The bits of a negative float grow as it falls.
+            let falls = lo[at] == b'f' && is_negative(&lo);
+            let mut walk = txn.walk_keys(Cf::Idx, &lo, &hi, descending != falls)?;
+            let head = walk.next_key()?;
+            walks.push((walk, head));
+        }
+        loop {
+            let next = match &walks[..] {
+                [(_, Some(int)), (_, Some(float))] => {
+                    usize::from(int_below_float(&int[at + 1..], &float[at + 1..])? == descending)
+                }
+                walks => match walks.iter().position(|(_, head)| head.is_some()) {
+                    Some(next) => next,
+                    None => break,
+                },
+            };
+            let (walk, head) = &mut walks[next];
+            let key = std::mem::replace(head, walk.next_key()?).expect("a head was found");
+            let id = index_entry_node(&key)?;
+            let value = ordered_part(key.get(at..key.len() - 8).unwrap_or_default());
+            let placed = match &last {
+                Some(last) if last == value => Placed::Beside,
+                _ => {
+                    last = Some(value.to_vec());
+                    Placed::Next
+                }
+            };
+            visit(id, placed)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the integer of an entry is below its float, which is never equal to one: it has a
+/// fraction, or is outside the range of integers.
+fn int_below_float(int: &[u8], float: &[u8]) -> Result<bool, StoreError> {
+    let bits = |bytes: &[u8]| -> Result<[u8; 8], StoreError> {
+        let bytes = bytes.get(..8).and_then(|bytes| bytes.try_into().ok());
+        bytes.ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))
+    };
+    let (int, float) = (
+        i64::from_be_bytes(bits(int)?),
+        f64::from_be_bytes(bits(float)?),
+    );
+    // `as` saturates at the ends of i64, which is right above it and wrong below.
+    Ok(float >= i64::MIN as f64 && int <= float.floor() as i64)
+}
+
+/// The bytes of an encoded value whose order is that of `ORDER BY`: without the zone of a
+/// moment, whose key is not in the order of its name, and without the digest of a long text.
+fn ordered_part(value: &[u8]) -> &[u8] {
+    let ordered = match value.first() {
+        Some(b'Z') => 13,
+        // Within a text a zero byte is followed by 0xFF or, at its end, by 0x01.
+        Some(b's') => match value.len().checked_sub(18) {
+            Some(digest) if value[digest..].starts_with(&[0x00, 0x02]) => digest,
+            _ => value.len(),
+        },
+        _ => value.len(),
+    };
+    &value[..ordered.min(value.len())]
 }
 
 /// Stream every relationship whose owner node (source in `out`, target in
@@ -3613,10 +3783,10 @@ mod tests {
         let (_dir, _resources, db, catalog, id) = visibility_fixture();
         let txn = db.begin();
         for (principal, expected) in [("alice", true), ("bob", false)] {
-            let policy = ReadVisibility {
+            let policy = Arc::new(ReadVisibility {
                 principals: vec![principal.into()],
                 ..Default::default()
-            };
+            });
             let visible =
                 node_visible_with_control::<GraphError>(&txn, &catalog, id, &policy, |bytes| {
                     assert_eq!(bytes, 0);
@@ -3626,14 +3796,11 @@ mod tests {
             assert_eq!(visible, expected);
         }
         // The deadline is still asked.
-        let error = node_visible_with_control::<GraphError>(
-            &txn,
-            &catalog,
-            id,
-            &ReadVisibility::default(),
-            |_| Err(GraphError::Catalog("synthetic deadline".into())),
-        )
-        .unwrap_err();
+        let error =
+            node_visible_with_control::<GraphError>(&txn, &catalog, id, &Arc::default(), |_| {
+                Err(GraphError::Catalog("synthetic deadline".into()))
+            })
+            .unwrap_err();
         assert!(matches!(error, GraphError::Catalog(ref text) if text == "synthetic deadline"));
     }
 
@@ -3650,6 +3817,7 @@ mod tests {
         with_grants.knowledge_grants = Some(vec![]);
         assert!(!node_visible(&txn, &catalog, id, &with_grants).unwrap());
         // Document grants learn that the node is a document without paying for its payload.
+        let with_grants = Arc::new(with_grants);
         let hidden =
             node_visible_with_control::<GraphError>(&txn, &catalog, id, &with_grants, |bytes| {
                 assert!(bytes < 16_384);
@@ -3730,10 +3898,10 @@ mod tests {
             })
             .collect();
         txn.commit().unwrap();
-        let policy = ReadVisibility {
+        let policy = Arc::new(ReadVisibility {
             principals: vec!["alice".into()],
             ..Default::default()
-        };
+        });
         let txn = db.begin();
         let first = NodeId(ids[0].0 - ids[0].0 % VISIBLE_PAGE);
         let page = visible_page::<GraphError>(&txn, &catalog, first, &policy, |_| Ok(()));
@@ -3749,9 +3917,12 @@ mod tests {
         policy: &ReadVisibility,
     ) {
         let free = |_| Ok::<_, GraphError>(());
-        let (_, expected, _) = get_node_with_visibility_and_control(txn, catalog, id, policy, free)
-            .unwrap()
-            .unwrap();
+        let record = get_node(txn, id).unwrap().unwrap();
+        let expected = policy.is_visible(
+            get_node_acl(txn, id).unwrap().as_ref(),
+            has_document_id(Some(catalog), id, &record.row),
+        );
+        let policy = &Arc::new(policy.clone());
         let node = txn.get(Cf::Node, &node_key(id)).unwrap().unwrap();
         let acl = txn.get(Cf::Acl, &node_key(id)).unwrap();
         let acl = acl.as_deref();
@@ -3769,10 +3940,98 @@ mod tests {
                 .unwrap()
                 .visible(id, free)
                 .unwrap(),
+            get_node_with_visibility_and_control(txn, catalog, id, policy, free)
+                .unwrap()
+                .unwrap()
+                .1,
             page(),
             page(),
         ];
-        assert_eq!(checks, [expected; 7], "{policy:?} {acl:?}");
+        assert_eq!(checks, [expected; 8], "{policy:?} {acl:?}");
+    }
+
+    /// Past [`SORT_AFTER`] rows the principals are looked up in order, with the same verdicts.
+    #[test]
+    fn many_distinct_rows_are_judged_as_the_first_ones() {
+        let name = |i: usize| format!("p{}", i * 7919 % 400);
+        let policies: Vec<_> = [0, 1, 9, 300]
+            .into_iter()
+            .map(|n| {
+                Arc::new(ReadVisibility {
+                    principals: (0..n).map(name).collect(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let rows: Vec<NodeAcl> = (0..2 * ACL_DECISIONS_MAX)
+            .map(|i| NodeAcl {
+                allow: vec![name(i * 31), name(i * 17 + 5), format!("x{i}")],
+                deny: (i % 3 == 0).then(|| name(i * 13)).into_iter().collect(),
+                ..Default::default()
+            })
+            .collect();
+        let mut decisions = AclDecisions::default();
+        for policy in policies.iter().chain(&policies) {
+            decisions.hold(policy).unwrap();
+            let mut seen = 0;
+            for row in &rows {
+                let bytes = encode_node_acl(row).unwrap();
+                let verdict = decisions.decide(policy, Some(&bytes)).unwrap();
+                assert_eq!(verdict.row, policy.is_visible(Some(row), false));
+                seen += usize::from(verdict.row);
+            }
+            assert_eq!(seen > 0, !policy.principals.is_empty());
+        }
+    }
+
+    /// What a thread remembers of one policy never answers for another: in turns, equal ones
+    /// apart, and one made where another was freed.
+    #[test]
+    fn the_decisions_of_a_policy_are_never_used_for_another() {
+        let (_dir, _resources, db, catalog, id) = visibility_fixture();
+        let txn = db.begin();
+        let policy = |name: &str| {
+            Arc::new(ReadVisibility {
+                principals: vec![name.into()],
+                ..Default::default()
+            })
+        };
+        let missing = NodeId(id.0 + 1);
+        let ask = |id, policy: &Arc<ReadVisibility>| {
+            node_visible_with_control::<GraphError>(&txn, &catalog, id, policy, |_| Ok(()))
+        };
+        let (alice, bob, again) = (policy("alice"), policy("bob"), policy("alice"));
+        for _ in 0..3 {
+            for (reader, sees) in [
+                (&alice, true),
+                (&bob, false),
+                (&again, true),
+                (&alice, true),
+            ] {
+                assert_eq!(ask(id, reader).unwrap(), sees);
+            }
+        }
+        for i in 0..1000 {
+            let mut reader = policy(if i % 2 == 0 { "alice" } else { "bob" });
+            assert_eq!(ask(id, &reader).unwrap(), i % 2 == 0);
+            // Held by the thread, so nobody can change it in place.
+            assert!(Arc::get_mut(&mut reader).is_none());
+        }
+        // Refused each time and for any node, and what was held before still stands.
+        let invalid = policy("");
+        for _ in 0..2 {
+            assert!(ask(id, &invalid).is_err());
+            assert!(ask(missing, &invalid).is_err());
+            assert!(NodeJudge::new(&txn, &catalog, &invalid).is_err());
+            assert!(ask(id, &alice).unwrap());
+            assert!(!ask(missing, &alice).unwrap());
+        }
+        // Another thread has decisions of its own, and lets go of the policy when it ends.
+        std::thread::scope(|s| {
+            let bob = s.spawn(|| ask(id, &bob).unwrap());
+            assert!(!bob.join().unwrap());
+        });
+        assert!(ask(id, &alice).unwrap());
     }
 
     #[test]
@@ -3872,16 +4131,7 @@ mod tests {
         let mut txn = db.begin();
         txn.delete(Cf::Acl, node_key(id));
         for policy in &policies {
-            let expected = get_node_with_visibility_and_control::<GraphError>(
-                &txn,
-                &catalog,
-                id,
-                policy,
-                |_| Ok(()),
-            )
-            .unwrap()
-            .unwrap()
-            .1;
+            let expected = policy.is_visible(None, false);
             assert_eq!(node_visible(&txn, &catalog, id, policy).unwrap(), expected);
         }
     }

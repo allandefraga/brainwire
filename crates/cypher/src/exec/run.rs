@@ -11,6 +11,9 @@ use super::*;
 use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
 use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod topk;
 
 pub(super) type Row = Vec<Val>;
 
@@ -35,6 +38,7 @@ impl From<StoreError> for Flow {
 }
 pub(super) type Emit<'e> = dyn FnMut(Row) -> Result<(), Flow> + 'e;
 type NodeCandidate<'a> = dyn FnMut(NodeId, Option<&[u8]>) -> Result<(), Flow> + 'a;
+type Walk<'a> = &'a mut dyn FnMut(&mut NodeCandidate<'_>) -> Result<(), Flow>;
 
 pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
     match result {
@@ -52,7 +56,7 @@ pub(super) struct Env<'a> {
     pub newer: std::cell::OnceCell<Catalog>,
     pub params: &'a BTreeMap<String, Value>,
     pub budget: &'a Budget<'a>,
-    pub visibility: Option<&'a ReadVisibility>,
+    pub visibility: Option<&'a Arc<ReadVisibility>>,
     pub checkpoint_dir: Option<&'a std::path::Path>,
     pub vars: &'a Vars,
     pub cache: NodeCache,
@@ -373,16 +377,7 @@ pub(super) fn run_blocking(
         clear_caches(env);
         let segment = &ops[start..end];
         if let Op::Project(projection) = &ops[end] {
-            let ctx = env.ctx(txn);
-            if let Some(rows) = parallel::project(&ctx, segment, projection, input.held())? {
-                input = rows;
-                start = end + 1;
-                continue;
-            }
-            let acc = accumulate(&ctx, segment, projection, &mut || input.next(ctx.budget))?;
-            // The rows it replaces, and their spill files, go first.
-            drop(input);
-            input = acc.finish(&ctx)?;
+            input = topk::project(&env.ctx(txn), segment, projection, input)?;
         } else if let Some(plan) = ops[end].batched() {
             let keep = end + 1 < ops.len();
             input = super::subquery::in_transactions(txn, env, segment, plan, input, keep)?;
@@ -405,6 +400,22 @@ pub(super) fn run_blocking(
         start = end + 1;
     }
     Ok((start, input))
+}
+
+/// Runs `segment` over `input`, into the projection that ends it, on several threads if it can.
+fn project_rows(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    projection: &ProjectPlan,
+    mut input: Rows,
+) -> Result<Rows, ExecError> {
+    if let Some(rows) = parallel::project(ctx, segment, projection, input.held())? {
+        return Ok(rows);
+    }
+    let acc = accumulate(ctx, segment, projection, &mut || input.next(ctx.budget))?;
+    // The rows it replaces, and their spill files, go first.
+    drop(input);
+    acc.finish(ctx)
 }
 
 /// Runs `segment` over the rows `next` hands out, into the projection that ends it.
@@ -598,7 +609,9 @@ pub(super) fn stream(
 enum AggState {
     Count(i64),
     Sum {
-        int: i64,
+        /// Wide enough for any number of rows: whether the sum fits is asked of the whole of it,
+        /// so it does not depend on the order of the rows or on how threads share them.
+        int: i128,
         float: f64,
         floats: bool,
     },
@@ -674,6 +687,7 @@ fn encode_states(out: &mut Vec<u8>, states: &[AggState], seen: &[Option<HashSet<
             }
             AggState::Sum { int, float, floats } => {
                 out.push(1);
+                spill::put_u64(out, (*int >> 64) as u64);
                 spill::put_u64(out, *int as u64);
                 spill::put_u64(out, float.to_bits());
                 out.push(u8::from(*floats));
@@ -737,7 +751,7 @@ fn decode_states(input: &mut spill::Cursor<'_>) -> Result<Decoded, ExecError> {
         states.push(match input.u8()? {
             0 => AggState::Count(input.u64()? as i64),
             1 => AggState::Sum {
-                int: input.u64()? as i64,
+                int: (i128::from(input.u64()? as i64) << 64) | i128::from(input.u64()?),
                 float: f64::from_bits(input.u64()?),
                 floats: input.u8()? != 0,
             },
@@ -1184,12 +1198,16 @@ impl<'p> Accumulator<'p> {
     }
 
     pub(super) fn push(&mut self, ctx: &Context<'_, '_>, row: Row) -> Result<(), Flow> {
+        self.pushed += 1;
+        self.push_at(ctx, row, self.origin | self.pushed)
+    }
+
+    /// [`Self::push`] of a row whose place among its equals is `position`.
+    fn push_at(&mut self, ctx: &Context<'_, '_>, row: Row, position: u64) -> Result<(), Flow> {
         if self.limit == 0 {
             return Err(Flow::Stop);
         }
         let _scope = ctx.budget.scope();
-        self.pushed += 1;
-        let position = self.origin | self.pushed;
         if (self.plan.aggregate.is_some() || self.plan.distinct) && short(ctx, self.held) {
             self.spill(ctx)?;
         }
@@ -1739,9 +1757,7 @@ fn merge_state(
             },
         ) => {
             if !*floats && !fl2 {
-                *int = int
-                    .checked_add(i2)
-                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?;
+                *int += i2;
             } else {
                 let mine = if *floats { *float } else { *int as f64 };
                 *float = mine + if fl2 { f2 } else { i2 as f64 };
@@ -1839,10 +1855,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
     match state {
         AggState::Count(n) => *n += 1,
         AggState::Sum { int, float, floats } => match value {
-            Val::Int(i) if !*floats => match int.checked_add(i) {
-                Some(total) => *int = total,
-                None => return Err(ExecError::statement(ARITHMETIC, "integer overflow in sum")),
-            },
+            Val::Int(i) if !*floats => *int += i128::from(i),
             other => {
                 if !*floats {
                     *float = *int as f64;
@@ -1946,7 +1959,10 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
             if floats {
                 Val::Float(float)
             } else {
-                Val::Int(int)
+                Val::Int(
+                    i64::try_from(int)
+                        .map_err(|_| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?,
+                )
             }
         }
         AggState::Avg { sum, n } => {
@@ -2042,26 +2058,76 @@ fn label_hidden(ctx: &Context<'_, '_>, label: &str) -> Result<bool, Flow> {
         .label_hidden(ty.id, |tables| policy.reads_tables(tables))?)
 }
 
-/// A pattern with an unbound node of a hidden label matches nothing.
+/// A pattern with an unbound node of a hidden label matches nothing. `false` also when an
+/// expression evaluated on the way to that node could fail: a label with nothing in it and one
+/// whose nodes are hidden another way must not differ in whether it does.
 fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     if ctx.visibility.is_none_or(|p| !p.tables_engaged()) {
         return Ok(false);
     }
+    let mut nodes = vec![];
     for step in steps {
-        let node = match &step.kind {
-            StepKind::Anchor(node) => node,
-            StepKind::Expand(expand) => &expand.to,
-            StepKind::Path { .. } | StepKind::Shortest(_) => continue,
+        let (node, rel_props, anchor) = match &step.kind {
+            StepKind::Anchor(node) => (node, [].as_slice(), true),
+            StepKind::Expand(expand) => (&expand.to, expand.rel_props.as_slice(), false),
+            StepKind::Path { .. } => continue,
+            StepKind::Shortest(_) => return Ok(false),
         };
+        nodes.push(node.slot);
+        let safe = |e: &Expr| safe_value(ctx, &nodes, e);
         if !node.bound {
             for label in &node.labels {
                 if label_hidden(ctx, label)? {
-                    return Ok(true);
+                    return Ok(!anchor || node.access.values().into_iter().all(safe));
                 }
             }
         }
+        if !node.props.iter().chain(rel_props).all(|(_, e)| safe(e))
+            || !step.filters.iter().all(|test| safe_test(ctx, &nodes, test))
+        {
+            return Ok(false);
+        }
+        if let StepKind::Expand(expand) = &step.kind {
+            nodes.extend(expand.length.is_none().then_some(expand.rel));
+        }
     }
     Ok(false)
+}
+
+/// Whether evaluating `e` cannot fail: a value given, or a property of one of the `elements`.
+fn safe_value(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    match e {
+        Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Prop(base, _) => {
+            matches!(base.as_ref(), Expr::Var(v) if ctx.vars.slot(v).is_some_and(|s| elements.contains(&s)))
+        }
+        Expr::List(items) => items.iter().all(|e| safe_value(ctx, elements, e)),
+        _ => false,
+    }
+}
+
+/// The same of a condition.
+fn safe_test(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    let value = |e: &Expr| safe_value(ctx, elements, e);
+    match e {
+        Expr::Cmp(a, _, b) => value(a) && value(b),
+        Expr::Text(a, op, b) => *op != TextOp::Regex && value(a) && value(b),
+        Expr::IsNull(e, _) => value(e),
+        Expr::In(a, b) => {
+            let list = match b.as_ref() {
+                Expr::List(_) => value(b),
+                Expr::Literal(list) => matches!(list, Value::List(_)),
+                Expr::Param(name) => matches!(ctx.params.get(name), Some(Value::List(_))),
+                _ => false,
+            };
+            list && value(a)
+        }
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
+            safe_test(ctx, elements, a) && safe_test(ctx, elements, b)
+        }
+        Expr::Not(e) => safe_test(ctx, elements, e),
+        _ => false,
+    }
 }
 
 pub(super) fn run_match(
@@ -2131,7 +2197,7 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
     };
     match &step.kind {
         // The anchor tests the step's filters on its own row before copying it.
-        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, &mut |row| {
+        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, None, &mut |row| {
             steps(ctx, rest, row, emit)
         }),
         StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
@@ -2265,6 +2331,25 @@ pub(super) fn wide_lookup(
         Err(Flow::Stop) => Ok(early),
         Err(Flow::Error(error)) => Err(error),
     }
+}
+
+/// Whether the label read in entity id order fills the page of `projection` before the index of
+/// `node` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads about
+/// `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
+/// Asked only for a list, which had no index before: a value or a range is often a run of ids
+/// (the newest rows), and the walk passes the nodes of every other label too.
+pub(super) fn label_first(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    projection: &ProjectPlan,
+) -> bool {
+    let rows = |e: &Option<Expr>| e.as_ref().map_or(Ok(0), |e| eval::limit(e, ctx));
+    let (Ok(skip), Ok(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
+        return false; // raised where the page is cut
+    };
+    let page = skip.saturating_add(limit) as u64;
+    let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
+    wide_lookup(ctx, node, page, most).unwrap_or(false)
 }
 
 /// Probe only when an index supplies a conservative set of physical edges.
@@ -2796,11 +2881,13 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
     }
 }
 
+/// Binds `node` to each candidate of its access path, or of `walk` in its place.
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     filters: &[Expr],
     row: Row,
+    walk: Option<Walk<'_>>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     if matches!(node.access, Access::Empty) {
@@ -2835,6 +2922,9 @@ fn anchor(
         };
         bind_node(ctx, node, id, value, rest)
     };
+    if let Some(walk) = walk {
+        return walk(&mut candidate);
+    }
     let ty = node
         .labels
         .first()
@@ -3021,17 +3111,30 @@ fn anchor(
                 (None, Some(p)) => p.clone(),
                 (None, None) => String::new(),
             };
-            store::visit_entities_from::<Flow>(ctx.txn, &from, |entity_id, node_ty, id| {
-                if upper.as_deref().is_some_and(|u| entity_id > u)
-                    || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
-                {
-                    return Ok(false);
-                }
-                if node_ty == ty.id {
-                    candidate(id, None)?;
-                }
-                Ok(true)
-            })
+            // The key of a node made without an id starts with `~`. Its id reads as null, which
+            // no bound takes and which comes after every text.
+            let open = lower.is_none() && upper.is_none() && prefix.is_none();
+            let (named, after) = ("~", "\u{7f}");
+            let parts = [
+                (from.as_str(), Some(named)),
+                (from.as_str().max(after), None),
+                (named, Some(after)),
+            ];
+            for (start, end) in &parts[..if open { 3 } else { 2 }] {
+                store::visit_entities_from::<Flow>(ctx.txn, start, |entity_id, node_ty, id| {
+                    if end.is_some_and(|end| entity_id >= end)
+                        || upper.as_deref().is_some_and(|u| entity_id > u)
+                        || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
+                    {
+                        return Ok(false);
+                    }
+                    if node_ty == ty.id {
+                        candidate(id, None)?;
+                    }
+                    Ok(true)
+                })?;
+            }
+            Ok(())
         }
         Access::IndexEq(field, expr) => {
             let ty = ty.expect("index access has a label");
@@ -3284,6 +3387,22 @@ pub(super) fn rel_props_ok(
     Ok(true)
 }
 
+/// Whether `expand` may end on `other` over `rel`. The properties of a visible end are asked for
+/// only over a relationship the reader sees too: asking can fail.
+fn hop_ok(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    other: NodeId,
+    rel: &Relationship,
+    row: &[Val],
+) -> Result<bool, ExecError> {
+    Ok(
+        (expand.to.props.is_empty() || graph::edge_visible(ctx, rel)?)
+            && node_ok(ctx, &expand.to, other, row)?
+            && rel_props_ok(ctx, &expand.rel_props, rel, row)?,
+    )
+}
+
 /// Try one adjacency entry of `from`; binds the relationship and target.
 fn try_edge(
     ctx: &Context<'_, '_>,
@@ -3298,17 +3417,11 @@ fn try_edge(
     if rel_used(row, &expand.distinct_from, &rel) {
         return Ok(());
     }
-    if expand.to.bound
-        && (row[expand.to.slot] != Val::Node(edge.other)
-            || !node_ok(ctx, &expand.to, edge.other, row)?)
-    {
+    if expand.to.bound && row[expand.to.slot] != Val::Node(edge.other) {
         return Ok(());
     }
     let mut rest = || {
-        if !expand.to.bound && !node_ok(ctx, &expand.to, edge.other, row)? {
-            return Ok(());
-        }
-        if !rel_props_ok(ctx, &expand.rel_props, &rel, row)? {
+        if !hop_ok(ctx, expand, edge.other, &rel, row)? {
             return Ok(());
         }
         let mut next_row = row.to_vec();
@@ -3515,8 +3628,7 @@ fn expand_from(
                     let _scope = ctx.budget.scope();
                     let rel = relationship(from, &edge, cf);
                     if !rel_used(&row, &expand.distinct_from, &rel)
-                        && node_ok(ctx, &expand.to, edge.other, &row)?
-                        && rel_props_ok(ctx, &expand.rel_props, &rel, &row)?
+                        && hop_ok(ctx, expand, edge.other, &rel, &row)?
                     {
                         matches += 1;
                     }
@@ -3818,6 +3930,7 @@ mod merge_budget_tests {
             limit: None,
             where_: None,
             presorted: false,
+            by_entity: false,
         }
     }
 
@@ -4203,10 +4316,10 @@ mod merge_budget_tests {
         let vars = Vars::default();
         let cache = NodeCache::default();
         let budget = Budget::new(ExecutionLimits::default(), None);
-        let visibility = ReadVisibility {
+        let visibility = Arc::new(ReadVisibility {
             principals: vec!["alice".into()],
             ..Default::default()
-        };
+        });
         let check = |txn: &Txn<'_>, bound| {
             let context = Context {
                 txn,
@@ -4271,10 +4384,10 @@ mod merge_budget_tests {
         let catalog = db.catalog().unwrap().unwrap();
         let params = BTreeMap::new();
         let vars = Vars::default();
-        let denied = ReadVisibility {
+        let denied = Arc::new(ReadVisibility {
             deny_all: true,
             ..Default::default()
-        };
+        });
         let cache = NodeCache::default();
         let budget = Budget::new(
             ExecutionLimits {
@@ -4306,10 +4419,17 @@ mod merge_budget_tests {
             prefetch: Default::default(),
         };
         let mut emitted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            emitted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                emitted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(emitted, 0);
         assert!(cache.0.borrow().is_none());
@@ -4329,10 +4449,17 @@ mod merge_budget_tests {
             ..context
         };
         let mut counted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            counted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                counted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(counted, 1);
         assert!(small_cache.0.borrow().is_none());

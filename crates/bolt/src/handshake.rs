@@ -2,7 +2,7 @@
 
 pub const MAGIC: [u8; 4] = [0x60, 0x60, 0xB0, 0x17];
 
-const SUPPORTED: [(u8, u8); 4] = [(5, 4), (5, 3), (5, 2), (5, 1)];
+pub(crate) const SUPPORTED: [(u8, u8); 4] = [(5, 4), (5, 3), (5, 2), (5, 1)];
 
 pub fn negotiate(proposals: &[u8; 16]) -> Option<(u8, u8)> {
     for p in proposals.chunks(4) {

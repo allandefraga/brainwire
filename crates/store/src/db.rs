@@ -44,6 +44,18 @@ const TYPED_PROPERTY_FAMILY: &str = "typed_properties_v1";
 /// Holds nothing: it is there once a row may hold a date, a time or a duration, so that a
 /// server that cannot read those refuses to open the store.
 const TEMPORAL_FAMILY: &str = "temporal_values_v1";
+/// Holds nothing: it is there once an index has the entries of
+/// [`brainwire_core::schema::NodeType::extended_indexes`], because a server that does not know
+/// them misses rows, and writes nodes without them.
+const EXTENDED_INDEX_FAMILY: &str = "scalar_index_v3";
+/// The families a store may have beside [`COLUMN_FAMILIES`], the ledger and the typed ones.
+const OPTIONAL_FAMILIES: [&str; 5] = [
+    RELATIONSHIP_INDEX_FAMILY,
+    TEMPORAL_FAMILY,
+    EXTENDED_INDEX_FAMILY,
+    VECTOR_INDEX_FAMILY,
+    crate::bulk::PENDING_FAMILY,
+];
 
 pub const COLUMN_FAMILIES: [&str; 11] = [
     "meta", "node", "pk", "out", "in", "lbl", "idx", "ident", "event", "acl", "note",
@@ -516,9 +528,6 @@ impl Database {
             // The open creates them.
             crate::standby::forget(path)?;
         }
-        let relationship_indexes = existing_families
-            .iter()
-            .any(|name| name == RELATIONSHIP_INDEX_FAMILY);
         let typed = create_typed
             || existing_families
                 .iter()
@@ -527,25 +536,11 @@ impl Database {
             .iter()
             .copied()
             .chain(ledger.then_some(request_ledger::FAMILY))
-            .chain(relationship_indexes.then_some(RELATIONSHIP_INDEX_FAMILY))
             .chain(typed.then_some(TYPED_PROPERTY_FAMILY))
             .chain(
-                existing_families
-                    .iter()
-                    .any(|name| name == TEMPORAL_FAMILY)
-                    .then_some(TEMPORAL_FAMILY),
-            )
-            .chain(
-                existing_families
-                    .iter()
-                    .any(|name| name == VECTOR_INDEX_FAMILY)
-                    .then_some(VECTOR_INDEX_FAMILY),
-            )
-            .chain(
-                existing_families
-                    .iter()
-                    .any(|name| name == crate::bulk::PENDING_FAMILY)
-                    .then_some(crate::bulk::PENDING_FAMILY),
+                OPTIONAL_FAMILIES
+                    .into_iter()
+                    .filter(|family| existing_families.iter().any(|name| name == family)),
             )
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
         let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
@@ -585,15 +580,16 @@ impl Database {
             records: res.records(),
             bulk_watch: Default::default(),
         };
-        if !create_typed
-            && database
-                .catalog()?
-                .is_some_and(|catalog| catalog.has_property_types())
-                != typed
-        {
+        let catalog = database.catalog()?;
+        let typed_catalog = catalog.as_ref().is_some_and(|c| c.has_property_types());
+        if !create_typed && typed_catalog != typed {
             return Err(StoreError::Corrupt(
                 "typed properties catalog and storage format disagree".into(),
             ));
+        }
+        // A build between two versions declared them without the marker.
+        if catalog.is_some_and(|c| c.has_extended_index()) {
+            database.ensure_extended_index_format()?;
         }
         database
             .committer
@@ -717,17 +713,33 @@ impl Database {
 
     /// Before the first commit that stores a date, a time or a duration.
     pub(crate) fn ensure_temporal_format(&self) -> Result<(), StoreError> {
-        if self.has_temporal_format() {
+        self.ensure_marker(TEMPORAL_FAMILY)
+    }
+
+    /// Before the commit that declares the first extended index, so that no older server can
+    /// write a node past it, not even while the index is empty.
+    pub(crate) fn ensure_extended_index_format(&self) -> Result<(), StoreError> {
+        self.ensure_marker(EXTENDED_INDEX_FAMILY)
+    }
+
+    fn ensure_marker(&self, family: &str) -> Result<(), StoreError> {
+        if self.db.cf_handle(family).is_some() {
             return Ok(());
         }
         let options = self
             .family_format
             .lock()
             .map_err(|_| StoreError::Catalog("family format lock poisoned".into()))?;
-        if !self.has_temporal_format() {
-            self.create_family(TEMPORAL_FAMILY, &options)?;
+        if self.db.cf_handle(family).is_none() {
+            self.create_family(family, &options)?;
         }
         Ok(())
+    }
+
+    /// Whether an extended index was ever declared here: a server older than them refuses to
+    /// open this store.
+    pub fn has_extended_index_format(&self) -> bool {
+        self.db.cf_handle(EXTENDED_INDEX_FAMILY).is_some()
     }
 
     /// Whether a date, a time or a duration was ever stored here: a server older than them

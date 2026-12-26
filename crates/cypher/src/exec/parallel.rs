@@ -5,6 +5,7 @@
 use super::plan::*;
 use super::run::{stream, Accumulator, Flow, Row, Rows};
 use super::*;
+use brainwire_core::threads::spawn_scoped;
 use brainwire_store::graph as store;
 
 /// Labels smaller than this scan on the calling thread.
@@ -44,8 +45,7 @@ pub(super) fn project(
     }
     match &projection.aggregate {
         // The distinct values of two workers merge in no particular order, which these do not
-        // depend on (a collect keeps its own). A sum does: it can overflow on the way, and
-        // floats round differently.
+        // depend on (a collect keeps its own). A sum of floats does.
         Some(agg)
             if agg.aggs.iter().any(|a| {
                 a.distinct && !matches!(a.func.as_str(), "count" | "min" | "max" | "collect")
@@ -56,6 +56,10 @@ pub(super) fn project(
         Some(_) => {}
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
+    }
+    // Nothing is asked for: one thread stops at the first row, before a later one can fail.
+    if (projection.limit.as_ref()).is_some_and(|e| matches!(eval::limit(e, ctx), Ok(0))) {
+        return Ok(None);
     }
     or_one_thread(ctx, || {
         let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
@@ -182,14 +186,14 @@ fn run_workers<T: Send>(
     let work = &work;
     // Memory of this thread, and of each worker that is done, waits for the last worker.
     let parked = ctx.budget.park();
-    let partials: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = partitions
+    let partials: Result<Vec<_>, ExecError> = std::thread::scope(|scope| {
+        let handles: Result<Vec<_>, _> = partitions
             .into_iter()
             .zip(budgets)
             .enumerate()
             .map(|(index, (partition, budget))| {
                 let verdicts = verdicts.clone();
-                scope.spawn(move || {
+                spawn_scoped(scope, move || {
                     let cache = NodeCache::worker(verdicts);
                     let worker = Context {
                         txn,
@@ -211,12 +215,14 @@ fn run_workers<T: Send>(
                 })
             })
             .collect();
-        handles
+        // Without one of them there is no answer; the scope waits for the others.
+        Ok(handles?
             .into_iter()
             .map(|handle| handle.join().expect("scan worker panicked"))
-            .collect()
+            .collect())
     });
     drop(parked);
+    let partials = partials?;
     if let Err(error) = ctx.budget.absorb_worker_reservations(
         &mut reservations,
         partials.iter().map(|(_, high_water, _)| *high_water),
@@ -344,7 +350,7 @@ pub(super) fn stream_leased(
             let failure = &failure;
             let slot = scan.slot;
             let verdicts = verdicts.clone();
-            handles.push(scope.spawn(move || {
+            let started = spawn_scoped(scope, move || {
                 let cache = NodeCache::worker(verdicts);
                 let worker = Context {
                     txn,
@@ -405,9 +411,21 @@ pub(super) fn stream_leased(
                 }
                 // Done, but its memory stays reserved until the last worker is.
                 budget.park()
-            }));
+            });
+            match started {
+                Ok(handle) => handles.push(handle),
+                Err(refused) => {
+                    if !cancellation.swap(true, Ordering::AcqRel) {
+                        *failure.lock().expect("scan error mutex poisoned") = Some(refused.into());
+                    }
+                    break;
+                }
+            }
         }
         'ranges: for receiver in &receivers {
+            if cancellation.load(Ordering::Acquire) {
+                break;
+            }
             while let Ok(page) = receiver.recv() {
                 if cancellation.load(Ordering::Acquire) {
                     break 'ranges;

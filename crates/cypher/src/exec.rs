@@ -41,6 +41,7 @@ use brainwire_store::{
     txn::{Cf, Changes, Txn, TxnError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const ASSERT_NODE_STATE: &str = "db.assertNodeState";
 
@@ -183,6 +184,15 @@ pub enum ExecError {
     External { code: &'static str, message: String },
 }
 
+impl From<brainwire_core::threads::Refused> for ExecError {
+    fn from(refused: brainwire_core::threads::Refused) -> Self {
+        Self::External {
+            code: brainwire_core::threads::NO_THREADS,
+            message: refused.to_string(),
+        }
+    }
+}
+
 /// The Bolt codes of [`ExecError::Statement`].
 pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
 pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";
@@ -303,7 +313,7 @@ struct Context<'a, 'db> {
     catalog: &'a Catalog,
     params: &'a BTreeMap<String, Value>,
     budget: &'a Budget<'a>,
-    visibility: Option<&'a ReadVisibility>,
+    visibility: Option<&'a Arc<ReadVisibility>>,
     checkpoint_dir: Option<&'a std::path::Path>,
     vars: &'a plan::Vars,
     /// The node a scan is positioned on, with its stored bytes.
@@ -544,8 +554,9 @@ pub struct QueryTransaction<'db> {
     limits: ExecutionLimits,
     transaction_deadline: Option<std::time::Instant>,
     reservation: Option<budget::Reservation>,
-    visibility: Option<ReadVisibility>,
+    visibility: Option<Arc<ReadVisibility>>,
     ran: bool,
+    outlasts: bool,
     replicated_mode: bool,
     identified_write: bool,
     checkpoint_dir: Option<std::path::PathBuf>,
@@ -603,6 +614,7 @@ impl<'db> QueryTransaction<'db> {
             ))),
             visibility: None,
             ran: false,
+            outlasts: false,
             replicated_mode: false,
             identified_write: false,
             checkpoint_dir: None,
@@ -704,7 +716,7 @@ impl<'db> QueryTransaction<'db> {
         policy
             .validate()
             .map_err(|error| ExecError::Semantic(error.to_string()))?;
-        self.visibility = Some(policy);
+        self.visibility = Some(Arc::new(policy));
         Ok(self)
     }
 
@@ -738,6 +750,12 @@ impl<'db> QueryTransaction<'db> {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// True if the last query may have left what no rollback undoes, however it ended: the
+    /// batches `CALL { } IN TRANSACTIONS` committed, or a checkpoint.
+    pub fn outlasts_rollback(&self) -> bool {
+        self.outlasts
     }
 
     /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
@@ -1068,6 +1086,7 @@ impl<'db> QueryTransaction<'db> {
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
+        self.outlasts = false;
         // `EXPLAIN` returns the plan instead of running it.
         let (explain, query) = match explain_prefix(query) {
             Some(rest) => (true, rest),
@@ -1217,6 +1236,11 @@ impl<'db> QueryTransaction<'db> {
             self.fail();
             return Err(error);
         }
+        self.outlasts = !explain
+            && query.deep_clauses().iter().any(|clause| {
+                batched(clause)
+                    || matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            });
         let asserts_node_state = query
             .clauses
             .iter()
@@ -1758,7 +1782,7 @@ fn execute_clauses_with<T: FromOutput>(
     limits: ExecutionLimits,
     source_bytes: usize,
     reservation: Option<&budget::Reservation>,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     checkpoint_dir: Option<&std::path::Path>,
     (hybrid, explain, cancellation): (
         Option<&hybrid::Run>,
@@ -1886,7 +1910,7 @@ fn counted_query(
     txn: &Txn<'_>,
     catalog: &Catalog,
     query: &Query,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     hybrid: Option<&hybrid::Run>,
 ) -> Result<Option<Query>, ExecError> {
     use crate::ast::{Direction, Expr};

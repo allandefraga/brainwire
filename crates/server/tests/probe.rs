@@ -193,7 +193,12 @@ fn native_probe_preserves_loopback_auth_opt_in_and_credentialless_modes() {
             stream.read_exact(&mut greeting).unwrap();
             assert_eq!(&greeting[..4], &[0x60, 0x60, 0xb0, 0x17]);
             stream.write_all(&[0, 0, 4, 5]).unwrap();
-            assert_eq!(message(&mut stream), [0xb1, 0x01, 0xa0]);
+            // HELLO says only what it is: a full server keeps places for a probe.
+            let agent = format!("brainwire-probe/{}", env!("CARGO_PKG_VERSION"));
+            let mut hello = b"\xb1\x01\xa1\x8auser_agent\xd0".to_vec();
+            hello.push(agent.len() as u8);
+            hello.extend_from_slice(agent.as_bytes());
+            assert_eq!(message(&mut stream), hello);
             let success = [0, 3, 0xb1, 0x70, 0xa0, 0, 0];
             stream.write_all(&success).unwrap();
             if mode == "handshake" {

@@ -373,12 +373,25 @@ impl ReadVisibility {
     /// A matching deny takes precedence over every positive grant.
     /// Callers validate metadata before evaluating; absent metadata is row-denied.
     pub fn is_visible(&self, acl: Option<&NodeAcl>, has_document_id: bool) -> bool {
+        self.is_visible_by(acl, has_document_id, |names| {
+            overlap(&self.principals, names)
+        })
+    }
+
+    /// [`Self::is_visible`] for a caller with a faster way to tell whether any of `names` is
+    /// one of `principals`.
+    pub fn is_visible_by(
+        &self,
+        acl: Option<&NodeAcl>,
+        has_document_id: bool,
+        is_principal: impl Fn(&[String]) -> bool,
+    ) -> bool {
         if self.deny_all {
             return false;
         }
         let empty = NodeAcl::default();
         let acl = acl.unwrap_or(&empty);
-        if overlap(&self.principals, &acl.deny) {
+        if is_principal(&acl.deny) {
             return false;
         }
         if let Some(grants) = &self.knowledge_grants {
@@ -405,7 +418,7 @@ impl ReadVisibility {
         if self.principals.is_empty() {
             return false;
         }
-        let row = overlap(&self.principals, &acl.allow);
+        let row = is_principal(&acl.allow);
         let Some(allowed) = &self.allowed_connectors else {
             return row;
         };

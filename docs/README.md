@@ -78,7 +78,6 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |
 | Experimental second server, promoted by hand | [Standby](standby.md) |
-| Explore the managed pilot plan | [Scope and readiness checks](managed-pilot.md) |
 
 ## Design records
 
@@ -113,6 +112,5 @@ current release.
 
 - [Production-readiness work](production-readiness-roadmap.md).
 - [Longer-term roadmap](../ROADMAP-v2.md).
-- [Archived October 2026 beta plan](2026-10-pilot-roadmap.md).
 
 `design/` and `superpowers/` hold engineering proposals and decisions.

@@ -239,9 +239,10 @@ with connect(
 
 The example checks pooled sockets idle for 30 seconds before reuse. This is
 below the proxy's 60-second idle timeout and the native server's 300-second IO
-default. A query that runs longer than the proxy's inactivity limit can lose
-its connection even while the engine continues working. If no acknowledgement
-arrives, treat the mutation outcome as unknown and reconcile durable IDs or
+default. A query that runs longer than the proxy's inactivity limit keeps its
+connection: the server sends an empty chunk every 10 seconds
+([limits](connection-limits.md#connections-behind-a-proxy)). If no acknowledgement
+arrives for another reason, treat the mutation outcome as unknown and reconcile durable IDs or
 checkpoints before retrying. Proxy expiry is not native query cancellation or
 graceful drain.
 

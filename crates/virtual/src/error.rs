@@ -86,7 +86,7 @@ impl VirtualError {
                     "Neo.ClientError.Statement.SyntaxError"
                 }
                 ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
-                ExecError::Statement { code, .. } => code,
+                ExecError::Statement { code, .. } | ExecError::External { code, .. } => code,
                 ExecError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
                 ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
                 _ => "Neo.DatabaseError.General.UnknownError",

@@ -38,7 +38,8 @@ fn open(path: &std::path::Path) -> (Database, Catalog) {
             "edges":[{"type":"NEXT","from":{"label":"Item"},"to":{"label":"Item"}}]}"#,
     )
     .unwrap();
-    let catalog = db.apply_ontology(&mapping).unwrap();
+    // Its index takes no format of its own (`extended_index_format.rs`).
+    let catalog = db.apply_replica_ontology(&mapping).unwrap();
     (db, catalog)
 }
 

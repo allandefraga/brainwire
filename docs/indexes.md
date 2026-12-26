@@ -87,6 +87,12 @@ index over long texts stays small. Equality and `IN` still go straight to the va
 compares the whole text. An index made before v0.46 keeps whole texts: it still answers, and
 takes the smaller form when it is dropped and created again.
 
+**Going back to an earlier version.** An index made by v0.46 or later has entries that v0.45 can
+neither read nor write, so from the commit that declares the first one (`CREATE INDEX`, or a new
+property in `indexed_fields`) v0.45 refuses to open the graph and names `scalar_index_v3`. That
+holds after the index is dropped too. Take a [checkpoint](checkpoints.md) first if you may go back.
+A graph with only older indexes opens in both versions, with the same answers.
+
 Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.
@@ -114,6 +120,33 @@ Use the [connected TUI Indexes pane](connected-status.md) to inspect a running
 server's declarations and readiness. The offline `shell --overview --view query`
 panel also explains the selected graph's indexes and query path; stop the server
 before opening its local files. These views do not execute the displayed queries.
+
+### The first rows in the order of an index
+
+A page sorted by an indexed property is read from the index in that order, and the read stops
+once the page is full and the nodes tied with its last row were seen:
+
+```cypher
+MATCH (d:Doc) WHERE d.score >= 0.8 RETURN d.entity_id, d.score ORDER BY d.score DESC, d.entity_id LIMIT 10
+MATCH (d:Doc) WHERE d.score IS NOT NULL RETURN d.entity_id ORDER BY d.score DESC LIMIT 10
+MATCH (d:Doc) RETURN d.entity_id ORDER BY d.score LIMIT 10
+```
+
+It works for `RETURN` and `WITH`, with `SKIP`, more sort keys after the first and more
+conditions in the `WHERE`, when:
+
+- the pattern is one node with one label, in a query that starts with it, and the rows are not
+  grouped or made `DISTINCT`;
+- the first sort key is the property itself;
+- the `WHERE` has a range, a `STARTS WITH` or `IS NOT NULL` on it, or the order is ascending.
+  In descending order null comes first, and an index does not hold the nodes without a value, so
+  add `IS NOT NULL` when you do not want them;
+- without a range, the index was made by v0.46 or later, and no node the reader sees has a list,
+  a map, a duration or NaN there.
+
+Where the `WHERE` or the reader's permission rejects most nodes, or very many are tied, the
+read ends after about 1,000 entries and four more for each row of the page (fewer in a small label),
+and the query runs as it did without it.
 
 ## Run the small index diagnostic
 

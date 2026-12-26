@@ -117,3 +117,54 @@ tests:
             exp_annotations:
               summary: "a failed a request through a fault of its own"
               description: "A failure of class database is not the client's query. Read the server log around this time and the audit log for the statement."
+
+  - name: a certificate fires in its last 14 days, not before
+    interval: 1m
+    input_series:
+      # The clock of the test starts at 0. It expires on day 20.
+      - series: 'brainwire_tls_certificate_expiry_timestamp_seconds{job="brainwire", instance="a"}'
+        values: '1728000+0x10080'
+    alert_rule_test:
+      - eval_time: 5d
+        alertname: BrainwireCertificateExpires
+      - eval_time: 7d
+        alertname: BrainwireCertificateExpires
+        exp_alerts:
+          - exp_labels: {severity: critical, job: brainwire, instance: a}
+            exp_annotations:
+              summary: "The TLS certificate of a expires in less than 14 days"
+              description: "Clients that check it cannot connect after that. Put the new certificate and key in place of the files; the server reads them again within seconds, without a restart. If they are renewed by a tool, find out why it did not."
+
+  - name: clients that cannot connect fire, clients that come and go do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="client"}'
+        values: '0+600x30'
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="tls_timeout"}'
+        values: '0+1x30'
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="tls_failed"}'
+        values: '0+5x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BrainwireClientsCannotConnect
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: a, reason: tls_failed}
+            exp_annotations:
+              summary: "a closed more than 20 connections in 10 minutes before a login (tls_failed)"
+              description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. proxy_header: a proxy in server.proxy_protocol_from sends no header. The server log has the address of the last one, once a minute."
+
+  - name: a refused thread fires
+    interval: 1m
+    input_series:
+      - series: 'brainwire_threads_refused_total{job="brainwire", instance="a"}'
+        values: '0 0 0 0 0 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BrainwireThreadsRefused
+      - eval_time: 7m
+        alertname: BrainwireThreadsRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: a}
+            exp_annotations:
+              summary: "The system refused a a thread"
+              description: "Requests failed with an error that clients try again. Raise the limit of processes of the container (pids limit) or user (ulimit -u), or lower server.max_connections."

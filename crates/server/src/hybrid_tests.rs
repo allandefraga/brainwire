@@ -2720,6 +2720,29 @@ fn a_transaction_reads_one_snapshot_on_both_sides() {
     assert_eq!(fresh.run(q, &p).map(rows).unwrap(), ["Int(9)"]);
 }
 
+/// The plan a restricted reader is shown stays the same when others write what it may not read.
+#[test]
+fn a_plan_does_not_tell_a_restricted_reader_of_a_write() {
+    let Some(fx) = fixture(Kind::Lake) else {
+        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        return;
+    };
+    let alice = ReadVisibility {
+        principals: vec!["alice".into()],
+        ..Default::default()
+    };
+    let q = "EXPLAIN MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o";
+    let plans =
+        |who: Option<&ReadVisibility>| run(&fx, "crm", q, &BTreeMap::new(), who.cloned()).unwrap();
+    let (shown, whole) = (plans(Some(&alice)), plans(None));
+    let writer = fx.lake_writer.as_ref().unwrap();
+    writer
+        .execute_batch("INSERT INTO lk.orders VALUES ('o10', 'c1', 'ok', 1, ['bob']);")
+        .unwrap();
+    assert_eq!(plans(Some(&alice)), shown);
+    assert_ne!(plans(None), whole);
+}
+
 fn not_supported(r: Result<Vec<String>, ExecError>, needle: &str) {
     match r {
         Err(ExecError::External { code, message }) => {
@@ -3125,7 +3148,7 @@ mod bolt {
     #[test]
     fn a_reader_without_the_attached_grant_is_refused() {
         let fx = fixture(Kind::File).unwrap();
-        let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into());
         let empty = PackValue::Map(vec![]);
         engine
             .set_access(reader(&[("crm", GraphAccess::Write)], None))
@@ -3189,7 +3212,7 @@ mod bolt {
         use brainwire_bolt::message::{Request, Response};
         use brainwire_bolt::session::{AuthMode, Session};
         let fx = fixture(Kind::File).unwrap();
-        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
         let mut session = Session::new(engine, AuthMode::AllowAll);
         let empty = || PackValue::Map(vec![]);
         session.handle(Request::Hello { extra: empty() });
@@ -3259,7 +3282,7 @@ mod bolt {
     fn session(fx: &Fx) -> brainwire_bolt::session::Session<DbEngine> {
         use brainwire_bolt::message::Request;
         use brainwire_bolt::session::{AuthMode, Session};
-        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
         let mut session = Session::new(engine, AuthMode::AllowAll);
         session.handle(Request::Hello {
             extra: PackValue::Map(vec![]),
@@ -3273,14 +3296,26 @@ mod bolt {
     /// Time the client spends between PULLs does not count against the query timeout: a
     /// paged hybrid RUN paused past it (its fragment waiting on the full page queue) resumes
     /// and finishes, as a stored one does.
+    ///
+    /// The time it does use counts, and a busy machine makes it use more: the timeout is a
+    /// multiple of what the same RUN just took, and the pause is longer than the timeout.
     #[test]
     fn a_paused_paged_run_outlives_the_query_timeout() {
-        use brainwire_bolt::message::{Request, Response};
         let mut fx = fixture(Kind::File).unwrap();
+        let took = paged_run(&mut fx, Duration::from_secs(600), Duration::ZERO);
+        let timeout = (took * 5).max(Duration::from_secs(2));
+        paged_run(&mut fx, timeout, timeout + Duration::from_secs(1));
+    }
+
+    /// Reads a hybrid RUN by pages under `timeout`, with a `pause` after the first rows. Returns
+    /// how long it all took.
+    fn paged_run(fx: &mut Fx, timeout: Duration, pause: Duration) -> Duration {
+        use brainwire_bolt::message::{Request, Response};
         fx.dbs = None;
-        fx.config.server.query_timeout_ms = 2_000;
+        fx.config.server.query_timeout_ms = timeout.as_millis() as u64;
         fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
-        let mut session = session(&fx);
+        let mut session = session(fx);
+        let started = Instant::now();
         // Seven linked orders times 9^3 orders: 5,103 rows, more than the two queued pages.
         let reply = session.handle(Request::Run {
             query: "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order), (x:Order), (y:Order), (z:Order) \
@@ -3291,38 +3326,27 @@ mod bolt {
         });
         assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
         drop(reply);
-        let records = |reply: &[Response]| {
-            reply
-                .iter()
-                .filter(|r| matches!(r, Response::Record(_)))
-                .count()
-        };
-        let reply = session.handle(Request::Pull {
-            extra: PackValue::Map(vec![("n".into(), PackValue::Int(10))]),
-        });
-        let mut n = records(&reply);
-        drop(reply);
-        std::thread::sleep(Duration::from_secs(3));
-        loop {
+        let mut n = 0;
+        for size in std::iter::once(10).chain(std::iter::repeat(1000)) {
             let reply = session.handle(Request::Pull {
-                extra: PackValue::Map(vec![("n".into(), PackValue::Int(1000))]),
+                extra: PackValue::Map(vec![("n".into(), PackValue::Int(size))]),
             });
-            n += records(&reply);
-            let last = reply.last().cloned();
+            let records = reply.iter().filter(|r| matches!(r, Response::Record(_)));
+            n += records.count();
+            let Some(Response::Success(meta)) = reply.last() else {
+                panic!("after {n} rows: {:?}", reply.last());
+            };
+            let more = ("has_more".to_string(), PackValue::Bool(true));
+            if !meta.contains(&more) {
+                break;
+            }
             drop(reply);
-            match last {
-                Some(Response::Success(meta)) => {
-                    if !meta
-                        .iter()
-                        .any(|(k, v)| k == "has_more" && *v == PackValue::Bool(true))
-                    {
-                        break;
-                    }
-                }
-                other => panic!("after {n} rows: {other:?}"),
+            if size == 10 {
+                std::thread::sleep(pause);
             }
         }
         assert_eq!(n, 7 * 9usize.pow(3));
+        started.elapsed()
     }
 
     /// A query that reads only the attached graph runs whole, as on a plain virtual graph, and

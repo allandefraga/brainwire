@@ -158,10 +158,8 @@ pub struct NodeType {
     pub populating: Vec<String>,
     /// Indexed properties whose index also holds the infinities, so that it answers a range
     /// with one bound, and the elements of lists, for `x IN n.list`, and keeps a long text
-    /// short. Indexes built before v0.46 do none of it.
-    // ponytail: v0.45 ignores this and would index no infinity or list written while it runs,
-    // and miss long texts; recreate the index after a downgrade and a new upgrade if a graph
-    // stores them.
+    /// short. Indexes built before v0.46 do none of it. The store that declares one takes a
+    /// column family that an older server refuses (`Database::has_extended_index_format`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extended_indexes: Vec<String>,
     /// Column ids of dropped properties. They are never reused, so values
@@ -494,6 +492,12 @@ impl Catalog {
             .chain(self.edge_types.iter().map(|ty| &ty.columns))
             .flatten()
             .any(|column| column.property_type.is_some())
+    }
+    /// Whether an index has the form of [`NodeType::extended_indexes`].
+    pub fn has_extended_index(&self) -> bool {
+        self.node_types
+            .iter()
+            .any(|ty| !ty.extended_indexes.is_empty())
     }
     /// `old` with, at most, other indexes and new types and properties: what names its types and
     /// properties is still right.

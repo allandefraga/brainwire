@@ -84,7 +84,7 @@ def check():
         "persistentVolumeClaimRetentionPolicy: whenDeleted: Retain whenScaled: Retain",
     ):
         assert stanza in kubernetes, stanza
-    for probe, mode in (("startupProbe", "ready"), ("readinessProbe", "ready"), ("livenessProbe", "live")):
+    for probe, mode in (("startupProbe", "ready"), ("readinessProbe", "ready"), ("livenessProbe", "handshake")):
         assert f"{probe}: exec: command: - brainwire - probe - --mode - {mode}" in kubernetes
     base = run(["kubectl", "kustomize", "deploy/kubernetes"], env)
     assert "BRAINWIRE_SERVER_AUTH_FILE" not in base and "BRAINWIRE_BOLT_AUTH_FILE" not in base

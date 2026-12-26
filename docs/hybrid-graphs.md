@@ -367,8 +367,8 @@ How a `MATCH` runs:
 
 `EXPLAIN <query>` returns one row per operator with `id`, `parent`, `operator`,
 `tier`, `detail`, `source`, `snapshot` and `sql`. The SQL shows the key table,
-never key values. Drivers also get the same operators as a tree, in
-`summary.plan`.
+never key values, and a restricted reader gets a null `snapshot` for the source.
+Drivers also get the same operators as a tree, in `summary.plan`.
 
 ## Guarantees
 

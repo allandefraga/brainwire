@@ -248,14 +248,13 @@ pub fn run(
         let open = brainwire_bolt::server::serve_with_listener_options(
             listener,
             move || {
-                let engine = if let Some(replica) = &replica {
+                if let Some(replica) = &replica {
                     DbEngine::new_replicated(Arc::clone(&databases), default_name.clone(), Arc::clone(replica))
                 } else if protected {
                     DbEngine::new_protected(Arc::clone(&databases), default_name.clone())
                 } else {
                     DbEngine::new(Arc::clone(&databases), default_name.clone())
-                };
-                engine.expect("cannot start query worker")
+                }
             },
             brainwire_bolt::server::ConnectionLimits {
                 max_message_bytes: max_message,
@@ -263,6 +262,7 @@ pub fn run(
                 ingress_memory_bytes: usize::try_from(loaded.config.memory.ingress.0).map_err(|_| "memory.ingress exceeds platform address size")?,
                 io_timeout: std::time::Duration::from_millis(loaded.config.server.io_timeout_ms),
                 max_connections: loaded.config.server.max_connections,
+                ..Default::default()
             },
             auth,
             stop,
@@ -272,14 +272,16 @@ pub fn run(
                 tls,
                 ingress_wait: std::time::Duration::from_millis(loaded.config.server.admission_wait_ms),
                 audit,
+                proxies: loaded.config.server.proxy_protocol_from.clone(),
+                max_connections_per_peer: loaded.config.server.max_connections_per_peer,
             },
         )
         .await
         .map_err(|e| format!("Bolt server stopped: {e}"))?;
         Ok::<_, String>(Some((open, stores)))
     });
-    // Abandoned sessions roll back when their tasks drop; a running engine
-    // call is not awaited past this bound.
+    // Sessions that did not end roll back when their tasks drop; an engine call
+    // that did not hear its cancellation is not awaited past this bound.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
     if let Some(log) = log {
         log.stop();
@@ -287,20 +289,25 @@ pub fn run(
     let Some((open, stores)) = result? else {
         return Ok(());
     };
+    // Said before the stores close: that may end the process on the spot.
+    if open > 0 {
+        eprintln!(
+            "brainwire: {open} session(s) did not end within {} s after the shutdown grace of {} ms; \
+             their clients do not know how their last request ended",
+            brainwire_bolt::server::LAST_CALL.as_secs(),
+            grace.as_millis()
+        );
+    }
     close_stores(stores);
     if paired {
         // The other server was promoted: this one did not stop because it was told to.
         crate::standby::refuse_standby_directory(&data_dir)?;
     }
-    if open == 0 {
-        eprintln!("brainwire: drained; all sessions closed");
-        Ok(())
-    } else {
-        Err(format!(
-            "shutdown grace of {} ms elapsed with {open} session(s) open; their unacknowledged work was abandoned",
-            grace.as_millis()
-        ))
+    if open > 0 {
+        return Err("the shutdown left work without an answer".into());
     }
+    eprintln!("brainwire: drained; all sessions closed");
+    Ok(())
 }
 
 fn start_metrics(listener: TcpListener, source: crate::metrics::Source) -> Result<(), String> {
@@ -413,6 +420,8 @@ async fn serve_standby(
             tls,
             ingress_wait: std::time::Duration::from_millis(config.server.admission_wait_ms),
             audit,
+            proxies: config.server.proxy_protocol_from.clone(),
+            max_connections_per_peer: config.server.max_connections_per_peer,
         },
     )
     .await;

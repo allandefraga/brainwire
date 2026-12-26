@@ -50,9 +50,18 @@ pub(crate) struct Waiting {
     pool: Arc<IngressPool>,
     ticket: u64,
     since: Instant,
+    /// Signs of life its client got.
+    beats: u32,
     pub(crate) refused: bool,
 }
 impl Waiting {
+    /// Whether the client should get another sign of life, one after each `every`.
+    pub(crate) fn beat(&mut self, every: Duration) -> bool {
+        let due = self.since.elapsed() >= every * (self.beats + 1);
+        self.beats += u32::from(due);
+        due
+    }
+
     /// Whether the message should stop waiting. One that holds memory waits half as long, since
     /// queries may wait for what it holds; and when every byte of the pool is held by waiting
     /// messages, the youngest gives way at once.
@@ -196,6 +205,7 @@ impl IngressLease {
             pool: Arc::clone(&self.pool),
             ticket,
             since: Instant::now(),
+            beats: 0,
             refused: false,
         });
     }

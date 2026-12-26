@@ -100,9 +100,9 @@ fn small_lake(dir: &Path, name: &str, n: usize) -> String {
 fn online_admin_changes_graphs_while_a_session_reads() {
     let mut fx = fixture(Kind::File).unwrap();
     let dir = fx._dir.path().to_path_buf();
-    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
     // A session with a transaction open on the hybrid graph, before any change.
-    let mut reader = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut reader = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
     reader.begin(None).unwrap();
     let count = |e: &mut DbEngine| all_rows(e, None, ORDERS, &[]).unwrap().join("");
     assert_eq!(count(&mut reader), "[Int(9)]");
@@ -279,7 +279,7 @@ fn online_admin_changes_graphs_while_a_session_reads() {
     drop((admin, reader));
 
     // A restart reloads the definitions stored online.
-    let mut admin = DbEngine::new(restart(&mut fx), "crm".into()).unwrap();
+    let mut admin = DbEngine::new(restart(&mut fx), "crm".into());
     let list = ok(
         &mut admin,
         None,
@@ -295,7 +295,7 @@ fn online_admin_changes_graphs_while_a_session_reads() {
 fn a_row_without_a_key_is_left_out_and_reported() {
     let fx = fixture(Kind::File).unwrap();
     let dir = fx._dir.path().to_path_buf();
-    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
     let lake = small_lake(&dir, "gaps", 2);
     let change = |sql: &str| {
         duckdb::Connection::open(dir.join("gaps.duckdb"))
@@ -353,7 +353,7 @@ fn a_row_without_a_key_is_left_out_and_reported() {
 #[test]
 fn online_admin_needs_an_instance_admin() {
     let fx = fixture(Kind::File).unwrap();
-    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into());
     let principal = |instance_admin| {
         AccessContext::Authenticated(Principal {
             id: "synthetic-user".into(),
@@ -403,7 +403,7 @@ fn online_admin_needs_an_instance_admin() {
 #[test]
 fn online_changes_need_a_write_grant_and_a_write_transaction() {
     let fx = fixture(Kind::File).unwrap();
-    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into());
     let principal = |access| {
         AccessContext::Authenticated(Principal {
             id: "synthetic-user".into(),
@@ -483,7 +483,7 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
  "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"status":"status"}}}}]}}"#,
         var("PGPORT")
     );
-    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
     assert_eq!(
         ok(
             &mut admin,
@@ -664,7 +664,7 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
     drop(admin);
 
     // After a restart the credentials are gone: the graphs that need them say so.
-    let mut admin = DbEngine::new(restart(&mut fx), "crm".into()).unwrap();
+    let mut admin = DbEngine::new(restart(&mut fx), "crm".into());
     let list = ok(
         &mut admin,
         None,

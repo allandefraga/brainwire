@@ -38,7 +38,7 @@ fn fixture(tune: impl FnOnce(&mut crate::config::Config)) -> Fx {
 }
 
 fn engine(fx: &Fx) -> DbEngine {
-    DbEngine::new(Arc::clone(&fx.dbs), "default".into()).unwrap()
+    DbEngine::new(Arc::clone(&fx.dbs), "default".into())
 }
 
 fn s(x: &str) -> PackValue {
@@ -162,7 +162,7 @@ fn publish(e: &mut DbEngine, db: &str, session: &str) -> Result<Rows, EngineErro
 }
 
 fn reader(fx: &Fx, db: &str, visible_to: &str) -> DbEngine {
-    let mut e = DbEngine::new_protected(Arc::clone(&fx.dbs), "default".into()).unwrap();
+    let mut e = DbEngine::new_protected(Arc::clone(&fx.dbs), "default".into());
     e.set_access(AccessContext::Authenticated(Principal {
         id: "reader".into(),
         graphs: BTreeMap::from([

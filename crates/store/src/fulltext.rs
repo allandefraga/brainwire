@@ -757,13 +757,17 @@ type Postings = Vec<(Vec<u8>, Vec<u8>)>;
 fn on_threads<T: Send>(threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     std::thread::scope(|scope| {
         let work = &work;
-        let spawned: Vec<_> = (1..threads).map(|n| scope.spawn(move || work(n))).collect();
+        let spawned: Vec<_> = (1..threads)
+            .map(|n| brainwire_core::threads::spawn_scoped(scope, move || work(n)))
+            .collect();
         let mut out = vec![work(0)];
-        out.extend(
-            spawned
-                .into_iter()
-                .map(|worker| worker.join().expect("full-text build worker panicked")),
-        );
+        out.extend(spawned.into_iter().enumerate().map(|(n, worker)| {
+            match worker {
+                Ok(worker) => worker.join().expect("full-text build worker panicked"),
+                // The system gave no thread: slower, but the same.
+                Err(_) => work(n + 1),
+            }
+        }));
         out
     })
 }

@@ -8,11 +8,65 @@
   tell how old each copy is. `brainwire standby promote` makes it the primary by hand, after it has
   said what each copy holds; there is no automatic failover. It is asynchronous: the last commits
   before a loss can be missing. Off by default. See [standby](docs/standby.md).
+- **A client that vanished is noticed.** A computer that lost its power or its network left its
+  connection, its transaction and its locks until `server.io_timeout_ms`, and a running query until
+  its end. The server now turns on TCP keep-alive: after a silent minute the system asks, and after
+  another without an answer the connection ends. It costs a packet a minute for each idle
+  connection. The warning about sessions without a login comes once and not for every session.
+- **The real client behind a proxy, and a limit for each address.** Both are off by default, and
+  nothing changes without them. `server.proxy_protocol_from` lists the proxies that send a PROXY
+  protocol v2 header; from these it is required, and the audit log then shows the client and not
+  the proxy. `server.max_connections_per_peer` limits the connections of one address. See
+  [connection limits](docs/connection-limits.md#the-real-client-behind-a-proxy).
+- **The server says why connections end, and when its certificate expires.** New metrics:
+  `brainwire_connections_closed_total{reason}` and
+  `brainwire_tls_certificate_expiry_timestamp_seconds`, with alert rules and dashboard panels in
+  `deploy/monitoring`. Before, a client that failed at TLS, at the handshake or by a timeout left
+  no trace. The log now has a line for it with the address, at most one a minute for each reason,
+  and warns from three weeks before the certificate expires. The line for a failed `accept()` has
+  the same limit. See [metrics](docs/metrics.md#why-connections-end).
+- **A thread that the system does not start fails one request, not the connection.** At the limit
+  of threads of a container or user, a new connection was closed without a word, and a query could
+  end as an unknown error. Now the client gets
+  `Neo.TransientError.Request.NoThreadsAvailable`, which drivers try again, and
+  `brainwire_threads_refused_total` counts it. A connection takes its query thread with its first
+  query, so one that only logs on needs none.
+- **A query that runs or waits for minutes keeps its connection.** Load balancers and firewalls
+  close a connection that is silent for a while, often one minute. The client then saw a broken
+  connection, and the query went on. Now the server sends an empty chunk every 10 seconds while a
+  request runs or waits; Bolt has it for this (`NOOP`), and drivers skip it. 10 seconds leaves room
+  for the shortest usual limits. Idle connections get none and are the driver's to check.
+- **A shutdown ends what is still open instead of dropping it.** After `server.shutdown_grace_ms`
+  a running query went on for seconds, its client saw only a closed connection, and the process
+  could exit with code 1 without closing the graphs. Now queries are cancelled, open
+  transactions roll back, each client gets a transient error that drivers try again, a `COMMIT`
+  that began is finished and answered, and the exit code is 0. It is 1 only when a session did not
+  end within 5 more seconds. What takes effect at once, such as `CREATE DATABASE`, a bulk load or
+  the batches of `CALL { } IN TRANSACTIONS`, is answered with its result, or with
+  `CommitOutcomeUnknown` when it was stopped, and never as rolled back. The default grace stays 8 seconds, because `docker stop` kills
+  after 10. The Compose, Swarm and Kubernetes files, which allow 60 seconds, now set 40, and the
+  Kubernetes ones wait 5 seconds in `preStop` for the endpoint to leave the Service. See
+  [termination](docs/termination-recovery.md).
+- **A full server stays healthy.** With every connection in use the health probe was turned away
+  too, so an orchestrator restarted a server that worked. Eight places are now kept for the probe
+  of the same computer or container. They cannot be used for anything else and are not counted in
+  `server.max_connections`. The liveness probe of the Kubernetes manifests is now `handshake`,
+  which needs no login: with `live`, a changed health credential restarted the server. See
+  [connection limits](docs/connection-limits.md#health-probes-of-a-full-server).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
   4 KB went from 292 MB to 7 MB, with the same answers. An index made by an earlier version keeps
   its form until it is dropped and created again. See [indexes](docs/indexes.md).
+  **Upgrade:** an earlier version cannot keep such an index right, so from the first index created
+  by this version on, it refuses to open the graph (it names `scalar_index_v3`), also after that
+  index is dropped. Take a checkpoint first if you may go back. Graphs with only older indexes
+  open in both versions; there the earlier one drops the synonyms and the property descriptions of
+  the schema when it next changes it.
+- **`ORDER BY` an indexed property with a `LIMIT` reads only the page.** The index is read in order,
+  either way, and the read stops at the last row: the 10 best of a range of 5,000 nodes, in a label
+  of 1,000,000, took 0.04 ms instead of 10. See
+  [the first rows in the order of an index](docs/indexes.md#the-first-rows-in-the-order-of-an-index).
 - **Checkpoints may live on the volume of the graphs**, in `.checkpoints` inside `server.data_dir`:
   hard links, so one takes a moment and almost no disk. See [checkpoints](docs/checkpoints.md).
 - **A ready Grafana dashboard and Prometheus alert rules.** `deploy/monitoring/` has a dashboard
@@ -33,6 +87,24 @@
   stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
   version no longer matches: use `entity_id`. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **A restricted reader's `EXPLAIN` depends on the query, the schema and its permissions, and on no
+  data.** Where the way to read is picked by what the graph holds, the plan says that it is chosen
+  at run time. Over an attached source, the `snapshot` and `cache` columns are null for that reader
+  and the SQL names no version. Readers who see everything get the plan they got before. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **A permission check costs the same for a reader with 1 principal and with 5,000.** It grew
+  with the number of principals: counting 400,000 nodes took 0.09 s with 1, 0.4 with 500 and 4.6 with
+  5,000, and takes about 0.1 with any of them. One hop over 2,000 relationships with 500 principals
+  went from 5 ms to 1.
+- **Whether an expression fails no longer depends on nodes the reader cannot see.** What an index
+  answers is tested before the other conditions of a node or relationship, so the same query raises
+  its error, or does not, from an index, from a scan and from several threads. A `sum` of integers
+  fails when the whole of it does not fit, not when a part of it does not. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **`ORDER BY n.entity_id` with a `LIMIT` puts the nodes created without one last**, as any order
+  does with null. They came before the ids that do not begin with an ASCII character.
+- **`ORDER BY c.entity_id` with a `LIMIT` sorts by the column `c`** where `WITH ... AS c` gave the
+  name of a node to another value. It sorted by the node.
 - **Virtual graphs: `sources` of a relationship also count when it lives in its node's own table.**
   A relationship or link kept in a column of the node's table now follows its own `sources` for a
   reader with a `table_scope`, as one in a table of its own did. See

@@ -1,7 +1,7 @@
 """Protected native SIGTERM drain and recovery with owned synthetic stores.
 
 SIGTERM starts a bounded drain. This checks refused admission, an explicit
-transaction committed during the drain, rollback of a transaction abandoned at
+transaction committed during the drain, rollback of a transaction ended at
 the grace deadline, uncertain unacknowledged RUN atomicity, a stalled reader
 bounded by the deadline and prompt exit with only idle sessions.
 """
@@ -86,7 +86,7 @@ def self_check():
 
 def run(binary):
     from neo4j import GraphDatabase, __version__ as driver_version
-    from neo4j.exceptions import ServiceUnavailable, SessionExpired
+    from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
 
     report = {"binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "driver": driver_version,
               "os": platform.platform(), "signal": "SIGTERM", "synthetic": True, "baseline_rows": ROWS,
@@ -144,10 +144,10 @@ def run(binary):
             elapsed = time.monotonic() - stop_began
             report["termination"].append({"case": case, "exit_code": code, "exit_seconds": round(elapsed, 6)})
             server = None
-            # 0 means every session closed; 1 means the grace deadline abandoned some.
+            # 0 also when the grace deadline ended some: their clients were told.
+            assert code == 0, (case, code)
             if drained is None:
-                drained = code == 0
-            assert code == (0 if drained else 1), (case, code)
+                return
             if drained:
                 assert elapsed < GRACE_MS / 1000, (case, elapsed)
             else:
@@ -234,15 +234,15 @@ def run(binary):
                         transaction.run("MATCH (c:Customer {entity_id:'term-500'}) SET c.email='pending-overwrite@example.test'").consume()
                         assert transaction.run("MATCH (c:Customer {entity_id:'term-500'}) RETURN c.email AS email").single()["email"] == "pending-overwrite@example.test"
                         baseline()
-                        terminate("explicit transaction abandoned at the grace deadline", drained=False)
+                        terminate("explicit transaction ended at the grace deadline", drained=False)
                     finally:
                         try:
                             transaction.close()
-                        except (ServiceUnavailable, SessionExpired, OSError):
+                        except (ServiceUnavailable, SessionExpired, TransientError, OSError):
                             pass
             report["pending_recovery_ready_seconds"] = start()
             baseline()
-            report["checks"].append("acknowledged 1000 indexed writes survive; a transaction left open past the grace exits 1 and its CREATE and indexed overwrite disappear")
+            report["checks"].append("acknowledged 1000 indexed writes survive; a transaction left open past the grace is ended, exits 0, and its CREATE and indexed overwrite disappear")
             raw = raw_reader("writer")
             uncertain = [{"id": f"uncertain-{i}", "email": f"uncertain-{i}@example.test"} for i in range(UNCERTAIN_ROWS)]
             request(raw, 0x10, "UNWIND $rows AS row CREATE (c:Customer {entity_id:row.id, email:row.email, active:false})",

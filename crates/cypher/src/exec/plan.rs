@@ -3,7 +3,6 @@
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
 use super::subquery::{clause_vars, Place, SubPlan};
-use super::val::Val;
 use super::*;
 use crate::ast::{Shortest, SubqueryKind};
 use std::collections::HashMap;
@@ -220,6 +219,34 @@ pub(super) enum Access {
 }
 
 impl Access {
+    /// The values a lookup is given, evaluated before any node is.
+    pub(super) fn values(&self) -> Vec<&Expr> {
+        match self {
+            Access::Empty | Access::Bound | Access::Scan | Access::IdRange(None) => vec![],
+            Access::EntityEq(e)
+            | Access::EntityIn(e)
+            | Access::NodeId(e)
+            | Access::IdRange(Some(e))
+            | Access::IndexEq(_, e)
+            | Access::IndexIn(_, e)
+            | Access::IndexHas(_, e)
+            | Access::IndexPrefix(_, e) => vec![e],
+            Access::EntityRange {
+                lower,
+                upper,
+                prefix,
+            } => {
+                let bounds = [lower, upper].into_iter().flatten().map(|(e, _)| e);
+                bounds.chain(prefix).collect()
+            }
+            Access::IndexRange { lower, upper, .. } => [lower, upper]
+                .into_iter()
+                .flatten()
+                .map(|(e, _)| e)
+                .collect(),
+        }
+    }
+
     pub(super) fn score(&self) -> u8 {
         match self {
             Access::Empty | Access::Bound => 0,
@@ -268,6 +295,10 @@ pub(super) struct ProjectPlan {
     /// Rows arrive already in ORDER BY order (an entity id or node id ordered scan),
     /// so LIMIT can stop the scan early.
     pub presorted: bool,
+    /// An index names the nodes, and the label in entity id order may fill the page first
+    /// (see [`run::label_first`]). For a restricted reader that is decided at run time: the
+    /// answer depends on nodes it is not shown, and `EXPLAIN` shows the plan.
+    pub by_entity: bool,
 }
 
 impl ProjectPlan {
@@ -1021,6 +1052,7 @@ impl Planner<'_, '_, '_> {
                             limit: None,
                             where_: after,
                             presorted: false,
+                            by_entity: false,
                         })));
                     }
                 }
@@ -1207,26 +1239,6 @@ impl Planner<'_, '_, '_> {
         }
     }
 
-    /// Whether the label read in order fills the page of `projection` before the index of
-    /// `anchor` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads
-    /// about `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
-    /// Only for a list, which had no index before: a value or a range is often a run of ids
-    /// (the newest rows), and the walk passes the nodes of every other label too.
-    fn page_before_index(&self, anchor: &NodeStep, projection: &ProjectPlan) -> bool {
-        let rows = |e: &Option<Expr>| match e.as_ref().map(|e| eval::eval(e, &[], self.ctx)) {
-            None => Some(0),
-            Some(Ok(Val::Int(rows))) => u64::try_from(rows).ok(),
-            Some(_) => None, // raised where the page is cut
-        };
-        let (Some(skip), Some(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
-            return false;
-        };
-        let page = skip.saturating_add(limit);
-        let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
-        matches!(anchor.access, Access::IndexHas(..))
-            && run::wide_lookup(self.ctx, anchor, page, most).unwrap_or(false)
-    }
-
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
     /// the primary key in entity id order and stop after `k` rows, so cursor
     /// pagination costs one page instead of one label scan. `ORDER BY id(n)` does the same in
@@ -1252,6 +1264,13 @@ impl Planner<'_, '_, '_> {
         if anchor.bound || anchor.labels.len() != 1 {
             return;
         }
+        // ORDER BY reads the columns first: one may have taken the name of the node.
+        let is_node =
+            |e: &Expr| matches!(e, Expr::Var(v) if self.vars.slot(v) == Some(anchor.slot));
+        let mut columns = projection.items.iter();
+        if columns.any(|(e, slot)| *slot == anchor.slot && !is_node(e)) {
+            return;
+        }
         let is_entity = |e: &Expr| {
             matches!(e, Expr::Prop(base, key) if key == "entity_id"
                 && matches!(base.as_ref(), Expr::Var(v) if self.vars.slot(v) == Some(anchor.slot)))
@@ -1268,8 +1287,12 @@ impl Planner<'_, '_, '_> {
         // The ids a restricted reader is shown are not in storage order.
         let by_id = graph::id_key(self.ctx).is_none() && sorted_by(&is_id);
         let by_entity = sorted_by(&is_entity);
-        if (by_id || by_entity) && self.page_before_index(anchor, projection) {
-            anchor.access = Access::Scan;
+        if (by_id || by_entity) && matches!(anchor.access, Access::IndexHas(..)) {
+            if graph::id_key(self.ctx).is_some() {
+                projection.by_entity = true;
+            } else if run::label_first(self.ctx, anchor, projection) {
+                anchor.access = Access::Scan;
+            }
         }
         if by_id && matches!(anchor.access, Access::Scan) {
             // The filter stays, so the bound only says where to start.
@@ -1673,6 +1696,7 @@ impl Planner<'_, '_, '_> {
                 limit,
                 where_,
                 presorted: false,
+                by_entity: false,
             },
             next,
             columns,
@@ -2027,6 +2051,9 @@ impl Planner<'_, '_, '_> {
                     .push(conjunct),
             }
         }
+        for step in &mut steps {
+            self.index_first(step);
+        }
         Ok(MatchPlan {
             optional,
             pre,
@@ -2212,6 +2239,115 @@ impl Planner<'_, '_, '_> {
             bound.insert(path.clone());
         }
         Ok(())
+    }
+
+    /// Puts what an index answers before the other conditions of `step`. Whether the index or a
+    /// scan names the candidates depends on how much the graph holds, and the others must raise
+    /// their errors for the same ones. Nothing else moves, but for the values of the pattern
+    /// (`{k: 1 / x}`) that can fail, which join the conditions behind it.
+    fn index_first(&self, step: &mut Step) {
+        let property = |e: &Expr, of: usize| match e {
+            Expr::Prop(base, name) if matches!(base.as_ref(), Expr::Var(v) if self.vars.slot(v) == Some(of)) => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        // Whether `test` is `field op value`, either way round, for an `(op, value)` of `asked`.
+        let compares = |test: &Expr, of, asked: &dyn Fn(&str, CmpOp, &Expr) -> bool| {
+            let Expr::Cmp(a, op, b) = test else {
+                return false;
+            };
+            [(a, *op, b), (b, flip(*op), a)]
+                .into_iter()
+                .any(|(a, op, b)| property(a, of).is_some_and(|field| asked(&field, op, b)))
+        };
+        let can_fail = |(_, e): &(String, Expr)| {
+            !matches!(e, Expr::Param(_) | Expr::Literal(_) | Expr::Var(_))
+        };
+        let behind = |props: &mut Vec<(String, Expr)>, of: usize| -> Vec<Expr> {
+            let (behind, stay) = std::mem::take(props).into_iter().partition(can_fail);
+            *props = stay;
+            let behind: Vec<(String, Expr)> = behind;
+            let of = Box::new(Expr::Var(self.slot_name(of)));
+            let equal = |(field, value)| {
+                Expr::Cmp(
+                    Box::new(Expr::Prop(of.clone(), field)),
+                    CmpOp::Eq,
+                    Box::new(value),
+                )
+            };
+            behind.into_iter().map(equal).collect()
+        };
+        let filters = &mut step.filters;
+        match &mut step.kind {
+            StepKind::Anchor(node) => {
+                let slot = node.slot;
+                if let Access::IndexEq(field, value) = &node.access {
+                    let asked = |(f, v): &(String, Expr)| f == field && v == value;
+                    if node.props.iter().any(asked) {
+                        node.props.sort_by_key(|prop| !asked(prop));
+                        return;
+                    }
+                }
+                let bound = |b: &Option<(Expr, bool)>, op: CmpOp, value: &Expr| {
+                    let inclusive = matches!(op, CmpOp::Ge | CmpOp::Le);
+                    b.as_ref().is_some_and(|b| *b == (value.clone(), inclusive))
+                };
+                let access = &node.access;
+                let asked = |test: &Expr| match (access, test) {
+                    (Access::IndexEq(field, value), _) => compares(test, slot, &|f, op, v| {
+                        f == field && op == CmpOp::Eq && v == value
+                    }),
+                    (
+                        Access::IndexRange {
+                            field,
+                            lower,
+                            upper,
+                        },
+                        _,
+                    ) => compares(test, slot, &|f, op, v| {
+                        f == field
+                            && match op {
+                                CmpOp::Gt | CmpOp::Ge => bound(lower, op, v),
+                                CmpOp::Lt | CmpOp::Le => bound(upper, op, v),
+                                _ => false,
+                            }
+                    }),
+                    (Access::IndexIn(field, list), Expr::In(a, b)) => {
+                        property(a, slot).as_ref() == Some(field) && **b == *list
+                    }
+                    (Access::IndexHas(field, value), Expr::In(a, b)) => {
+                        property(b, slot).as_ref() == Some(field) && **a == *value
+                    }
+                    (Access::IndexPrefix(field, text), Expr::Text(a, TextOp::StartsWith, b)) => {
+                        property(a, slot).as_ref() == Some(field) && **b == *text
+                    }
+                    _ => false,
+                };
+                if !filters.iter().any(asked) {
+                    return;
+                }
+                filters.sort_by_key(|test| !asked(test));
+                let first = filters.iter().take_while(|test| asked(test)).count();
+                filters.splice(first..first, behind(&mut node.props, slot));
+            }
+            // A relationship index is asked for a constant (`run::scan_relationship_index`).
+            StepKind::Expand(expand) if expand.length.is_none() && !expand.rel_bound => {
+                let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
+                let rel = expand.rel;
+                let asked =
+                    |test: &Expr| compares(test, rel, &|_, op, v| op != CmpOp::Ne && constant(v));
+                let first = filters.iter().filter(|test| asked(test)).count();
+                if first == 0 && !expand.rel_props.iter().any(|(_, v)| constant(v)) {
+                    return;
+                }
+                filters.sort_by_key(|test| !asked(test));
+                let mut moved = behind(&mut expand.to.props, expand.to.slot);
+                moved.extend(behind(&mut expand.rel_props, rel));
+                filters.splice(first..first, moved);
+            }
+            _ => {}
+        }
     }
 
     /// The best index or id access for one node pattern given the conjuncts.

@@ -4562,18 +4562,25 @@ fn explain_ops(
     stored_snapshot: &Value,
     push: &PushRow,
 ) -> Result<(), ExecError> {
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
         match op {
             Op::Match(m) => {
+                // What this shows a restricted reader must not depend on what it may not read.
+                let open = matches!(ops.get(i + 1), Some(Op::Project(p)) if p.by_entity);
                 for step in &m.steps {
                     let (name, detail) = match &step.kind {
                         StepKind::Anchor(n) => (
                             "Anchor",
                             format!(
-                                "{}{} {}",
+                                "{}{} {}{}",
                                 if n.bound { "bound " } else { "" },
                                 n.labels.join(":"),
-                                access_detail(&n.access)
+                                access_detail(&n.access),
+                                if open {
+                                    " or EntityRange, chosen at run time"
+                                } else {
+                                    ""
+                                }
                             ),
                         ),
                         StepKind::Expand(_) => ("Expand", String::new()),
