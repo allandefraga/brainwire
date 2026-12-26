@@ -211,14 +211,13 @@ pub fn run(
         let open = brainwire_bolt::server::serve_with_listener_options(
             listener,
             move || {
-                let engine = if let Some(replica) = &replica {
+                if let Some(replica) = &replica {
                     DbEngine::new_replicated(Arc::clone(&databases), default_name.clone(), Arc::clone(replica))
                 } else if protected {
                     DbEngine::new_protected(Arc::clone(&databases), default_name.clone())
                 } else {
                     DbEngine::new(Arc::clone(&databases), default_name.clone())
-                };
-                engine.expect("cannot start query worker")
+                }
             },
             brainwire_bolt::server::ConnectionLimits {
                 max_message_bytes: max_message,

@@ -37,6 +37,7 @@ scrape_configs:
 | `brainwire_logins_refused_total` | Logins with a wrong name or password |
 | `brainwire_statement_seconds` | Histogram of the time the server worked on each finished statement. The time a client takes to read is left out |
 | `brainwire_failures_total{class}` | Failed requests. `client`: the query. `transient`: worth a retry. `database`: a fault of the server |
+| `brainwire_threads_refused_total` | Threads that the system did not start, because the container or user is at its limit of processes or threads, or out of memory. The requests failed with a transient error |
 | `brainwire_graphs`, `brainwire_graphs_damaged` | Graphs in service, and graphs that could not be opened |
 | `brainwire_memory_resident_bytes`, `brainwire_memory_limit_bytes` | Memory of the process and its ceiling (0 is none) |
 | `brainwire_cache_bytes`, `brainwire_memtable_bytes` | Block cache, and writes held in memory |

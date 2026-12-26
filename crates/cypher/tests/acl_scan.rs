@@ -3,7 +3,7 @@
 //! sequential and the parallel (large label) path, across policies on one thread.
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::value::Value;
-use brainwire_cypher::{ExecutionLimits, Out, QueryTransaction, ReadVisibility};
+use brainwire_cypher::{ExecError, ExecutionLimits, Out, QueryTransaction, ReadVisibility};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use brainwire_store::graph::{merge_node, set_node_acl};
 use std::collections::BTreeMap;
@@ -71,6 +71,21 @@ fn restricted_scans_match_per_node_acls_on_small_and_large_labels() {
             tx.commit().unwrap();
         }
     }
+    // Without the threads of a large scan there is an error to try again, no panic.
+    let all = |tx: &mut QueryTransaction<'_>| {
+        tx.run("MATCH (n:Large) RETURN count(n.n) AS c", &BTreeMap::new())
+    };
+    for threads in 0..2 {
+        brainwire_core::threads::allow_only(threads);
+        let refused = all(&mut QueryTransaction::begin(&db).unwrap());
+        brainwire_core::threads::allow_only(usize::MAX);
+        let code = brainwire_core::threads::NO_THREADS;
+        assert!(
+            matches!(&refused, Err(ExecError::External { code: found, .. }) if *found == code),
+            "{refused:?}"
+        );
+    }
+    all(&mut QueryTransaction::begin(&db).unwrap()).unwrap();
     for label in ["Small", "Large"] {
         let query = format!("MATCH (n:{label}) RETURN count(n.n) AS c");
         // Alternate policies on this thread: no decision may carry over.

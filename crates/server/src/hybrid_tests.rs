@@ -3125,7 +3125,7 @@ mod bolt {
     #[test]
     fn a_reader_without_the_attached_grant_is_refused() {
         let fx = fixture(Kind::File).unwrap();
-        let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into());
         let empty = PackValue::Map(vec![]);
         engine
             .set_access(reader(&[("crm", GraphAccess::Write)], None))
@@ -3189,7 +3189,7 @@ mod bolt {
         use brainwire_bolt::message::{Request, Response};
         use brainwire_bolt::session::{AuthMode, Session};
         let fx = fixture(Kind::File).unwrap();
-        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
         let mut session = Session::new(engine, AuthMode::AllowAll);
         let empty = || PackValue::Map(vec![]);
         session.handle(Request::Hello { extra: empty() });
@@ -3259,7 +3259,7 @@ mod bolt {
     fn session(fx: &Fx) -> brainwire_bolt::session::Session<DbEngine> {
         use brainwire_bolt::message::Request;
         use brainwire_bolt::session::{AuthMode, Session};
-        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into());
         let mut session = Session::new(engine, AuthMode::AllowAll);
         session.handle(Request::Hello {
             extra: PackValue::Map(vec![]),

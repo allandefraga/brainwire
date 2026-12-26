@@ -455,11 +455,20 @@ where
     let probing = Unproven::default();
     let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(Drain::No);
+    // Requests run on Tokio's blocking threads. If the system gives no more, one waits for a
+    // thread that is there; with none there, its connection would be lost. Tokio ends them after
+    // 10 idle seconds, so use one more often.
+    let mut keep_one_thread = tokio::time::interval(std::time::Duration::from_secs(5));
+    keep_one_thread.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             () = &mut shutdown => break,
+            _ = keep_one_thread.tick() => {
+                drop(tokio::task::spawn_blocking(|| ()));
+                continue;
+            }
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,

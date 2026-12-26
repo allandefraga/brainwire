@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A thread that the system does not start fails one request, not the connection.** At the limit
+  of threads of a container or user, a new connection was closed without a word, and a query could
+  end as an unknown error. Now the client gets
+  `Neo.TransientError.Request.NoThreadsAvailable`, which drivers try again, and
+  `brainwire_threads_refused_total` counts it. A connection takes its query thread with its first
+  query, so one that only logs on needs none.
 - **A query that runs or waits for minutes keeps its connection.** Load balancers and firewalls
   close a connection that is silent for a while, often one minute. The client then saw a broken
   connection, and the query went on. Now the server sends an empty chunk every 10 seconds while a

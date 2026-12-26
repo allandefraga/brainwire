@@ -168,8 +168,7 @@ mod tests {
         let mut engine = match access {
             AccessContext::Unrestricted => super::super::DbEngine::new(databases, "default".into()),
             _ => super::super::DbEngine::new_protected(databases, "default".into()),
-        }
-        .unwrap();
+        };
         engine.set_access(access.clone()).unwrap();
         engine.begin(Some(graph)).map_err(|e| e.code)?;
         let answer = engine

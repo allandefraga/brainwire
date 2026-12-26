@@ -183,6 +183,15 @@ pub enum ExecError {
     External { code: &'static str, message: String },
 }
 
+impl From<brainwire_core::threads::Refused> for ExecError {
+    fn from(refused: brainwire_core::threads::Refused) -> Self {
+        Self::External {
+            code: brainwire_core::threads::NO_THREADS,
+            message: refused.to_string(),
+        }
+    }
+}
+
 /// The Bolt codes of [`ExecError::Statement`].
 pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
 pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";

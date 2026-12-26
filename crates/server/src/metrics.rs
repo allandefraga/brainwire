@@ -139,6 +139,13 @@ fn render(source: &Source) -> String {
         ],
     );
 
+    metric(
+        "threads_refused_total",
+        "counter",
+        "Threads the system did not start. Their requests failed and can be tried again.",
+        &one(brainwire_core::threads::refused_total()),
+    );
+
     if let Some(audit) = &source.audit {
         let counts = audit.counts();
         metric(
