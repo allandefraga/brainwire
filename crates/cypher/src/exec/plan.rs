@@ -219,6 +219,21 @@ pub(super) enum Access {
 }
 
 impl Access {
+    /// The property a lookup reads.
+    fn field(&self) -> Option<&str> {
+        match self {
+            Access::EntityEq(_) | Access::EntityIn(_) | Access::EntityRange { .. } => {
+                Some("entity_id")
+            }
+            Access::IndexEq(field, _)
+            | Access::IndexIn(field, _)
+            | Access::IndexHas(field, _)
+            | Access::IndexRange { field, .. }
+            | Access::IndexPrefix(field, _) => Some(field),
+            _ => None,
+        }
+    }
+
     pub(super) fn score(&self) -> u8 {
         match self {
             Access::Empty | Access::Bound => 0,
@@ -1236,6 +1251,13 @@ impl Planner<'_, '_, '_> {
         if anchor.bound || anchor.labels.len() != 1 {
             return;
         }
+        // ORDER BY reads the columns first: one may have taken the name of the node.
+        let is_node =
+            |e: &Expr| matches!(e, Expr::Var(v) if self.vars.slot(v) == Some(anchor.slot));
+        let mut columns = projection.items.iter();
+        if columns.any(|(e, slot)| *slot == anchor.slot && !is_node(e)) {
+            return;
+        }
         let is_entity = |e: &Expr| {
             matches!(e, Expr::Prop(base, key) if key == "entity_id"
                 && matches!(base.as_ref(), Expr::Var(v) if self.vars.slot(v) == Some(anchor.slot)))
@@ -2016,6 +2038,16 @@ impl Planner<'_, '_, '_> {
                     .push(conjunct),
             }
         }
+        // What an index answers is tested first. Whether the index or a scan names the nodes
+        // depends on the data, and the other filters must raise their errors for the same nodes.
+        for Step { kind, filters } in &mut steps {
+            let (StepKind::Anchor(node) | StepKind::Expand(Expand { to: node, .. })) = kind else {
+                continue;
+            };
+            if let Some(field) = node.access.field() {
+                filters.sort_by_key(|test| !self.looks_up(node.slot, field, test));
+            }
+        }
         Ok(MatchPlan {
             optional,
             pre,
@@ -2201,6 +2233,22 @@ impl Planner<'_, '_, '_> {
             bound.insert(path.clone());
         }
         Ok(())
+    }
+
+    /// Whether `test` compares `field` of the node in `slot` with a value that does not read the
+    /// node: the shapes [`Self::access`] looks up.
+    fn looks_up(&self, slot: usize, field: &str, test: &Expr) -> bool {
+        let is_node = |v: &String| self.vars.slot(v) == Some(slot);
+        let is_field = |e: &Expr| matches!(e, Expr::Prop(base, name) if name == field && matches!(base.as_ref(), Expr::Var(v) if is_node(v)));
+        let (a, b) = match test {
+            Expr::Cmp(a, _, b) | Expr::In(a, b) | Expr::Text(a, _, b) => (a, b),
+            _ => return false,
+        };
+        [(a, b), (b, a)].into_iter().any(|(property, value)| {
+            let mut free = BTreeSet::new();
+            free_vars(value, &mut free);
+            is_field(property) && !free.iter().any(is_node)
+        })
     }
 
     /// The best index or id access for one node pattern given the conjuncts.

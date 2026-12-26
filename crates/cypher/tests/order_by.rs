@@ -58,6 +58,22 @@ fn order_skip_and_limit_page_a_label() {
         ),
         vec![vec![s("c298")], vec![s("c297")]]
     );
+    // A column that takes the name of the node is what ORDER BY reads.
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (c:Customer) WHERE c.entity_id < 'c004'
+             WITH {entity_id: 'z' + c.segment} AS c ORDER BY c.entity_id DESC LIMIT 1 RETURN c.entity_id"
+        ),
+        vec![vec![s("zs2")]]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "MATCH (c:Customer) WITH {entity_id: c.segment} AS c ORDER BY c.entity_id LIMIT 2 RETURN c.entity_id"
+        ),
+        vec![vec![s("s0")], vec![s("s0")]]
+    );
     // Grouped counts sort by their alias; nulls sort last ascending.
     assert_eq!(
         rows(

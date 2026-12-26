@@ -654,7 +654,10 @@ fn a_hidden_value_is_null_wherever_the_index_has_it() {
     let failing = "MATCH (n:D) WHERE 1 / (toInteger(right(n.entity_id, 1)) - 1) < 9 AND n.p >= 0";
     let mut tx = QueryTransaction::begin(&db).unwrap();
     tx = tx.with_read_visibility(policy.clone()).unwrap();
-    assert!(tx.run(&format!("{failing} {ASC}"), &Params::new()).is_ok());
+    let every = "RETURN n.entity_id";
+    for end in [ASC, every] {
+        assert!(tx.run(&format!("{failing} {end}"), &Params::new()).is_ok());
+    }
 }
 
 #[test]
@@ -753,5 +756,29 @@ fn hidden_nodes_do_not_show_in_how_a_page_of_a_list_is_read() {
             plan.contains("IndexHas(p) or EntityRange, chosen at run time"),
             "{plan}"
         );
+    }
+}
+
+/// A range that names a large part of a label is scanned, and hidden nodes count for that: the
+/// rows outside the range must not raise their errors then.
+#[test]
+fn hidden_nodes_do_not_decide_whether_a_range_raises_an_error() {
+    let int = |i| Some(Value::Int(i));
+    let shown = [
+        Doc(int(-1), 0, "ana"),
+        Doc(int(1), 1, "ana"),
+        Doc(int(2), 1, "ana"),
+    ];
+    let hidden: Vec<Doc> = (0..17_000).map(|_| Doc(int(3), 1, "bob")).collect();
+    let (never, full) = (load(false, &shown), load(false, &shown));
+    let mut tx = full.1.begin();
+    write(&full.1, &mut tx, &hidden, shown.len());
+    tx.commit().unwrap();
+    for db in [&never.1, &full.1] {
+        let tx = QueryTransaction::begin(db).unwrap();
+        let mut tx = tx.with_read_visibility(reader("ana")).unwrap();
+        let query = "MATCH (n:D) WHERE 12 / n.k > 3 AND n.p >= 0 RETURN n.p AS p ORDER BY p";
+        let rows = tx.run(query, &Params::new()).unwrap().rows;
+        assert_eq!(format!("{rows:?}"), "[[Value(Int(1))], [Value(Int(2))]]");
     }
 }

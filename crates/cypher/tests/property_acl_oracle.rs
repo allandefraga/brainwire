@@ -908,6 +908,12 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id, n.l"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l AND n.x = {k} RETURN count(*)"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id ORDER BY n.entity_id LIMIT 2"),
+        // An index or a scan, by what the graph holds: which rows the error may come from is fixed.
+        format!("MATCH (n:A) WHERE 12 / n.x > 3 AND '{w}' IN n.l RETURN n.entity_id"),
+        format!("MATCH (n:A) WHERE 12 / n.x > 3 AND n.s = '{w}' RETURN n.entity_id"),
+        format!("MATCH (n:A) WHERE 12 / n.x > 3 AND n.s STARTS WITH '{w}' RETURN n.entity_id"),
+        format!("MATCH (n:A) WHERE 12 / n.x > 3 AND n.s IN ['{w}', 'zz'] RETURN n.entity_id"),
+        format!("MATCH (n:A) WHERE 12 / n.x > 3 AND n.d >= date('2026-01-0{}') RETURN n.entity_id", k + 1),
         // The label in order or the index, whichever is short: a later row must not raise its error.
         format!("MATCH (n:A) WHERE '{w}' IN n.l AND 12 / n.x > 3 RETURN n.entity_id ORDER BY n.entity_id LIMIT 1"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id, n.x ORDER BY n.entity_id SKIP 1 LIMIT 3"),

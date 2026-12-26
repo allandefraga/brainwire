@@ -41,6 +41,11 @@
   at run time. Over an attached source, the `snapshot` and `cache` columns are null for that reader
   and the SQL names no version. Readers who see everything get the plan they got before. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **Whether a filter raises an error no longer depends on how an index is read.** What an index
+  answers is tested before the other filters of a node, so `n.d >= $day AND 12 / n.x > 3` raises for
+  the same nodes from an index, from a scan and for a reader with permissions.
+- **`ORDER BY c.entity_id` with a `LIMIT` sorts by the column `c`** where `WITH ... AS c` gave the
+  name of a node to another value. It sorted by the node.
 - **Virtual graphs: `sources` of a relationship also count when it lives in its node's own table.**
   A relationship or link kept in a column of the node's table now follows its own `sources` for a
   reader with a `table_scope`, as one in a table of its own did. See
