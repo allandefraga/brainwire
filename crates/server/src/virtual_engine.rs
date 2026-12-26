@@ -74,15 +74,18 @@ fn watched<T: Send>(
     gone: &AtomicBool,
     interrupt: &duckdb::InterruptHandle,
     work: impl FnOnce() -> T + Send,
-) -> (T, bool, Option<Command>) {
+) -> Result<(T, bool, Option<Command>), VirtualError> {
     let mut pending = None;
     let mut interrupted = false;
     let value = std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel();
-        scope.spawn(move || {
+        let started = brainwire_core::threads::spawn_scoped(scope, move || {
             let _ = done.send(work());
         });
-        loop {
+        if let Err(refused) = started {
+            return Err(VirtualError::Procedure(refused.into()));
+        }
+        Ok(loop {
             match finished.recv_timeout(WATCH_SLICE) {
                 Ok(value) => break Some(value),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -111,13 +114,13 @@ fn watched<T: Send>(
                 // is lost. Interrupting an interrupted query is harmless.
                 interrupt.interrupt();
             }
-        }
-    });
-    (
+        })
+    })?;
+    Ok((
         value.expect("the watched work panicked"),
         interrupted,
         pending,
-    )
+    ))
 }
 
 /// The result of the last RUN while the producer still reads the source.
@@ -222,7 +225,7 @@ impl Results {
             return (Err(transaction_lost()), None);
         };
         let interrupt = txn.interrupt_handle();
-        let (started, interrupted, pending) = watched(
+        let watched = watched(
             receiver,
             [query_deadline, deadline],
             &cancel,
@@ -230,6 +233,11 @@ impl Results {
             &interrupt,
             move || txn.start(query, params, budget, LAZY_PAGE),
         );
+        let (started, interrupted, pending) = match watched {
+            Ok(watched) => watched,
+            // The transaction went with the thread that did not start.
+            Err(refused) => return (Err(virtual_error(refused)), None),
+        };
         let stream = match started {
             Ok(stream) if interrupted => {
                 self.txn = stream.stop();
@@ -274,7 +282,7 @@ impl Results {
             };
             let live_deadline = live.deadline();
             let stream = &mut live.stream;
-            let (item, interrupted, pending) = watched(
+            let watched = watched(
                 receiver,
                 [live_deadline, deadline],
                 &live.cancel,
@@ -282,6 +290,13 @@ impl Results {
                 &live.interrupt,
                 || stream.next(),
             );
+            let (item, interrupted, pending) = match watched {
+                Ok(watched) => watched,
+                Err(refused) => {
+                    self.discard();
+                    return (Err(virtual_error(refused)), None);
+                }
+            };
             // The query's own deadline is never later than the transaction's, so when both have
             // passed the query is the one that ran out, as on a stored graph.
             let item = match item {
@@ -702,7 +717,7 @@ mod tests {
     #[test]
     fn a_retained_result_stays_reserved_until_it_is_dropped() {
         let (_dir, databases) = fixture(200, 4096);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let result = engine
             .run(
@@ -756,7 +771,7 @@ mod tests {
     fn a_result_larger_than_the_pool_streams_in_pages() {
         // 20,000 rows reserve about 10 MiB as a whole; the pool holds a few pages of 0.5 MiB.
         let (_dir, databases) = fixture(20_000, 4096);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let result = engine
             .run(Some("shop"), ALL, &PackValue::Map(vec![]))
@@ -777,7 +792,7 @@ mod tests {
     fn an_oversized_page_is_the_memory_error() {
         // One page of 1000 rows needs about 0.5 MiB; the pool has 256 KiB.
         let (_dir, databases) = fixture(5_000, 256);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let Err(error) = engine.run(Some("shop"), ALL, &PackValue::Map(vec![])) else {
             panic!("an oversized page must be refused");
@@ -792,7 +807,7 @@ mod tests {
     #[test]
     fn a_client_that_gives_up_interrupts_the_source() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let gone = engine.client_gone().unwrap();
         let client = std::thread::spawn(move || {
@@ -815,7 +830,7 @@ mod tests {
     #[test]
     fn commit_after_one_page_stops_the_producer() {
         let (_dir, databases) = fixture(50_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -850,7 +865,7 @@ mod tests {
     #[test]
     fn discard_drops_a_page_or_the_rest() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -889,7 +904,7 @@ mod tests {
     #[test]
     fn a_second_run_discards_the_first_and_sees_the_same_snapshot() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let explain = |engine: &mut DbEngine| {
             let explained = engine
@@ -933,7 +948,7 @@ mod tests {
     #[test]
     fn a_run_timed_out_before_its_first_row_leaves_the_transaction_usable() {
         let (_dir, databases) = fixture_with(2_000, 64 << 10, |c| c.server.query_timeout_ms = 300);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         // A cross join that computes for minutes before its only row.
         let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
@@ -1031,7 +1046,7 @@ mod tests {
     #[test]
     fn a_client_gone_mid_stream_leaves_no_worker() {
         let (_dir, databases) = fixture(50_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -1050,7 +1065,7 @@ mod tests {
     #[test]
     fn a_deadline_between_pulls_is_a_timeout() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         let timeout = std::time::Duration::from_millis(300);
         engine
             .begin_with_timeout(Some("shop"), true, None, None, Some(timeout))
@@ -1076,7 +1091,7 @@ mod tests {
         // Three pages, each read well within the timeout; the waits add up to twice it.
         let (_dir, databases) =
             fixture_with(3_000, 64 << 10, |c| c.server.query_timeout_ms = 1_000);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -1108,7 +1123,7 @@ mod tests {
         let started = std::time::Instant::now();
         let shared = Arc::clone(&databases);
         let runner = std::thread::spawn(move || {
-            let mut engine = DbEngine::new(shared, "default".into()).unwrap();
+            let mut engine = DbEngine::new(shared, "default".into());
             engine.begin(Some("shop")).unwrap();
             let result = engine.run(Some("shop"), &query, &PackValue::Map(vec![]));
             let _ = done.send(result.err().map(|e| e.code));
@@ -1129,7 +1144,7 @@ mod tests {
     #[test]
     fn an_unauthenticated_engine_is_refused() {
         let (_dir, databases) = fixture(1, 4096);
-        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let error = engine.begin(Some("shop")).unwrap_err();
         assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
         drop(engine);

@@ -303,7 +303,7 @@ mod integration_tests {
         })
     }
     fn engine(databases: &Arc<Databases>, access: AccessContext) -> DbEngine {
-        let mut engine = DbEngine::new_protected(Arc::clone(databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(databases), "default".into());
         engine.set_access(access).unwrap();
         engine
     }
@@ -544,7 +544,7 @@ mod integration_tests {
     fn bolt_protocol_distinguishes_status_autocommit_from_explicit_begin() {
         let (_root, _config, databases) = fixture();
         let policy = brainwire_bolt::auth::AuthPolicy::from_json(br#"{"principals":[{"id":"writer","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"write"},"instance_admin":false}]}"#).unwrap();
-        let e = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let e = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let mut s = Session::new(e, AuthMode::Required(Arc::new(policy)));
         let empty = PackValue::Map(vec![]);
         s.handle(Request::Hello {
@@ -815,7 +815,7 @@ mod wire_tests {
             let address=listener.local_addr().unwrap();
             let policy=brainwire_bolt::auth::AuthPolicy::from_json(br#"{"principals":[{"id":"writer","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"write"},"instance_admin":false},{"id":"other","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"read"},"instance_admin":false}]}"#).unwrap();
             let (stop,stopped)=tokio::sync::oneshot::channel();
-            let server=tokio::spawn(brainwire_bolt::server::serve_until(listener,move || DbEngine::new_protected(Arc::clone(&owned),"default".into()).unwrap(),brainwire_bolt::server::ConnectionLimits::default(),AuthMode::Required(Arc::new(policy)),async move {let _=stopped.await;},Duration::from_secs(1)));
+            let server=tokio::spawn(brainwire_bolt::server::serve_until(listener,move || DbEngine::new_protected(Arc::clone(&owned),"default".into()),brainwire_bolt::server::ConnectionLimits::default(),AuthMode::Required(Arc::new(policy)),async move {let _=stopped.await;},Duration::from_secs(1)));
             let result=tokio::task::spawn_blocking(move || action(address)).await;
             let _=stop.send(());
             server.await.unwrap().unwrap();

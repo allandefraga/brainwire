@@ -54,6 +54,14 @@ pub fn command(dir: &Path, extra: &[(&str, &str)]) -> Command {
 }
 
 pub fn start(dir: &Path, extra: &[(&str, &str)]) -> Server {
+    // Another program or test can take a free port before the server does.
+    (0..10)
+        .find_map(|_| try_start(dir, extra))
+        .expect("a free port")
+}
+
+/// None if an address was in use.
+fn try_start(dir: &Path, extra: &[(&str, &str)]) -> Option<Server> {
     let address = free_address();
     let child = command(dir, extra)
         .env("BRAINWIRE_SERVER_LISTEN", &address)
@@ -63,11 +71,15 @@ pub fn start(dir: &Path, extra: &[(&str, &str)]) -> Server {
     let mut server = Server(child, address);
     let deadline = Instant::now() + Duration::from_secs(120);
     while TcpStream::connect(&server.1).is_err() {
-        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        if server.0.try_wait().unwrap().is_some() {
+            let log = std::fs::read_to_string(dir.join("server.log")).unwrap();
+            assert!(log.contains("Address already in use"), "{log}");
+            return None;
+        }
         assert!(Instant::now() < deadline, "server not ready");
         std::thread::sleep(Duration::from_millis(30));
     }
-    server
+    Some(server)
 }
 
 impl Server {
@@ -99,7 +111,13 @@ impl Bolt {
     }
 
     pub fn login_with(address: &str, auth: PackValue) -> (Self, PackValue) {
+        Self::login_after(&[], address, auth)
+    }
+
+    /// `first` goes before Bolt, as the header of a proxy does.
+    pub fn login_after(first: &[u8], address: &str, auth: PackValue) -> (Self, PackValue) {
         let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(first).unwrap();
         let timeout = Some(Duration::from_secs(60));
         stream.set_read_timeout(timeout).unwrap();
         let mut greeting = [0u8; 20];
@@ -108,7 +126,10 @@ impl Bolt {
         stream.write_all(&greeting).unwrap();
         stream.read_exact(&mut [0u8; 4]).unwrap();
         let mut bolt = Self(stream);
-        bolt.ask(0x01, vec![PackValue::Map(vec![])]);
+        let hello = bolt.ask(0x01, vec![PackValue::Map(vec![])]);
+        if matches!(hello, PackValue::Struct { tag: 0x7f, .. }) {
+            return (bolt, hello);
+        }
         let answer = bolt.ask(0x6a, vec![auth]);
         (bolt, answer)
     }

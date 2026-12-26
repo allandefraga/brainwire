@@ -780,14 +780,16 @@ impl Session {
         for chunk in names.chunks(8) {
             let found: Vec<(String, Result<Option<u64>, VirtualError>)> =
                 std::thread::scope(|sc| {
+                    let ask = move |n: &String| (n.clone(), d.version(n, stop));
                     let jobs: Vec<_> = chunk
                         .iter()
-                        .map(|n| sc.spawn(move || (d.version(n, stop), n.clone())))
+                        .map(|n| (n, brainwire_core::threads::spawn_scoped(sc, move || ask(n))))
                         .collect();
                     jobs.into_iter()
-                        .map(|j| {
-                            let (r, n) = j.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                            (n, r)
+                        .map(|(n, job)| match job {
+                            Ok(j) => j.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                            // The system gave no thread: one after the other.
+                            Err(_) => ask(n),
                         })
                         .collect()
                 });

@@ -625,15 +625,17 @@ fn pipeline(
     add: impl Fn(&mut BulkLoader, Vec<FullRow>) -> Result<(), BulkError> + Sync,
 ) -> Result<u64, RunError> {
     const BATCH: usize = 4096;
+    use brainwire_core::threads::spawn_scoped;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<FullRow>>(4);
         let add = &add;
-        let worker = scope.spawn(move || {
+        let worker = spawn_scoped(scope, move || {
             for batch in rx {
                 add(load, batch).map_err(bulk_err)?;
             }
             Ok::<_, RunError>(())
-        });
+        })
+        .map_err(|refused| RunError::Failed(refused.to_string()))?;
         let mut rows = 0;
         let mut buf = Vec::with_capacity(BATCH);
         let send = |buf: Vec<FullRow>| {

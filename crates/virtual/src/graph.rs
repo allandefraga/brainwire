@@ -465,7 +465,7 @@ impl VirtualTxn {
             if control.deadline.is_some() || control.cancel.is_some() {
                 let (done, fired, interrupt) = (&done, &fired, &interrupt);
                 let (deadline, cancel) = (control.deadline.clone(), control.cancel.clone());
-                scope.spawn(move || {
+                let watcher = brainwire_core::threads::spawn_scoped(scope, move || {
                     while !done.load(Ordering::Acquire) {
                         let late = deadline.get().is_some_and(|d| Instant::now() >= d);
                         let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
@@ -476,6 +476,8 @@ impl VirtualTxn {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 });
+                // Without it nothing could end the query.
+                watcher.map_err(|refused| VirtualError::Procedure(refused.into()))?;
             }
             let mut stopped = false;
             let r = txn.for_each(&t.sql, &t.binds, &mut |values: Vec<Value>| {

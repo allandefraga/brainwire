@@ -392,7 +392,11 @@ impl Cache {
         } else {
             st.building = Some(token);
             let shared = Arc::clone(&self.0);
-            std::thread::spawn(move || run(&shared, request));
+            let build = move || run(&shared, request);
+            if brainwire_core::threads::spawn("bw-virtual-cache", build).is_err() {
+                // Reads stay on the source; the next one asks again.
+                st.building = None;
+            }
         }
         None
     }

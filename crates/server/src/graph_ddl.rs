@@ -62,6 +62,14 @@ fn parse(query: &str) -> Option<Result<Ddl, String>> {
     }))
 }
 
+/// Does `query` create or drop a database, whatever becomes of its transaction?
+pub(super) fn changes(query: &str) -> bool {
+    matches!(
+        parse(query),
+        Some(Ok(Ddl::Create { .. } | Ddl::Drop { .. }))
+    )
+}
+
 /// `None` when `query` is none of these statements; otherwise its result. `graph` is the
 /// session's database, `restricted` a transaction that reads for a caller, `write` false in a
 /// read-mode transaction, which changes nothing whoever asks.
@@ -168,8 +176,7 @@ mod tests {
         let mut engine = match access {
             AccessContext::Unrestricted => super::super::DbEngine::new(databases, "default".into()),
             _ => super::super::DbEngine::new_protected(databases, "default".into()),
-        }
-        .unwrap();
+        };
         engine.set_access(access.clone()).unwrap();
         engine.begin(Some(graph)).map_err(|e| e.code)?;
         let answer = engine

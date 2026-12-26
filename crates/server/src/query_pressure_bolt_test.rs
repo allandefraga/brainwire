@@ -58,7 +58,7 @@ async fn query_only_pressure_preserves_first_bolt_control_message() {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(serve_until_with_shared_admission(
             listener,
-            move || DbEngine::new(Arc::clone(&databases), "default".into()).unwrap(),
+            move || DbEngine::new(Arc::clone(&databases), "default".into()),
             ConnectionLimits::default(),
             AuthMode::AllowAll,
             async { let _ = stopped.await; },

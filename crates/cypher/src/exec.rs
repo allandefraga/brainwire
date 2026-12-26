@@ -184,6 +184,15 @@ pub enum ExecError {
     External { code: &'static str, message: String },
 }
 
+impl From<brainwire_core::threads::Refused> for ExecError {
+    fn from(refused: brainwire_core::threads::Refused) -> Self {
+        Self::External {
+            code: brainwire_core::threads::NO_THREADS,
+            message: refused.to_string(),
+        }
+    }
+}
+
 /// The Bolt codes of [`ExecError::Statement`].
 pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
 pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";
@@ -547,6 +556,7 @@ pub struct QueryTransaction<'db> {
     reservation: Option<budget::Reservation>,
     visibility: Option<Arc<ReadVisibility>>,
     ran: bool,
+    outlasts: bool,
     replicated_mode: bool,
     identified_write: bool,
     checkpoint_dir: Option<std::path::PathBuf>,
@@ -604,6 +614,7 @@ impl<'db> QueryTransaction<'db> {
             ))),
             visibility: None,
             ran: false,
+            outlasts: false,
             replicated_mode: false,
             identified_write: false,
             checkpoint_dir: None,
@@ -739,6 +750,12 @@ impl<'db> QueryTransaction<'db> {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// True if the last query may have left what no rollback undoes, however it ended: the
+    /// batches `CALL { } IN TRANSACTIONS` committed, or a checkpoint.
+    pub fn outlasts_rollback(&self) -> bool {
+        self.outlasts
     }
 
     /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
@@ -1069,6 +1086,7 @@ impl<'db> QueryTransaction<'db> {
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
+        self.outlasts = false;
         // `EXPLAIN` returns the plan instead of running it.
         let (explain, query) = match explain_prefix(query) {
             Some(rest) => (true, rest),
@@ -1218,6 +1236,11 @@ impl<'db> QueryTransaction<'db> {
             self.fail();
             return Err(error);
         }
+        self.outlasts = !explain
+            && query.deep_clauses().iter().any(|clause| {
+                batched(clause)
+                    || matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            });
         let asserts_node_state = query
             .clauses
             .iter()

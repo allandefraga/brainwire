@@ -52,7 +52,7 @@ is best on another disk than the data.
 | `event` | `statement`, `login`, `commit`, `rollback`, `access` (a graph refused before any statement), `policy`, `keys` (of [signed tokens](token-login.md)), `certificate`, `server`, `lost` |
 | `outcome` | `ok`, the error code, or `abandoned`: the client did not read the result to its end. `Neo.ClientError.Security.Forbidden` is a refusal |
 | `connection`, `tx` | Join the lines of one connection, and of one transaction in it. They start again with the server |
-| `login`, `client` | The name in the login file, and the address the connection came from |
+| `login`, `client` | The name in the login file, and the address the connection came from, or that a [trusted proxy](connection-limits.md#the-real-client-behind-a-proxy) named |
 | `kind` | `read`, `write`, `schema`, `database`, `acl`, `admin`, or `unknown` for a statement that is not valid or is longer than 64 KiB |
 | `ms`, `rows` | Time the server worked on it, without the time the client took to read, and the rows sent |
 | `slow` | `true` when it took `audit.slow_ms` or more |
@@ -115,7 +115,7 @@ work. Four servers were asked in turn, 120,000 reads each:
   loses those still in the queue.
 - Offline commands (`brainwire cypher`, `brainwire db …`) do not pass through the server and are not
   in it.
-- Behind a proxy, `client` is the proxy. For a login that acts for others (`visibility_delegate`),
+- Behind a proxy, `client` is the proxy, unless the proxy [names the client](connection-limits.md#the-real-client-behind-a-proxy). For a login that acts for others (`visibility_delegate`),
   `login` is the service and not the person.
 - A name given to a procedure as text, such as that of a checkpoint, is a value and shows as `?`.
 - A batch that `CALL { } IN TRANSACTIONS` committed stays when a later one fails, though the line has

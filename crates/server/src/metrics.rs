@@ -122,6 +122,27 @@ fn render(source: &Source) -> String {
         "Connections turned away at the limit.",
         &one(bolt.connections_refused),
     );
+    let reasons =
+        brainwire_bolt::metrics::Closed::ALL.map(|(_, reason)| format!("{{reason=\"{reason}\"}}"));
+    let closed: Vec<_> = reasons
+        .iter()
+        .zip(bolt.connections_closed)
+        .map(|(reason, count)| (reason.as_str(), count as f64))
+        .collect();
+    metric(
+        "connections_closed_total",
+        "counter",
+        "Connections that ended, by who or what ended them. Those turned away at the limit are not here.",
+        &closed,
+    );
+    if let Some(expires) = crate::credentials::certificate_expires() {
+        metric(
+            "tls_certificate_expiry_timestamp_seconds",
+            "gauge",
+            "When the TLS certificate in force expires, in seconds since 1970.",
+            &one(expires),
+        );
+    }
     metric(
         "logins_refused_total",
         "counter",
@@ -137,6 +158,13 @@ fn render(source: &Source) -> String {
             ("{class=\"transient\"}", bolt.transient_errors as f64),
             ("{class=\"database\"}", bolt.database_errors as f64),
         ],
+    );
+
+    metric(
+        "threads_refused_total",
+        "counter",
+        "Threads the system did not start. Their requests failed and can be tried again.",
+        &one(brainwire_core::threads::refused_total()),
     );
 
     if let Some(audit) = &source.audit {

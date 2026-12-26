@@ -123,6 +123,52 @@ pub(super) fn ends_transaction(query: &str) -> bool {
         })
 }
 
+/// The procedure of these that `query` calls, its columns, and the parsed query.
+#[allow(clippy::type_complexity)]
+fn called(
+    query: &str,
+) -> Option<(
+    brainwire_cypher::ast::Query,
+    &'static str,
+    &'static [&'static str],
+)> {
+    // Only gates the parse; the syntax tree decides.
+    if !query.contains("dbms.vgraph.")
+        && !query.contains("db.hybrid.")
+        && !query.contains("dbms.housekeeping.")
+        && !query.contains("db.bulk.")
+    {
+        return None;
+    }
+    let parsed = brainwire_cypher::parse(query).ok()?;
+    let mut clauses = parsed
+        .clauses
+        .iter()
+        .chain(parsed.unions.iter().flat_map(|(_, part)| part));
+    let (name, columns) = clauses.find_map(|c| match c {
+        Clause::Call { name, .. } => PROCEDURES
+            .iter()
+            .chain(crate::housekeeping::PROCEDURES.iter())
+            .chain(crate::bulk_session::PROCEDURES.iter())
+            .find(|(p, _)| p == name)
+            .copied(),
+        _ => None,
+    })?;
+    Some((parsed, name, columns))
+}
+
+fn observes(procedure: &str) -> bool {
+    [".list", ".show", ".status"]
+        .iter()
+        .any(|read| procedure.ends_with(read))
+}
+
+/// Does `query` call one of these procedures that changes something, at once and whatever
+/// becomes of its transaction?
+pub(super) fn changes(query: &str) -> bool {
+    called(query).is_some_and(|(_, name, _)| !observes(name))
+}
+
 /// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
 /// session's database (`db.hybrid.*` act on it).
 pub(super) fn call(
@@ -136,30 +182,7 @@ pub(super) fn call(
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
-    // Only gates the parse; the syntax tree decides.
-    if !query.contains("dbms.vgraph.")
-        && !query.contains("db.hybrid.")
-        && !query.contains("dbms.housekeeping.")
-        && !query.contains("db.bulk.")
-    {
-        return None;
-    }
-    let parsed = brainwire_cypher::parse(query).ok()?;
-    let clauses = || {
-        parsed
-            .clauses
-            .iter()
-            .chain(parsed.unions.iter().flat_map(|(_, part)| part))
-    };
-    let (name, columns) = clauses().find_map(|c| match c {
-        Clause::Call { name, .. } => PROCEDURES
-            .iter()
-            .chain(crate::housekeeping::PROCEDURES.iter())
-            .chain(crate::bulk_session::PROCEDURES.iter())
-            .find(|(p, _)| p == name)
-            .copied(),
-        _ => None,
-    })?;
+    let (parsed, name, columns) = called(query)?;
     if restricted {
         return Some(Err(forbidden()));
     }
@@ -180,10 +203,7 @@ fn run(
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
     // An instance admin with a read grant is an observer: it lists and reads status only.
-    let observes = [".list", ".show", ".status"]
-        .iter()
-        .any(|read| name.ends_with(read));
-    if !is_admin(access) || !(write || observes) {
+    if !is_admin(access) || !(write || observes(name)) {
         return Err(forbidden());
     }
     let [Clause::Call {

@@ -6,7 +6,7 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(test)]
@@ -16,10 +16,14 @@ use crate::handshake::{negotiate, response, MAGIC};
 pub use crate::ingress::ProcessHeadroom;
 use crate::ingress::{IngressLease, IngressPool, Waiting};
 use crate::message::{parse_request, Request, Response};
+use crate::metrics::{Closed, Throttle};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
-use crate::session::{AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT};
+use crate::proxy::{Network, PerPeer};
+use crate::session::{
+    of_a_probe, AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT,
+};
 
 /// Default cap on assembled PackStream payload bytes per Bolt message,
 /// excluding chunk framing and NOOPs. Announced chunks are checked even if
@@ -37,6 +41,10 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Clients over the limit that are being told so, and how long that may take.
 const MAX_REFUSALS: usize = 16;
 const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Places on top of `max_connections` for the health probes of this computer or container, and
+/// how long one may stay. See [`crate::session::of_a_probe`] for what it may ask.
+const PROBE_PLACES: usize = 8;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Cap on each message before login. HELLO and LOGON are small; a client that proved nothing
 /// must not fill the input memory that logged-on sessions share.
 const MAX_UNAUTHENTICATED_MESSAGE_BYTES: usize = 64 * 1024;
@@ -56,7 +64,14 @@ pub struct ConnectionLimits {
     pub ingress_memory_bytes: usize,
     /// Connections open at the same time; at least 1.
     pub max_connections: usize,
+    /// How long a client waits without a word before it gets an empty chunk (a Bolt NOOP), while
+    /// its request runs or waits. Idle connections get none.
+    pub keep_alive: std::time::Duration,
 }
+
+/// A load balancer or firewall closes a connection that is silent for a minute or more (HAProxy's
+/// usual setting, the shortest of the common ones); this leaves room for a few lost ones.
+const DEFAULT_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for ConnectionLimits {
     fn default() -> Self {
@@ -66,6 +81,7 @@ impl Default for ConnectionLimits {
             io_timeout: std::time::Duration::from_secs(300),
             ingress_memory_bytes: DEFAULT_INGRESS_MEMORY_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            keep_alive: DEFAULT_KEEP_ALIVE,
         }
     }
 }
@@ -167,9 +183,11 @@ where
 /// Serve until `shutdown` completes, then drain: stop accepting, close each
 /// session at its next idle message boundary (outside a transaction or result
 /// stream), refuse new work with a transient FAILURE, and wait at most `grace`
-/// for open transactions/streams to finish. Returns the number of sessions
-/// still open at the deadline; their unacknowledged work is abandoned when the
-/// caller stops the runtime. Engine calls already running are not interrupted.
+/// for open transactions/streams to finish. Then the rest is ended: running
+/// queries are cancelled, open transactions roll back, a COMMIT that began goes
+/// to its end and is answered, and each client gets a transient FAILURE.
+/// Returns the number of sessions that did not end within [`LAST_CALL`]; their
+/// unacknowledged work is abandoned when the caller stops the runtime.
 pub async fn serve_until<E, F>(
     listener: TcpListener,
     make_engine: F,
@@ -208,13 +226,7 @@ where
         auth,
         shutdown,
         grace,
-        (
-            process_headroom,
-            None,
-            None,
-            std::time::Duration::ZERO,
-            None,
-        ),
+        (process_headroom, ListenerOptions::default()),
     )
     .await
 }
@@ -242,15 +254,14 @@ where
         grace,
         ListenerOptions {
             ledger,
-            tls: None,
-            ingress_wait: std::time::Duration::ZERO,
-            audit: None,
+            ..ListenerOptions::default()
         },
     )
     .await
 }
 
 /// Optional transport and shared ingress admission for the Bolt listener.
+#[derive(Default)]
 pub struct ListenerOptions {
     pub ledger: Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     pub tls: Option<TlsAcceptor>,
@@ -258,6 +269,11 @@ pub struct ListenerOptions {
     pub ingress_wait: std::time::Duration,
     /// The audit log, when it is on.
     pub audit: Option<Arc<crate::audit::Log>>,
+    /// The proxies that say whose connection they pass on, with a PROXY protocol v2 header at
+    /// its start. From these it is required; from others it is an error like any other bytes.
+    pub proxies: Vec<Network>,
+    /// The most connections one client address may have; zero is no limit. This computer has none.
+    pub max_connections_per_peer: usize,
 }
 
 pub async fn serve_with_listener_options<E, F>(
@@ -280,35 +296,77 @@ where
         auth,
         shutdown,
         grace,
-        (
-            None,
-            options.ledger,
-            options.tls,
-            options.ingress_wait,
-            options.audit,
-        ),
+        (None, options),
     )
     .await
 }
 
-/// Connections that did not log on yet, oldest first. When every place is taken the oldest of
-/// them gives way, so silent sockets cannot keep real clients (and health probes) out.
+/// How far a shutdown went.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+enum Drain {
+    No,
+    /// Idle sessions close; open transactions and results go on.
+    Started,
+    /// The grace period is over: everything ends.
+    Over,
+}
+/// How long the sessions have to end once the grace period is over.
+pub const LAST_CALL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a client has to take its last answer then.
+const LAST_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a page that is on its way may take to its next record boundary, where the client can be
+/// told. The system takes more only when some hundred KB were read: 1.4 s for a client that reads
+/// 200 KB a second. Not longer, since `docker stop` kills 2 seconds after the default grace period.
+const LAST_RECORD: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Connections that may lose their place to a new one, in the order they lose it: `false` goes
+/// before `true`, then the oldest first.
+/// Of the ordinary places these are the connections that did not log on yet, with `true` for
+/// one from this computer: silent sockets cannot keep real clients out, and strangers cannot
+/// push out a health probe that is logging on. Of the probes' places `true` said it is a probe.
 /// ponytail: a peer that opens 64 connections within one login still wins; limit it upstream.
 #[derive(Clone, Default)]
-struct Unproven(Arc<Mutex<BTreeMap<u64, oneshot::Sender<()>>>>);
+struct Unproven(Arc<Mutex<Waitlist>>);
+type Waitlist = BTreeMap<(bool, u64), oneshot::Sender<()>>;
 
 /// A connection's place in [`Unproven`], given up at login or when the connection ends.
-struct Place(Unproven, u64);
+struct Place(Unproven, (bool, u64));
 
 impl Unproven {
-    fn enter(&self, id: u64) -> (Place, oneshot::Receiver<()>) {
+    fn enter(&self, last: bool, id: u64) -> (Place, oneshot::Receiver<()>) {
         let (sender, evicted) = oneshot::channel();
-        self.0.lock().expect("unproven").insert(id, sender);
-        (Place(self.clone(), id), evicted)
+        self.0.lock().expect("unproven").insert((last, id), sender);
+        (Place(self.clone(), (last, id)), evicted)
     }
-    fn evict_oldest(&self) -> bool {
-        let oldest = self.0.lock().expect("unproven").pop_first();
-        oldest.is_some_and(|(_, sender)| sender.send(()).is_ok())
+    /// `any`: also those that go last.
+    fn evict_oldest(&self, any: bool) -> bool {
+        let mut waiting = self.0.lock().expect("unproven");
+        let first = waiting.first_entry().filter(|first| any || !first.key().0);
+        first.is_some_and(|first| first.remove().send(()).is_ok())
+    }
+    /// One of `places`, of which these connections hold some.
+    async fn make_room(&self, places: &Arc<Semaphore>, any: bool) -> Option<OwnedSemaphorePermit> {
+        if let Ok(place) = Arc::clone(places).try_acquire_owned() {
+            return Some(place);
+        }
+        if !self.evict_oldest(any) {
+            return None;
+        }
+        // The evicted connection frees its place as soon as its task is polled.
+        let freed = Arc::clone(places).acquire_owned();
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
+        freed.ok().and_then(Result::ok)
+    }
+}
+
+impl Place {
+    /// From now on this one goes last.
+    fn goes_last(&mut self) {
+        let mut waiting = self.0 .0.lock().expect("unproven");
+        if let Some(sender) = waiting.remove(&self.1) {
+            self.1 .0 = true;
+            waiting.insert(self.1, sender);
+        }
     }
 }
 
@@ -318,16 +376,45 @@ impl Drop for Place {
     }
 }
 
+/// What a connection in a probe's place holds: every ordinary one was taken.
+struct Probe {
+    _permit: OwnedSemaphorePermit,
+    place: Place,
+    /// For a client that turns out not to be a probe.
+    refusals: Arc<Semaphore>,
+}
+
+/// From this computer or container, where its health probe runs.
+fn is_local(peer: std::net::SocketAddr) -> bool {
+    peer.ip().to_canonical().is_loopback()
+}
+
 /// The audit log, when it is on, and the client of a connection.
 type Audited = Option<(Arc<crate::audit::Log>, std::net::SocketAddr)>;
 
-type Admission = (
-    Option<ProcessHeadroom>,
-    Option<Arc<brainwire_core::admission::MemoryAdmission>>,
-    Option<TlsAcceptor>,
-    std::time::Duration,
-    Option<Arc<crate::audit::Log>>,
-);
+/// What one connection shares with the others, and where it came from.
+struct Shared {
+    ingress_pool: Arc<IngressPool>,
+    ingress_wait: std::time::Duration,
+    place: Option<Place>,
+    probe: Option<Probe>,
+    local: Option<std::net::SocketAddr>,
+    audit: Audited,
+}
+
+impl Shared {
+    fn new(ingress_pool: Arc<IngressPool>) -> Self {
+        Self {
+            ingress_pool,
+            ingress_wait: std::time::Duration::ZERO,
+            place: None,
+            probe: None,
+            local: None,
+            audit: None,
+        }
+    }
+}
+
 async fn serve_admitted<E, F>(
     listener: TcpListener,
     make_engine: F,
@@ -335,12 +422,20 @@ async fn serve_admitted<E, F>(
     auth: AuthMode,
     shutdown: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
-    (process_headroom, ledger, tls, ingress_wait, audit): Admission,
+    (process_headroom, options): (Option<ProcessHeadroom>, ListenerOptions),
 ) -> std::io::Result<usize>
 where
     E: QueryEngine + Send + 'static,
     F: Fn() -> E + Send + Sync + 'static,
 {
+    let ListenerOptions {
+        ledger,
+        tls,
+        ingress_wait,
+        audit,
+        proxies,
+        max_connections_per_peer,
+    } = options;
     if limits.ingress_memory_bytes == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -368,13 +463,35 @@ where
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let unproven = Unproven::default();
+    let probe_places = Arc::new(Semaphore::new(PROBE_PLACES));
+    let probing = Unproven::default();
+    let peers = PerPeer::default();
+    // Of an address; none is no limit, and `Err` too many.
+    let seat = move |client: std::net::IpAddr, local: bool| match max_connections_per_peer {
+        limit if limit > 0 && !local => peers.sit(client, limit).map(Some).ok_or(()),
+        _ => Ok(None),
+    };
+    let too_many = format!(
+        "this address has {max_connections_per_peer} connections to the server open, the most \
+         one may have; close idle ones or try again"
+    );
+    let all_in_use = all_in_use(limits.max_connections);
     let mut accepted_count = 0u64;
-    let (drain, draining) = watch::channel(false);
+    let (drain, draining) = watch::channel(Drain::No);
+    // Requests run on Tokio's blocking threads. If the system gives no more, one waits for a
+    // thread that is there; with none there, its connection would be lost. Tokio ends them after
+    // 10 idle seconds, so use one more often.
+    let mut keep_one_thread = tokio::time::interval(std::time::Duration::from_secs(5));
+    keep_one_thread.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             () = &mut shutdown => break,
+            _ = keep_one_thread.tick() => {
+                drop(tokio::task::spawn_blocking(|| ()));
+                continue;
+            }
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
@@ -385,7 +502,10 @@ where
                 // (EMFILE) and the `?` below took the whole server down,
                 // refusing every new client from then on. Log and keep
                 // serving instead.
-                eprintln!("brainwire-bolt: accept() failed: {err}");
+                static LINES: Throttle = Throttle::new();
+                if let Some(more) = LINES.pass() {
+                    eprintln!("brainwire-bolt: accept() failed: {err}{more}");
+                }
                 if is_resource_exhausted(&err) {
                     // The shortage will not clear itself between this
                     // `accept()` and the next: spinning the loop as fast as
@@ -396,69 +516,156 @@ where
                 continue;
             }
         };
-        // Bolt exchanges several small request/response frames. Disable Nagle's
-        // algorithm so a response is not delayed while waiting for another
-        // small packet to fill a TCP segment.
-        if let Err(err) = stream.set_nodelay(true) {
-            eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}");
+        if let Err(err) = prepare(&stream) {
+            static LINES: Throttle = Throttle::new();
+            if let Some(more) = LINES.pass() {
+                eprintln!("brainwire-bolt: cannot set the options of a socket: {err}{more}");
+            }
             continue;
         }
-        let permit = match Arc::clone(&permits).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            // The evicted connection frees its place as soon as its task is polled.
-            Err(_) if unproven.evict_oldest() => {
-                let freed = Arc::clone(&permits).acquire_owned();
-                let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
-                freed.ok().and_then(Result::ok)
-            }
-            Err(_) => None,
+        accepted_count += 1;
+        // Until its header is read, a proxy speaks for somebody else.
+        let proxied = proxies.iter().any(|proxy| proxy.contains(peer.ip()));
+        let local_peer = is_local(peer) && !proxied;
+        let seated = match proxied {
+            false => seat(peer.ip(), local_peer),
+            true => Ok(None),
         };
-        let Some(permit) = permit else {
-            crate::metrics::refused();
+        let permit = match seated {
+            Ok(_) => unproven.make_room(&permits, local_peer).await,
+            Err(()) => None,
+        };
+        let probe = match permit {
+            // A full server is a healthy one: its probes have places of their own.
+            None if is_local(peer) && seated.is_ok() => {
+                probing.make_room(&probe_places, true).await
+            }
+            _ => None,
+        };
+        if permit.is_none() && probe.is_none() {
+            let message = match seated {
+                Ok(_) => {
+                    crate::metrics::refused();
+                    all_in_use.clone()
+                }
+                Err(()) => {
+                    crate::metrics::Open::new().ended(Closed::PeerLimit, peer.ip().to_canonical());
+                    too_many.clone()
+                }
+            };
             // Few at a time and not for long; the others are closed without a word.
             if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
                 let tls = tls.clone();
                 tokio::spawn(async move {
                     let _refusal = refusal;
-                    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, async {
-                        match tls {
-                            Some(tls) => {
-                                turn_away(tls.accept(stream).await?, limits.max_connections).await
-                            }
-                            None => turn_away(stream, limits.max_connections).await,
-                        }
-                    })
+                    let header = proxied.then_some(peer);
+                    let _ = tokio::time::timeout(
+                        REFUSAL_TIMEOUT,
+                        refuse(stream, header, tls, &message),
+                    )
                     .await;
                 });
             }
             continue;
         };
-        accepted_count += 1;
-        let (place, evicted) = unproven.enter(accepted_count);
+        let (place, probe, evicted) = match probe {
+            None => {
+                let (place, evicted) = unproven.enter(local_peer, accepted_count);
+                (Some(place), None, evicted)
+            }
+            Some(permit) => {
+                let (place, evicted) = probing.enter(false, accepted_count);
+                let probe = Probe {
+                    _permit: permit,
+                    place,
+                    refusals: Arc::clone(&refusals),
+                };
+                (None, Some(probe), evicted)
+            }
+        };
+        let timeout = probe.is_some().then_some(PROBE_TIMEOUT);
         let make = Arc::clone(&make_engine);
         let auth = auth.clone();
         let mut draining = draining.clone();
-        let tls = tls.clone().map(|acceptor| {
-            let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
-            (acceptor, deadline)
-        });
-        let ingress_pool = Arc::clone(&ingress_pool);
-        let local = stream.local_addr().ok();
-        let audit = audit.clone().map(|log| (log, peer));
+        let tls = tls.clone();
+        let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
+        let mut shared = Shared {
+            ingress_wait,
+            place,
+            probe,
+            local: stream.local_addr().ok(),
+            audit: audit.clone().map(|log| (log, peer)),
+            ..Shared::new(Arc::clone(&ingress_pool))
+        };
+        let named = Arc::new(std::sync::OnceLock::new());
+        let client = Arc::clone(&named);
+        let (seat, refusals) = (seat.clone(), Arc::clone(&refusals));
+        let (too_many, all_in_use) = (too_many.clone(), all_in_use.clone());
         let connection = async move {
-            if let Some((tls, deadline)) = tls {
+            let mut stream = stream;
+            // Held as long as the connection.
+            let mut _seat = seated;
+            if proxied {
+                let header = tokio::select! {
+                    biased;
+                    () = reached(&mut draining, Drain::Started) => return Closed::Shutdown,
+                    header = tokio::time::timeout_at(
+                        deadline,
+                        crate::proxy::client(&mut stream, peer),
+                    ) => header,
+                };
+                let address = match header {
+                    Ok(Ok(address)) => address,
+                    Ok(Err(error)) => return Closed::of(&error),
+                    Err(_) => return Closed::HandshakeTimeout,
+                };
+                let _ = named.set(address.ip());
+                if let Some((_, client)) = &mut shared.audit {
+                    *client = address;
+                }
+                // Both: a proxy elsewhere has clients on its own loopback address.
+                let local = is_local(peer) && is_local(address);
+                _seat = seat(address.ip(), local);
+                let refusal = if _seat.is_err() {
+                    Some((Closed::PeerLimit, too_many))
+                } else if shared.probe.is_some() && !local {
+                    crate::metrics::refused();
+                    Some((Closed::Evicted, all_in_use))
+                } else {
+                    None
+                };
+                if let Some((reason, message)) = refusal {
+                    drop(shared.probe.take());
+                    if let Ok(_refusal) = refusals.try_acquire_owned() {
+                        let answer = refuse(stream, None, tls, &message);
+                        let _ = tokio::time::timeout(REFUSAL_TIMEOUT, answer).await;
+                    }
+                    return reason;
+                }
+                // A client of the proxy cannot say this, and from here on it cannot push it out.
+                let probe = shared.probe.as_mut().map(|probe| &mut probe.place);
+                if let (true, Some(place)) = (local, shared.place.as_mut().or(probe)) {
+                    place.goes_last();
+                }
+            }
+            if let Some(tls) = tls {
                 let accepted = tokio::select! {
                     biased;
-                    () = drain_started(&mut draining) => return,
+                    () = reached(&mut draining, Drain::Started) => return Closed::Shutdown,
                     accepted = tokio::time::timeout_at(deadline, tls.accept(stream)) => accepted,
                 };
-                let Ok(Ok(mut stream)) = accepted else {
-                    return;
+                let mut stream = match accepted {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) if Closed::of(&error) == Closed::Client => {
+                        return Closed::Client;
+                    }
+                    Ok(Err(_)) => return Closed::TlsFailed,
+                    Err(_) => return Closed::TlsTimeout,
                 };
                 let engine = make();
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    return;
+                    return Closed::TlsTimeout;
                 }
                 let result = handle_connection_with_ingress(
                     &mut stream,
@@ -467,7 +674,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait, Some(place), local, audit),
+                    shared,
                 )
                 .await;
                 if result.is_ok() {
@@ -476,33 +683,60 @@ where
                         tokio::time::timeout(std::time::Duration::from_secs(1), stream.shutdown())
                             .await;
                 }
-                return;
+                return result.unwrap_or_else(|error| Closed::of(&error));
             }
-            let _ = handle_connection_with_ingress(
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            handle_connection_with_ingress(
                 stream,
                 make(),
                 limits,
                 auth,
-                (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
+                (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait, Some(place), local, audit),
+                shared,
             )
-            .await;
+            .await
+            .unwrap_or_else(|error| Closed::of(&error))
         };
         tokio::spawn(async move {
-            let _permit = (permit, crate::metrics::Open::new());
-            tokio::select! {
-                () = connection => {}
+            // `connections_open` counts what `max_connections` limits.
+            let mut permit = permit.map(|permit| (permit, crate::metrics::Open::new()));
+            let connection = async {
+                match timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, connection)
+                        .await
+                        .unwrap_or(Closed::IoTimeout),
+                    None => connection.await,
+                }
+            };
+            let reason = tokio::select! {
+                reason = connection => reason,
                 // An error means the place was given up: the client logged on.
-                Ok(()) = evicted => {}
+                Ok(()) = evicted => Closed::Evicted,
+            };
+            if let Some((_, open)) = &mut permit {
+                open.ended(reason, *client.get_or_init(|| peer.ip().to_canonical()));
             }
         });
     }
     drop(listener);
-    let _ = drain.send(true);
-    let all = u32::try_from(limits.max_connections).expect("connection limit fits u32");
-    let _ = tokio::time::timeout(grace, permits.acquire_many(all)).await;
-    Ok(limits.max_connections - permits.available_permits())
+    let _ = drain.send(Drain::Started);
+    let open = || limits.max_connections - permits.available_permits();
+    let all = u32::try_from(limits.max_connections).unwrap_or(u32::MAX);
+    if tokio::time::timeout(grace, permits.acquire_many(all))
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "brainwire: the shutdown grace of {} ms is over with {} session(s) open; cancelling \
+             their queries and rolling back what they did not commit",
+            grace.as_millis(),
+            open()
+        );
+        let _ = drain.send(Drain::Over);
+        let _ = tokio::time::timeout(LAST_CALL, permits.acquire_many(all)).await;
+    }
+    Ok(open())
 }
 
 /// Sessions that can close without losing acknowledged or in-flight work.
@@ -513,11 +747,50 @@ fn idle(state: State) -> bool {
     )
 }
 
-/// Completes once a drain starts; never, if the server has no drain signal.
-async fn drain_started(draining: &mut watch::Receiver<bool>) {
-    if draining.wait_for(|started| *started).await.is_err() {
+/// Completes once the shutdown went this far; never, if the server has no drain signal.
+async fn reached(draining: &mut watch::Receiver<Drain>, stage: Drain) {
+    if draining.wait_for(|now| *now >= stage).await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// What a session that was not done hears when the grace period is over. Drivers try again,
+/// unless its transaction `lasts`: did something that the rollback did not undo.
+async fn say_stopped(mut output: impl AsyncWrite + Unpin, lasts: bool) -> std::io::Result<()> {
+    let (code, message) = if lasts {
+        (
+            "Neo.ClientError.Transaction.CommitOutcomeUnknown",
+            "the server is shutting down and stopped this work. What had taken effect stays: \
+             administrative statements, checkpoints, and the batches that \
+             CALL { } IN TRANSACTIONS committed. The rest was rolled back. \
+             Look at the graph before you run it again",
+        )
+    } else {
+        (
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "the server is shutting down; what was not committed was rolled back",
+        )
+    };
+    let answer = async {
+        write_failure(&mut output, code, message).await?;
+        output.shutdown().await
+    };
+    tokio::time::timeout(LAST_ANSWER, answer).await?
+}
+
+/// The options of an accepted socket.
+fn prepare(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    // Bolt exchanges several small request/response frames. Disable Nagle's
+    // algorithm so a response is not delayed while waiting for another
+    // small packet to fill a TCP segment.
+    stream.set_nodelay(true)?;
+    // A client that lost its power or its network says nothing. The system asks after a silent
+    // minute, and ends the connection after another without an answer.
+    let ask = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(10))
+        .with_retries(6);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&ask)
 }
 
 /// True when an `accept()` error means the process (or the whole system) is
@@ -620,7 +893,7 @@ async fn handle_connection_with_limits_and_timeouts<
         auth,
         handshake_timeout,
         authentication_timeout,
-        watch::channel(false).1,
+        watch::channel(Drain::No).1,
     )
     .await
 }
@@ -632,7 +905,7 @@ async fn handle_connection_with_drain<
 >(
     stream: S,
     engine: E,
-    draining: watch::Receiver<bool>,
+    draining: watch::Receiver<Drain>,
 ) -> std::io::Result<()> {
     handle_connection_with_connection_timeouts(
         stream,
@@ -657,7 +930,7 @@ async fn handle_connection_with_connection_timeouts<
     auth: AuthMode,
     handshake_timeout: std::time::Duration,
     authentication_timeout: std::time::Duration,
-    draining: watch::Receiver<bool>,
+    draining: watch::Receiver<Drain>,
 ) -> std::io::Result<()> {
     let pool = IngressPool::new(limits.ingress_memory_bytes);
     handle_connection_with_ingress(
@@ -667,9 +940,10 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO, None, None, None),
+        Shared::new(pool),
     )
     .await
+    .map(drop)
 }
 
 const INGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -810,10 +1084,60 @@ async fn write_refusal<S: AsyncWrite + Unpin, E: QueryEngine>(
     Ok(())
 }
 
+/// An empty chunk. Bolt allows it between messages since 4.1, and clients skip it.
+const NOOP: [u8; 2] = [0, 0];
+
+/// Runs `work` to its end; its client gets a NOOP after `first` and then after each `every`. No message is being written
+/// meanwhile. An error means that half a NOOP is out and the rest cannot follow.
+async fn keeping_alive<T>(
+    output: &mut (impl AsyncWrite + Unpin),
+    (first, every): (std::time::Duration, std::time::Duration),
+    io_timeout: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> std::io::Result<T> {
+    tokio::pin!(work);
+    let mut silence = first;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return Ok(done),
+            () = tokio::time::sleep(silence) => silence = every,
+        }
+        let mut sent = 0;
+        let beat = async {
+            while sent < NOOP.len() {
+                match output.write(&NOOP[sent..]).await {
+                    Ok(n) if n > 0 => sent += n,
+                    // Who reads from this connection finds out why.
+                    _ => return false,
+                }
+            }
+            output.flush().await.is_ok()
+        };
+        let done = tokio::select! {
+            biased;
+            alive = beat => {
+                if alive {
+                    continue;
+                }
+                work.await
+            }
+            // The client does not read. Nothing of the NOOP is out, or all of it, or half.
+            done = &mut work => done,
+        };
+        if sent == 1 {
+            tokio::time::timeout(io_timeout, output.write_all(&NOOP[1..])).await??;
+        }
+        return Ok(done);
+    }
+}
+
 /// Waits a moment for input memory. False: refuse the message now (its time is up, every message
 /// waits and this is the youngest, or its client left or sent RESET).
 async fn wait_for_ingress<S: AsyncRead + Unpin>(
     input: &mut Input<S>,
+    output: &mut (impl AsyncWrite + Unpin),
+    limits: &ConnectionLimits,
     ingress: &mut IngressLease,
     waiting: &mut Option<Waiting>,
     patience: std::time::Duration,
@@ -827,10 +1151,24 @@ async fn wait_for_ingress<S: AsyncRead + Unpin>(
     let mut gone = false;
     if !ingress.hopeless() && !place.over(patience) {
         let began = tokio::time::Instant::now();
+        let every = limits.keep_alive;
+        let first = if place.beat(every) {
+            std::time::Duration::ZERO
+        } else {
+            every
+        };
         // ponytail: polls, since process memory notifies nobody.
-        tokio::select! {
-            () = tokio::time::sleep(INGRESS_POLL) => {}
-            _ = input.watch() => gone = true,
+        let moment = async {
+            tokio::select! {
+                () = tokio::time::sleep(INGRESS_POLL) => {}
+                _ = input.watch() => gone = true,
+            }
+        };
+        if keeping_alive(output, (first, every), limits.io_timeout, moment)
+            .await
+            .is_err()
+        {
+            gone = true;
         }
         if let Some(deadline) = request_deadline {
             *deadline += began.elapsed();
@@ -857,24 +1195,54 @@ async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::
     Ok(version.is_some())
 }
 
-/// Tells a client over the connection limit why it is turned away. Its messages are thrown
-/// away unread, until it closes: closing first could lose the answer on its way.
+/// Tells a client over the connection limit why it is turned away.
 async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
-    connections: usize,
+    message: &str,
 ) -> std::io::Result<()> {
     if shake_hands(&mut stream).await? {
-        let message = format!(
-            "all {connections} connections of this server are in use; \
-             close idle ones or try again"
-        );
-        // As Neo4j answers when it has no thread for a connection; drivers try again.
-        let code = "Neo.TransientError.Request.NoThreadsAvailable";
-        write_failure(&mut stream, code, &message).await?;
-        stream.shutdown().await?;
-        let mut unread = (&mut stream).take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
-        while unread.read(&mut [0u8; 1024]).await? > 0 {}
+        let (input, output) = tokio::io::split(stream);
+        say_full(input, output, message).await?;
     }
+    Ok(())
+}
+
+/// [`turn_away`] a connection as it was accepted; `proxy` is the peer if it sends a header first.
+async fn refuse(
+    mut stream: tokio::net::TcpStream,
+    proxy: Option<std::net::SocketAddr>,
+    tls: Option<TlsAcceptor>,
+    message: &str,
+) -> std::io::Result<()> {
+    if let Some(peer) = proxy {
+        crate::proxy::client(&mut stream, peer).await?;
+    }
+    match tls {
+        Some(tls) => turn_away(tls.accept(stream).await?, message).await,
+        None => turn_away(stream, message).await,
+    }
+}
+
+fn all_in_use(connections: usize) -> String {
+    format!(
+        "all {connections} connections of this server are in use; \
+         close idle ones or try again"
+    )
+}
+
+/// What a client gets instead of a place. Its messages are thrown away unread, until it closes:
+/// closing first could lose the answer on its way.
+async fn say_full(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    message: &str,
+) -> std::io::Result<()> {
+    // As Neo4j answers when it has no thread for a connection; drivers try again.
+    let code = "Neo.TransientError.Request.NoThreadsAvailable";
+    write_failure(&mut output, code, message).await?;
+    output.shutdown().await?;
+    let mut unread = input.take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
+    while unread.read(&mut [0u8; 1024]).await? > 0 {}
     Ok(())
 }
 
@@ -887,23 +1255,24 @@ async fn handle_connection_with_ingress<
     limits: ConnectionLimits,
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
-    mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait, mut place, local, audit): (
-        Arc<IngressPool>,
-        std::time::Duration,
-        Option<Place>,
-        Option<std::net::SocketAddr>,
-        Audited,
-    ),
-) -> std::io::Result<()> {
+    mut draining: watch::Receiver<Drain>,
+    Shared {
+        ingress_pool,
+        ingress_wait,
+        mut place,
+        mut probe,
+        local,
+        audit,
+    }: Shared,
+) -> std::io::Result<Closed> {
     let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
         negotiated = handshake => negotiated,
-        () = drain_started(&mut draining) => return Ok(()),
+        () = reached(&mut draining, Drain::Started) => return Ok(Closed::Shutdown),
     }
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Bolt handshake timed out"))??;
+    .map_err(|_| Closed::HandshakeTimeout.timed_out())??;
     if !negotiated {
-        return Ok(());
+        return Ok(Closed::HandshakeFailed);
     }
     let mut session = Session::new(engine, auth);
     session.listens_on(local);
@@ -922,13 +1291,28 @@ async fn handle_connection_with_ingress<
     };
     // The place in line of the message being read.
     let mut waiting: Option<Waiting> = None;
+    // Until when the client may still ask for the result of a statement that took effect.
+    let mut ask_until = None;
     loop {
         loop {
+            // Also one that waits for memory, or whose client sends without a pause. An idle one
+            // only closes, below.
+            if *draining.borrow() == Drain::Over && !idle(session.state()) {
+                let now = tokio::time::Instant::now();
+                if !session.done() || *ask_until.get_or_insert(now + LAST_ANSWER) <= now {
+                    drop(input);
+                    drop(ingress);
+                    let lasts = session.lasts();
+                    session.close();
+                    let _ = say_stopped(output, lasts).await;
+                    return Ok(Closed::Shutdown);
+                }
+            }
             input.reader.patient = !ingress_wait.is_zero()
                 && logged_on(session.state())
                 && !waiting.as_ref().is_some_and(|place| place.refused);
             check_io_deadline(&mut session, authentication_deadline.or(request_deadline))?;
-            let max_message_bytes = if logged_on(session.state()) {
+            let max_message_bytes = if logged_on(session.state()) && probe.is_none() {
                 limits.max_message_bytes
             } else {
                 limits
@@ -944,6 +1328,8 @@ async fn handle_connection_with_ingress<
                 Err(ReadError::IngressExhausted { .. }) if input.reader.patient => {
                     wait_for_ingress(
                         &mut input,
+                        &mut output,
+                        &limits,
                         &mut ingress,
                         &mut waiting,
                         ingress_wait,
@@ -967,15 +1353,21 @@ async fn handle_connection_with_ingress<
                     continue;
                 }
                 Err(error) => {
-                    let refusal = match error {
+                    let (refusal, reason) = match error {
                         ReadError::IngressExhausted {
                             requested,
                             available,
-                        } => ingress_refusal(&ingress, requested, available),
-                        _ => EngineError {
-                            code: "Neo.ClientError.Request.Invalid".into(),
-                            message: format!("message larger than {max_message_bytes} bytes"),
-                        },
+                        } => (
+                            ingress_refusal(&ingress, requested, available),
+                            Closed::Error,
+                        ),
+                        _ => (
+                            EngineError {
+                                code: "Neo.ClientError.Request.Invalid".into(),
+                                message: format!("message larger than {max_message_bytes} bytes"),
+                            },
+                            Closed::Protocol,
+                        ),
                     };
                     drop(input);
                     drop(ingress);
@@ -987,7 +1379,7 @@ async fn handle_connection_with_ingress<
                         write_failure(&mut output, &refusal.code, &refusal.message),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(reason);
                 }
             };
             let assembled = ingress.bytes();
@@ -1003,12 +1395,15 @@ async fn handle_connection_with_ingress<
                 ingress.release(ingress.bytes() - assembled);
                 if !wait_for_ingress(
                     &mut input,
+                    &mut output,
+                    &limits,
                     &mut ingress,
                     &mut waiting,
                     ingress_wait,
                     &mut request_deadline,
                 )
                 .await
+                    || *draining.borrow() == Drain::Over
                 {
                     break (decoded, false, hint);
                 }
@@ -1048,15 +1443,34 @@ async fn handle_connection_with_ingress<
                     write_failure(&mut output, &refusal.code, &refusal.message),
                 )
                 .await?;
-                return Ok(());
+                return Ok(Closed::Error);
             }
             let request = decoded
                 .ok()
                 .filter(|_| complete)
                 .and_then(|value| parse_request(value).ok());
             drop(payload);
+            if let (Some(asked), Some(mut held)) = (&request, probe.take()) {
+                if !of_a_probe(asked) {
+                    // An ordinary client: no place for it, and it must not keep a probe's.
+                    crate::metrics::refused();
+                    session.close();
+                    let refusal = Arc::clone(&held.refusals).try_acquire_owned();
+                    drop(held);
+                    if refusal.is_ok() {
+                        let message = all_in_use(limits.max_connections);
+                        let full = say_full(input.stream, output, &message);
+                        tokio::time::timeout(REFUSAL_TIMEOUT, full).await??;
+                    }
+                    return Ok(Closed::Evicted);
+                }
+                held.place.goes_last();
+                probe = Some(held);
+            }
             match request {
-                Some(rejected_request) if *draining.borrow() && idle(session.state()) => {
+                Some(rejected_request)
+                    if *draining.borrow() != Drain::No && idle(session.state()) =>
+                {
                     drop(rejected_request);
                     drop(input);
                     drop(ingress);
@@ -1072,7 +1486,7 @@ async fn handle_connection_with_ingress<
                         ),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(Closed::Shutdown);
                 }
                 Some(req) => {
                     let response_deadline = authentication_deadline;
@@ -1080,6 +1494,16 @@ async fn handle_connection_with_ingress<
                     // Write each bounded page before asking the engine for more. A
                     // client PULL -1 must not accumulate its entire result in memory.
                     let mut admission = Some(std::mem::replace(&mut ingress, ingress_pool.lease()));
+                    // Why the session ends, if this request ends it.
+                    let if_defunct = match &req {
+                        Request::Goodbye => Closed::Client,
+                        Request::Logon { .. } => Closed::LoginFailed,
+                        Request::Hello { .. } | Request::Reset | Request::Logoff => {
+                            Closed::Protocol
+                        }
+                        _ if logged_on(session.state()) => Closed::Error,
+                        _ => Closed::Protocol,
+                    };
                     let mut request = Some(req);
                     let mut write_deadline = None;
                     let gone = session.client_gone();
@@ -1100,8 +1524,10 @@ async fn handle_connection_with_ingress<
                         let commit = matches!(req, Request::Commit);
                         if signal == Some(Signal::Leave) && !commit {
                             session.close();
-                            return Ok(());
+                            return Ok(Closed::Client);
                         }
+                        // Nor is the end of a statement that took effect.
+                        let stoppable = interruptible && !commit && !session.done();
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
                         let lease = admission.take();
                         let worker_started = tokio::time::Instant::now();
@@ -1115,17 +1541,31 @@ async fn handle_connection_with_ingress<
                             (session, responses, continuation)
                         });
                         // The engine stops waiting and working for a client that left or sent
-                        // RESET.
-                        let worked = tokio::select! {
-                            biased;
-                            worked = &mut work => worked,
-                            _ = input.watch(), if interruptible && !commit => {
-                                if let Some(gone) = &gone {
-                                    gone.store(true, Ordering::Release);
+                        // RESET, and when the server must go. A COMMIT goes to its end.
+                        let worked = async {
+                            tokio::select! {
+                                biased;
+                                worked = &mut work => worked,
+                                () = async {
+                                    tokio::select! {
+                                        _ = input.watch() => {}
+                                        () = reached(&mut draining, Drain::Over) => {}
+                                    }
+                                }, if stoppable => {
+                                    if let Some(gone) = &gone {
+                                        gone.store(true, Ordering::Release);
+                                    }
+                                    work.await
                                 }
-                                work.await
                             }
                         };
+                        let worked = keeping_alive(
+                            &mut output,
+                            (limits.keep_alive, limits.keep_alive),
+                            limits.io_timeout,
+                            worked,
+                        )
+                        .await?;
                         let (next, responses, continuation) = worked.map_err(|err| {
                             std::io::Error::other(format!("query worker failed: {err}"))
                         })?;
@@ -1153,7 +1593,21 @@ async fn handle_connection_with_ingress<
                         });
                         // The client must learn how a commit ended; the rest a RESET drops.
                         let droppable = interruptible && !responses.settled;
+                        // For the whole page, and not for each record of it. The answer to a commit
+                        // has until LAST_CALL: a session that ends before means its client knows.
+                        let mut over = draining.clone();
+                        let too_late = async {
+                            reached(&mut over, Drain::Over).await;
+                            tokio::time::sleep(LAST_RECORD).await;
+                        };
+                        tokio::pin!(too_late);
                         for r in responses {
+                            if droppable && *draining.borrow() == Drain::Over {
+                                let lasts = session.lasts();
+                                session.close();
+                                let _ = say_stopped(output, lasts).await;
+                                return Ok(Closed::Shutdown);
+                            }
                             check_io_deadline(&mut session, Some(deadline))?;
                             let dropped = droppable && input.signal() == Some(Signal::Reset);
                             let value = if dropped { Response::Ignored } else { r }.into_value();
@@ -1165,10 +1619,14 @@ async fn handle_connection_with_ingress<
                                     write.await
                                 }
                             };
-                            let written =
-                                io_with_deadline(&mut session, Some(deadline), write).await;
+                            let written = tokio::select! {
+                                biased;
+                                written = io_with_deadline(&mut session, Some(deadline), write) => written,
+                                // It does not read: half a message is on its way, so no more is said.
+                                () = &mut too_late, if droppable => return Err(Closed::Shutdown.timed_out()),
+                            };
                             if written.is_err() && input.signal() == Some(Signal::Leave) {
-                                return Ok(());
+                                return Ok(Closed::Client);
                             }
                             written?;
                             if dropped {
@@ -1179,7 +1637,7 @@ async fn handle_connection_with_ingress<
                         check_io_deadline(&mut session, Some(deadline))?;
                     }
                     if session.state() == State::Defunct {
-                        return Ok(());
+                        return Ok(if_defunct);
                     }
                     if !matches!(session.state(), State::Connected | State::Authentication) {
                         drop(place.take());
@@ -1209,15 +1667,23 @@ async fn handle_connection_with_ingress<
                         ),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(Closed::Protocol);
                 }
             }
         }
         if input.closed {
             session.close();
-            return Ok(());
+            return Ok(if input.closed {
+                Closed::Client
+            } else {
+                Closed::Shutdown
+            });
         }
-        let wait_for_drain = idle(session.state());
+        let wait_for = if idle(session.state()) {
+            Drain::Started
+        } else {
+            Drain::Over
+        };
         let n = tokio::select! {
             biased;
             n = io_with_deadline(
@@ -1225,11 +1691,25 @@ async fn handle_connection_with_ingress<
                 authentication_deadline.or(request_deadline),
                 input.read(),
             ) => n?,
-            () = drain_started(&mut draining), if wait_for_drain => 0,
+            () = async {
+                reached(&mut draining, wait_for).await;
+                if let Some(ask_until) = ask_until {
+                    tokio::time::sleep_until(ask_until).await;
+                }
+            } => {
+                if wait_for == Drain::Over {
+                    continue;
+                }
+                0
+            }
         };
         if n == 0 {
             session.close();
-            return Ok(());
+            return Ok(if input.closed {
+                Closed::Client
+            } else {
+                Closed::Shutdown
+            });
         }
     }
 }
@@ -1239,13 +1719,19 @@ fn check_io_deadline<E: QueryEngine>(
     deadline: Option<tokio::time::Instant>,
 ) -> std::io::Result<()> {
     if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-        session.close();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "Bolt connection IO timed out",
-        ));
+        return Err(out_of_time(session));
     }
     Ok(())
+}
+
+/// Ends a session that was too slow.
+fn out_of_time<E: QueryEngine>(session: &mut Session<E>) -> std::io::Error {
+    let reason = match session.state() {
+        State::Connected | State::Authentication => Closed::LoginTimeout,
+        _ => Closed::IoTimeout,
+    };
+    session.close();
+    reason.timed_out()
 }
 
 async fn io_with_deadline<E: QueryEngine, T>(
@@ -1257,13 +1743,7 @@ async fn io_with_deadline<E: QueryEngine, T>(
     let result = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline, operation).await {
             Ok(result) => result,
-            Err(_) => {
-                session.close();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Bolt connection IO timed out",
-                ));
-            }
+            Err(_) => return Err(out_of_time(session)),
         },
         None => operation.await,
     };
@@ -1300,7 +1780,7 @@ mod tests {
         engine: E,
         pool: Arc<IngressPool>,
         timeout: std::time::Duration,
-    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    ) -> tokio::task::JoinHandle<std::io::Result<Closed>> {
         waiting_connection(server, engine, pool, timeout, std::time::Duration::ZERO)
     }
 
@@ -1310,15 +1790,18 @@ mod tests {
         pool: Arc<IngressPool>,
         timeout: std::time::Duration,
         wait: std::time::Duration,
-    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    ) -> tokio::task::JoinHandle<std::io::Result<Closed>> {
         tokio::spawn(handle_connection_with_ingress(
             server,
             engine,
             ConnectionLimits::default(),
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
-            watch::channel(false).1,
-            (pool, wait, None, None, None),
+            watch::channel(Drain::No).1,
+            Shared {
+                ingress_wait: wait,
+                ..Shared::new(pool)
+            },
         ))
     }
 
@@ -1564,6 +2047,118 @@ mod tests {
         while !events.lock().unwrap().contains(&event) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+    }
+
+    /// The empty chunks until the next message, which stays unread but for its first chunk header.
+    async fn noops<S: AsyncRead + Unpin>(client: &mut S) -> usize {
+        let mut count = 0;
+        loop {
+            let mut size = [0; 2];
+            client.read_exact(&mut size).await.unwrap();
+            if size != NOOP {
+                let mut chunk = vec![0; usize::from(u16::from_be_bytes(size)) + 2];
+                client.read_exact(&mut chunk).await.unwrap();
+                assert_eq!(chunk[..2], [0xB1, 0x70], "a whole SUCCESS follows");
+                assert_eq!(chunk[chunk.len() - 2..], NOOP);
+                return count;
+            }
+            count += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_waits_gets_signs_of_life_and_an_idle_one_none() {
+        // Every version offered allows them.
+        assert!(crate::handshake::SUPPORTED.iter().all(|v| *v >= (4, 1)));
+        let engine = Busy::default();
+        let release = Arc::clone(&engine.release);
+        let pool = IngressPool::new(4 << 20).exempting(64);
+        let (server, mut client) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(handle_connection_with_ingress(
+            server,
+            engine,
+            ConnectionLimits {
+                keep_alive: std::time::Duration::from_millis(60),
+                ..ConnectionLimits::default()
+            },
+            AuthMode::AllowAll,
+            (DEFAULT_HANDSHAKE_TIMEOUT, WAIT),
+            watch::channel(Drain::No).1,
+            Shared {
+                ingress_wait: WAIT,
+                ..Shared::new(pool.clone())
+            },
+        ));
+        login(&mut client).await;
+        let quiet = std::time::Duration::from_millis(300);
+        let idle = tokio::time::timeout(quiet, client.read_u8()).await;
+        assert!(idle.is_err(), "nothing for an idle client: {idle:?}");
+        // Its request waits for memory.
+        let mut holder = pool.lease();
+        let limit = (4 << 20) - 64 * (16 << 10);
+        holder.grow((16 << 10) + limit).unwrap();
+        send_batch(&mut client, 20_000).await;
+        tokio::time::sleep(quiet).await;
+        drop(holder);
+        let count = noops(&mut client).await;
+        assert!((2..=8).contains(&count), "{count}");
+        // It runs.
+        send_request(&mut client, 0x12, vec![]).await;
+        tokio::time::sleep(quiet).await;
+        release.store(true, Ordering::Release);
+        let count = noops(&mut client).await;
+        assert!((2..=8).contains(&count), "{count}");
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    /// Takes one byte of what is written and then nothing until `open`.
+    struct Narrow {
+        taken: Vec<u8>,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl AsyncWrite for Narrow {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.taken.is_empty() && !self.open.load(Ordering::Acquire) {
+                return std::task::Poll::Pending;
+            }
+            self.taken.push(bytes[0]);
+            std::task::Poll::Ready(Ok(1))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn half_a_noop_is_completed_before_the_answer() {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut output = Narrow {
+            taken: vec![],
+            open: Arc::clone(&open),
+        };
+        let work = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            open.store(true, Ordering::Release);
+            7
+        };
+        let every = std::time::Duration::from_millis(20);
+        let done = keeping_alive(&mut output, (every, every), WAIT, work).await;
+        assert_eq!(done.unwrap(), 7);
+        assert_eq!(output.taken, NOOP);
     }
 
     #[tokio::test]
@@ -1847,7 +2442,7 @@ mod tests {
                 AuthMode::AllowAll,
                 DEFAULT_HANDSHAKE_TIMEOUT,
                 DEFAULT_AUTHENTICATION_TIMEOUT,
-                watch::channel(false).1,
+                watch::channel(Drain::No).1,
             ));
             login(&mut client).await;
             send_request(
@@ -3828,7 +4423,7 @@ mod tests {
             AuthMode::AllowAll,
             DEFAULT_HANDSHAKE_TIMEOUT,
             DEFAULT_AUTHENTICATION_TIMEOUT,
-            watch::channel(false).1,
+            watch::channel(Drain::No).1,
         ))
     }
 
@@ -4068,7 +4663,7 @@ mod tests {
                 AuthMode::AllowAll,
                 DEFAULT_HANDSHAKE_TIMEOUT,
                 DEFAULT_AUTHENTICATION_TIMEOUT,
-                watch::channel(false).1,
+                watch::channel(Drain::No).1,
             ));
             login(&mut client).await;
             send_request(
@@ -4178,7 +4773,7 @@ mod tests {
             login(&mut client).await;
             members.push(client);
         }
-        // A few are told why, whatever others do with their time; the rest are closed at once.
+        // It is told why.
         let mut refused = TcpStream::connect(address).await.unwrap();
         handshake(&mut refused).await;
         send_request(&mut refused, 0x01, vec![PackValue::Map(vec![])]).await;
@@ -4188,17 +4783,108 @@ mod tests {
         let mut byte = [0];
         assert!(matches!(refused.read(&mut byte).await, Ok(0) | Err(_)));
         drop(refused);
+        // Silent ones wait in the probes' places and lose them, the oldest first.
         let mut idle = Vec::new();
-        for _ in 0..MAX_REFUSALS + 1 {
+        for _ in 0..PROBE_PLACES + 1 {
             idle.push(TcpStream::connect(address).await.unwrap());
         }
-        let mut last = TcpStream::connect(address).await.unwrap();
-        let closed = last.read(&mut byte);
+        let closed = idle[0].read(&mut byte);
         let closed = tokio::time::timeout(std::time::Duration::from_secs(2), closed).await;
         assert!(matches!(closed, Ok(Ok(0) | Err(_))));
         send_request(&mut member, 0x0F, vec![]).await;
         read_success(&mut member).await;
         server.abort();
+    }
+
+    async fn probe_login(address: std::net::SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        handshake(&mut client).await;
+        let agent = PackValue::String(format!("{}test", crate::session::PROBE_AGENT));
+        let hello = PackValue::Map(vec![("user_agent".into(), agent)]);
+        send_request(&mut client, 0x01, vec![hello]).await;
+        read_success(&mut client).await;
+        send_request(&mut client, 0x6a, vec![PackValue::Map(vec![])]).await;
+        read_success(&mut client).await;
+        client
+    }
+
+    fn run_fields(query: &str) -> Vec<PackValue> {
+        let none = || PackValue::Map(vec![]);
+        vec![PackValue::String(query.into()), none(), none()]
+    }
+
+    /// The places are for the probe of this computer, and are worth nothing to another client.
+    #[tokio::test]
+    async fn a_full_server_answers_its_probe_and_only_as_a_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ConnectionLimits {
+            max_connections: 2,
+            ..ConnectionLimits::default()
+        };
+        let server = tokio::spawn(serve_with_connection_limits(
+            listener,
+            || StubEngine,
+            limits,
+            AuthMode::AllowAll,
+        ));
+        let mut members = Vec::new();
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            login(&mut client).await;
+            members.push(client);
+        }
+        let full = "Neo.TransientError.Request.NoThreadsAvailable";
+        // It says that it is a probe and wants to work: turned away.
+        let begin = (0x11, vec![PackValue::Map(vec![])]);
+        for (tag, fields) in [begin, (0x10, run_fields("MATCH (n) RETURN n"))] {
+            let mut liar = probe_login(address).await;
+            send_request(&mut liar, tag, fields).await;
+            let (code, message) = read_failure(&mut liar).await;
+            assert_eq!(code, full);
+            assert!(message.contains("all 2 connections"), "{message}");
+        }
+        // Others hold every place and go on as probes: the oldest gives way, so a probe still
+        // gets through.
+        let mut held = Vec::new();
+        for _ in 0..PROBE_PLACES {
+            held.push(probe_login(address).await);
+        }
+        let mut probe = probe_login(address).await;
+        send_request(&mut probe, 0x10, run_fields(crate::session::PROBE_QUERY)).await;
+        read_success(&mut probe).await;
+        let mut byte = [0];
+        assert!(matches!(held[0].read(&mut byte).await, Ok(0) | Err(_)));
+        // The members were never in danger.
+        for member in &mut members {
+            send_request(member, 0x0F, vec![]).await;
+            read_success(member).await;
+        }
+        // Turned away on a place of the probes, a client does not keep it.
+        for _ in 0..PROBE_PLACES + 2 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            handshake(&mut client).await;
+            send_request(&mut client, 0x01, vec![PackValue::Map(vec![])]).await;
+            assert_eq!(read_failure(&mut client).await.0, full);
+            held.push(client);
+        }
+        server.abort();
+    }
+
+    /// A flood from elsewhere cannot push out a probe that is logging on.
+    #[tokio::test]
+    async fn strangers_give_way_first_and_do_not_evict_the_probe() {
+        let local = |address: &str| is_local(address.parse().unwrap());
+        assert!(local("127.0.0.1:1") && local("[::1]:1") && local("[::ffff:127.0.0.1]:1"));
+        assert!(!local("10.0.0.7:1") && !local("[2001:db8::1]:1"));
+        let waiting = Unproven::default();
+        let (_probe, mut probe_evicted) = waiting.enter(true, 1);
+        let (_stranger, mut stranger_evicted) = waiting.enter(false, 2);
+        assert!(waiting.evict_oldest(false));
+        assert!(stranger_evicted.try_recv().is_ok());
+        assert!(!waiting.evict_oldest(false), "only the probe is left");
+        assert!(probe_evicted.try_recv().is_err());
+        assert!(waiting.evict_oldest(true), "another local one may");
     }
 
     #[tokio::test]
@@ -4280,10 +4966,10 @@ mod tests {
     #[tokio::test]
     async fn drain_lets_an_open_transaction_commit_then_refuses_new_work() {
         let (server, mut client) = tokio::io::duplex(4096);
-        let (drain, draining) = tokio::sync::watch::channel(false);
+        let (drain, draining) = tokio::sync::watch::channel(Drain::No);
         let task = tokio::spawn(handle_connection_with_drain(server, StubEngine, draining));
         login_and_begin(&mut client).await;
-        drain.send(true).unwrap();
+        drain.send(Drain::Started).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!task.is_finished(), "a transaction is not idle");
         send_request(
@@ -4339,29 +5025,282 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn drain_deadline_reports_sessions_still_open() {
+    /// Serves until `stop` is sent, with a grace period of `grace_ms`.
+    async fn stoppable<E: QueryEngine + Send + 'static>(
+        make: impl Fn() -> E + Send + Sync + 'static,
+        grace_ms: u64,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::io::Result<usize>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_until(
             listener,
-            || StubEngine,
+            make,
             ConnectionLimits::default(),
             AuthMode::AllowAll,
             async move {
                 let _ = stopped.await;
             },
-            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(grace_ms),
         ));
+        (address, stop, server)
+    }
+
+    async fn told_to_retry(client: &mut TcpStream) {
+        let (code, message) = read_failure(client).await;
+        assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable");
+        assert!(message.contains("rolled back"), "{message}");
+        assert!(matches!(client.read(&mut [0]).await, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_grace_period_ends_an_open_transaction_and_says_so() {
+        let (address, stop, server) = stoppable(|| StubEngine, 100).await;
         let mut client = TcpStream::connect(address).await.unwrap();
         login_and_begin(&mut client).await;
         stop.send(()).unwrap();
-        let open = tokio::time::timeout(std::time::Duration::from_secs(2), server)
-            .await
-            .expect("the grace period bounds the drain")
-            .unwrap()
-            .unwrap();
-        assert_eq!(open, 1);
+        told_to_retry(&mut client).await;
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_grace_period_cancels_a_query_but_not_a_commit() {
+        let engine = Busy::default();
+        let (gone, release, events) = (
+            Arc::clone(&engine.gone),
+            Arc::clone(&engine.release),
+            Arc::clone(&engine.events),
+        );
+        // Each session has its own flag for a client that left, as the real engine.
+        let first = Mutex::new(Some(engine));
+        let (shared_release, shared_events) = (Arc::clone(&release), Arc::clone(&events));
+        let make = move || {
+            let own = first.lock().unwrap().take();
+            own.unwrap_or_else(|| Busy {
+                gone: Arc::default(),
+                release: Arc::clone(&shared_release),
+                events: Arc::clone(&shared_events),
+            })
+        };
+        let (address, stop, server) = stoppable(make, 100).await;
+        let mut commits = TcpStream::connect(address).await.unwrap();
+        login_and_begin(&mut commits).await;
+        let mut runs = TcpStream::connect(address).await.unwrap();
+        login(&mut runs).await;
+        send_request(&mut commits, 0x12, vec![]).await;
+        until(&events, "commit").await;
+        runs.write_all(&run_message()).await.unwrap();
+        until(&events, "run").await;
+        stop.send(()).unwrap();
+        told_to_retry(&mut runs).await;
+        assert!(!gone.load(Ordering::Acquire), "a commit is not interrupted");
+        assert!(!server.is_finished(), "it is waited for");
+        release.store(true, Ordering::Release);
+        read_success(&mut commits).await;
+        let more = commits.read(&mut [0]).await;
+        assert!(matches!(more, Ok(0)), "nothing after the answer: {more:?}");
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+    }
+
+    /// An engine whose RUN ends when `release` says so, as `ends` says.
+    struct Lasts {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        ends: (crate::session::Lasting, bool),
+    }
+    impl QueryEngine for Lasts {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            self.entered.notify_one();
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if !self.ends.1 {
+                return Err(EngineError {
+                    code: "Neo.ClientError.Statement.ExecutionTimedOut".into(),
+                    message: "stopped".into(),
+                });
+            }
+            Ok(crate::session::QueryResult {
+                fields: vec![],
+                rows: vec![],
+                summary: vec![],
+                memory: None,
+            })
+        }
+        fn lasting(&self) -> crate::session::Lasting {
+            self.ends.0
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            Ok(None)
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_took_effect_is_answered_or_said_to_stay_but_never_to_be_rolled_back() {
+        use crate::session::Lasting::*;
+        const PULL: u8 = 0x3F;
+        // The statement; alone or in a transaction; the PULL with it, after it or never.
+        for (ends, alone, pull) in [
+            ((Answered, true), true, "with"),
+            ((Answered, true), true, "after"),
+            ((Answered, true), true, "never"),
+            ((Answered, false), true, "with"),
+            ((Answered, true), false, "with"),
+            ((Partly, true), true, "with"),
+            ((Partly, false), true, "with"),
+            ((No, true), true, "with"),
+        ] {
+            let what = format!("{ends:?} alone={alone} PULL {pull}");
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let own = (Arc::clone(&entered), Arc::clone(&release));
+            let make = move || Lasts {
+                entered: Arc::clone(&own.0),
+                release: Arc::clone(&own.1),
+                ends,
+            };
+            let (address, stop, server) = stoppable(make, 0).await;
+            let mut client = TcpStream::connect(address).await.unwrap();
+            if alone {
+                login(&mut client).await;
+            } else {
+                login_and_begin(&mut client).await;
+            }
+            client.write_all(&run_message()).await.unwrap();
+            let all = || vec![PackValue::Map(vec![])];
+            if pull == "with" {
+                send_request(&mut client, PULL, all()).await;
+            }
+            entered.notified().await;
+            stop.send(()).unwrap();
+            // The grace period is over well before the statement is.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            release.store(true, Ordering::Release);
+            match ends {
+                (No, _) => {
+                    told_to_retry(&mut client).await;
+                    assert_eq!(server.await.unwrap().unwrap(), 0, "{what}");
+                    continue;
+                }
+                (Answered, false) => {
+                    let (code, _) = read_failure(&mut client).await;
+                    assert_eq!(
+                        code, "Neo.ClientError.Statement.ExecutionTimedOut",
+                        "{what}"
+                    );
+                }
+                (_, true) => read_success(&mut client).await,
+                (Partly, false) => {}
+            }
+            if pull == "after" {
+                send_request(&mut client, PULL, all()).await;
+            }
+            if ends.1 && alone && pull != "never" {
+                read_success(&mut client).await;
+            } else if ends != (Answered, false) {
+                let (code, message) = read_failure(&mut client).await;
+                let unknown = "Neo.ClientError.Transaction.CommitOutcomeUnknown";
+                assert_eq!(code, unknown, "{what}");
+                assert!(message.contains("committed. The rest"), "{message}");
+            }
+            assert_eq!(server.await.unwrap().unwrap(), 0, "{what}");
+        }
+    }
+
+    /// An engine with so many rows, of so many bytes.
+    struct Endless(usize, usize);
+    impl QueryEngine for Endless {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            let row = || vec![PackValue::String("x".repeat(self.1))];
+            Ok(crate::session::QueryResult {
+                fields: vec!["x".into()],
+                rows: (0..self.0).map(|_| row()).collect(),
+                summary: vec![("type".into(), PackValue::String("r".into()))],
+                memory: None,
+            })
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            Ok(None)
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stopped_reading_does_not_hold_the_shutdown() {
+        let (address, stop, server) = stoppable(|| Endless(64, 1 << 20), 100).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        read_success(&mut client).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let asked = std::time::Instant::now();
+        stop.send(()).unwrap();
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+        assert!(asked.elapsed() < LAST_CALL, "{:?}", asked.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_that_reads_is_told_in_the_middle_of_a_page() {
+        let (address, stop, server) = stoppable(|| Endless(1000, 64 << 10), 100).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        read_success(&mut client).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        stop.send(()).unwrap();
+        // 4 MB a second: the page takes 16 seconds. The system lets the server write again only
+        // when some hundred KB were read, so a much slower client is not told in time.
+        let mut read = Vec::new();
+        while !server.is_finished() {
+            let mut some = vec![0; 400_000];
+            let count = client.read(&mut some).await.unwrap();
+            read.extend_from_slice(&some[..count]);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+        client.read_to_end(&mut read).await.unwrap();
+        let end = String::from_utf8_lossy(&read[read.len() - 200..]).into_owned();
+        assert!(end.contains("DatabaseUnavailable"), "{end}");
+        assert!(read.len() < 40 << 20, "{}", read.len());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_socket_asks_a_silent_client_if_it_is_there() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let stream = accepted.unwrap().0;
+        prepare(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap() && socket.tcp_nodelay().unwrap());
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), minute);
     }
 }
