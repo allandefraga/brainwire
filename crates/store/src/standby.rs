@@ -522,6 +522,12 @@ impl Follower {
         Ok(write(&self.path, DIFFERS, "")?)
     }
 
+    /// Marks a copy that was found not to be a follower's any more, as [`Self::distrust`] does:
+    /// a server that promotes the standby keeps it closed. Only a new copy takes its place.
+    pub fn close(path: &Path) -> Result<(), StandbyError> {
+        Ok(write(path, DIFFERS, "")?)
+    }
+
     /// The primary dropped the graph: take the copy in `path` away, first by one rename to
     /// `gone`. `held` is that copy, if it is open. Nothing but a follower's copy is removed.
     pub fn remove(path: &Path, held: Option<Follower>, gone: &Path) -> Result<(), StandbyError> {

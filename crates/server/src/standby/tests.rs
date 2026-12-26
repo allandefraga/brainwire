@@ -1245,6 +1245,34 @@ fn a_copy_that_is_not_whole_is_never_served() {
 }
 
 #[test]
+fn a_copy_that_someone_opened_is_closed_by_a_forced_promotion() {
+    let mut pair = Pair::new();
+    for name in ["opened", "whole"] {
+        pair.create(name);
+        write(&pair.databases().get(name).unwrap(), "x", 1, 100);
+    }
+    pair.start();
+    pair.caught_up();
+    pair.stop();
+    pair.lose_primary();
+    // As `brainwire cypher` did: the copy is a database now, and holds what the primary lacks.
+    let resources = crate::databases::resources(&server(&pair.copies())).unwrap();
+    let mine = Database::open(&pair.copies().join("opened"), &resources).unwrap();
+    write(&mine, "stray", 9, 10);
+    drop(mine);
+    let mut problems = Vec::new();
+    promote::copies(&server(&pair.copies()), &mut problems).unwrap();
+    assert!(problems
+        .join("\n")
+        .contains("graph opened will not be served"));
+    assert!(pair.promote(false).is_err());
+    pair.promote(true).unwrap();
+    let (main, _) = Main::start_on(pair.dir.path(), "standby", NOBODY.into()).unwrap();
+    assert_eq!(main.databases.names(), ["default", "whole"]);
+    main.stop();
+}
+
+#[test]
 fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
     use brainwire_virtual::{catalog, hybrid};
     let mut pair = Pair::new();

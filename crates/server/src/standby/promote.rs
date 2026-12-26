@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use brainwire_replication::link::LinkError;
 use brainwire_replication::network::TransportError;
-use brainwire_store::standby::Follower;
+use brainwire_store::standby::{Follower, StandbyError};
 use brainwire_virtual::{catalog, mapping::SourceSpec};
 
 use super::*;
@@ -55,8 +55,9 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
     crate::credentials::Credentials::load(config)?;
 
     let mut problems = Vec::new();
+    let mut closed = Vec::new();
     if marker.role == Role::Standby {
-        copies(config, &mut problems)?;
+        closed = copies(config, &mut problems)?;
     }
     if let Some(why) = answers(pair, marker.epoch)? {
         problems.push(format!(
@@ -89,6 +90,10 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
         }
     }
     let epoch = next_epoch(&marker, unfenced)?;
+    // Before the one rename: a stop in between leaves a standby, which copies these again.
+    for name in &closed {
+        Follower::close(&data_dir.join(name)).map_err(|e| format!("graph {name}: {e}"))?;
+    }
     let promoted = Marker {
         role: Role::Primary,
         epoch,
@@ -144,7 +149,7 @@ fn answers(pair: &StandbyConfig, epoch: u64) -> Result<Option<String>, String> {
 }
 
 /// Say of every copy what it holds, and of everything else what this server will not have.
-pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<(), String> {
+pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<Vec<String>, String> {
     let data_dir = &config.server.data_dir;
     let now = now_ms();
     let status = read_status(data_dir).filter(|status| status.role == Some(Role::Standby));
@@ -167,19 +172,25 @@ pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<(), 
                     let path = data_dir.join(name);
                     let copy = Follower::open(&path, &resources).map(|copy| copy.sequence());
                     let mut opened = opened.lock().unwrap_or_else(|p| p.into_inner());
-                    opened.insert(name.as_str(), copy.map_err(|e| e.to_string()));
+                    let copy =
+                        copy.map_err(|e| (matches!(e, StandbyError::SeedAgain(_)), e.to_string()));
+                    opened.insert(name.as_str(), copy);
                 }
             });
         }
     });
     let opened = opened.into_inner().unwrap_or_else(|p| p.into_inner());
     println!("{:<32} {:>14}  AGE", "GRAPH", "POSITION");
+    let mut closed = Vec::new();
     for (name, copy) in &opened {
         let position = match copy {
             Ok(position) => position,
-            Err(why) => {
+            Err((closes, why)) => {
                 println!("{name:<32} {:>14}  will not be served", "-");
                 problems.push(format!("graph {name} will not be served: {why}"));
+                if *closes {
+                    closed.push((*name).to_owned());
+                }
                 if **name == config.server.default_database {
                     let without =
                         "it is the default graph, without which the server does not start";
@@ -227,7 +238,8 @@ pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<(), 
                 .into(),
         );
     }
-    virtual_graphs(data_dir, &status.left_out)
+    virtual_graphs(data_dir, &status.left_out)?;
+    Ok(closed)
 }
 
 /// What the operator has to see to; none of it keeps the stored graphs from being served.

@@ -29,6 +29,9 @@ pub fn run(
                 .into(),
         );
     }
+    if let Some(parent) = database.parent() {
+        crate::standby::refuse_standby_directory(parent)?;
+    }
     let params = match params_file {
         Some(path) => {
             let text = std::fs::read_to_string(path)

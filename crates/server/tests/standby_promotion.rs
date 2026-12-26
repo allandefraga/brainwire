@@ -400,3 +400,36 @@ fn undoing_a_promotion_that_the_old_primary_never_saw_needs_force_and_wins() {
     );
     assert!(format!("{rows:?}").contains('1'), "{rows:?}");
 }
+
+#[test]
+fn no_command_opens_a_graph_of_a_standby_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    let (a, b) = (Side::new(&a), Side::new(&b));
+    a.configure("primary", &b);
+    b.configure("standby", &a);
+    let first = a.start();
+    fill(&first);
+    let second = b.start();
+    b.level();
+    second.terminate();
+    drop(first);
+    let graph = b.dir.join("data/other");
+    let graph = graph.to_str().unwrap();
+    let (ok, text) = said(
+        command_of(
+            b.dir,
+            "cypher",
+            &[
+                "--database",
+                graph,
+                "--query",
+                "MATCH (t:Ticket) RETURN count(t)",
+            ],
+        )
+        .output()
+        .unwrap(),
+    );
+    assert!(!ok && text.contains("belongs to a standby"), "{text}");
+    assert!(b.dir.join("data/other/standby.following").exists());
+}
