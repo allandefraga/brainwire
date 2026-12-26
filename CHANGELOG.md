@@ -7,6 +7,11 @@
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
   4 KB went from 292 MB to 7 MB, with the same answers. An index made by an earlier version keeps
   its form until it is dropped and created again. See [indexes](docs/indexes.md).
+  **Upgrade:** an earlier version cannot keep such an index right, so from the first index created
+  by this version on, it refuses to open the graph (it names `scalar_index_v3`), also after that
+  index is dropped. Take a checkpoint first if you may go back. Graphs with only older indexes
+  open in both versions; there the earlier one drops the synonyms and the property descriptions of
+  the schema when it next changes it.
 - **`ORDER BY` an indexed property with a `LIMIT` reads only the page.** The index is read in order,
   either way, and the read stops at the last row: the 10 best of a range of 5,000 nodes, in a label
   of 1,000,000, took 0.04 ms instead of 10. See

@@ -87,6 +87,12 @@ index over long texts stays small. Equality and `IN` still go straight to the va
 compares the whole text. An index made before v0.46 keeps whole texts: it still answers, and
 takes the smaller form when it is dropped and created again.
 
+**Going back to an earlier version.** An index made by v0.46 or later has entries that v0.45 can
+neither read nor write, so from the commit that declares the first one (`CREATE INDEX`, or a new
+property in `indexed_fields`) v0.45 refuses to open the graph and names `scalar_index_v3`. That
+holds after the index is dropped too. Take a [checkpoint](checkpoints.md) first if you may go back.
+A graph with only older indexes opens in both versions, with the same answers.
+
 Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.

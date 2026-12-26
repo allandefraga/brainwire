@@ -1713,6 +1713,21 @@ impl<'db> Txn<'db> {
         })
     }
 
+    /// Whether the staged catalog declares an index in the form of v0.46.
+    fn stages_extended_index(&self) -> bool {
+        let catalog = self
+            .writes
+            .get(&(Cf::Meta, crate::graph::CATALOG_KEY.to_vec()));
+        catalog.and_then(|value| value.as_deref()).is_some_and(|c| {
+            // One that does not read is not this check's to report.
+            serde_json::from_slice::<brainwire_core::schema::Catalog>(c).is_ok_and(|c| {
+                c.node_types
+                    .iter()
+                    .any(|ty| !ty.extended_indexes.is_empty())
+            })
+        })
+    }
+
     /// Whether this transaction stages a node or adjacency change.
     pub(crate) fn stages_graph_changes(&self) -> bool {
         [Cf::Node, Cf::Out].into_iter().any(|cf| {
@@ -1870,6 +1885,9 @@ impl<'db> Txn<'db> {
         // batch included, and a transaction that never commits must not change the format.
         if !db.has_temporal_format() && self.stages_temporals() {
             db.ensure_temporal_format()?;
+        }
+        if !db.has_extended_index_format() && self.stages_extended_index() {
+            db.ensure_extended_index_format()?;
         }
         if self.vector_format {
             db.ensure_vector_format()?;

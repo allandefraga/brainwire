@@ -38,11 +38,13 @@ A graph has these column families (`COLUMN_FAMILIES` in `db.rs`): `meta`,
 `node`, `pk`, `out`, `in`, `lbl`, `idx`, `ident`, `event`, `acl`, `note`.
 Some formats add one: `relationship_index_v1` (`server.relationship_indexes`),
 `typed_properties_v1` (typed graphs), `temporal_values_v1` (from the first commit that
-stores a date, a time or a duration; it holds nothing), `request_ledger`
+stores a date, a time or a duration; it holds nothing), `scalar_index_v3` (from the first
+[index in the form of v0.46](indexes.md); it holds nothing), `request_ledger`
 (`server.request_ledger`) and `bulk_load_pending_v1` (only while a bulk load
 is being published). A server that does not know one of them refuses to open the graph and
 names it. So once a graph holds a date, going back to a release without stored dates takes a
-backup from before; a graph that never held one opens in either.
+backup from before; a graph that never held one opens in either. The same goes for an index
+made by v0.46 or later.
 
 Every family uses the same table options (`table_options` in `db.rs`):
 
