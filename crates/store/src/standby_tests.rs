@@ -700,6 +700,7 @@ fn a_log_deleted_too_early_asks_for_a_new_copy_and_a_kept_one_does_not() {
         assert_eq!(archive.exists(), kept);
         if !kept {
             let sequence = pair.follower.as_ref().unwrap().sequence();
+            assert!(matches!(pair.page(1), Err(StandbyError::SeedAgain(_))));
             assert!(matches!(
                 pair.pull(1 << 20),
                 Err(StandbyError::SeedAgain(_))
@@ -752,17 +753,26 @@ fn a_dead_standby_never_costs_the_primary_a_commit() {
     let mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
     other.apply_ontology(&mapping).unwrap();
     let mut db = pair.primary.unwrap();
+    // RocksDB puts a flushed log away in the background.
+    let until = |what: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !what() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     for db in [&db, &other] {
         db.flush_all().unwrap();
+        until(&|| logs(db) > 0);
     }
-    assert!(logs(&db) + logs(&other) > 0);
     // Below the floor, with room for commits: once a second.
-    std::thread::sleep(Duration::from_millis(1100));
-    person(&db, "a", 1);
-    assert_eq!((logs(&db), logs(&other)), (0, 0));
+    until(&|| {
+        person(&db, "a", 1);
+        logs(&db) + logs(&other) == 0
+    });
     db.flush_all().unwrap();
-    assert!(logs(&db) > 0);
-    // About to refuse a commit: at once.
+    until(&|| logs(&db) > 0);
+    // About to refuse a commit: at once, however soon after the last time.
     let reserve = std::mem::replace(&mut db.disk_reserve, u64::MAX / 4);
     assert!(db.low_disk().is_some());
     assert_eq!(logs(&db), 0);
@@ -791,12 +801,10 @@ fn only_as_much_log_goes_as_the_volume_needs_oldest_first() {
         file.set_modified(then).unwrap();
         files.push(path);
     }
-    // One and a half files short, and others may use the disk meanwhile: give or take one.
-    let (free, _) = crate::db::volume_bytes(dir.path()).unwrap();
-    retention.make_room(dir.path(), free + (3 << 19), true);
+    // One and a half files short.
+    delete_oldest(&retention.archives.lock().unwrap().0, 3 << 19);
     let left: Vec<bool> = files.iter().map(|file| file.exists()).collect();
-    assert!(left.is_sorted(), "{left:?}");
-    assert!(!left[0]);
+    assert_eq!(left, [false, false, true, true]);
 }
 
 #[test]

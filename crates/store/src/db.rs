@@ -113,6 +113,7 @@ pub struct Resources {
     /// Hot rows and adjacency lists of every open database, inside `cache_bytes`.
     records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
     record_pool: std::sync::Arc<crate::records::Pool>,
+    /// See [`Resources::with_log_retention`].
     log_retention: Option<std::sync::Arc<crate::standby::LogRetention>>,
 }
 

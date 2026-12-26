@@ -503,29 +503,31 @@ impl LogRetention {
         archives.1 = Some(Instant::now());
         // Another commit may have made it meanwhile.
         let free = crate::db::volume_bytes(volume).map_or(u64::MAX, |(free, _)| free);
-        let mut missing = target.saturating_sub(free);
+        delete_oldest(&archives.0, target.saturating_sub(free));
+    }
+}
+
+fn delete_oldest(archives: &BTreeSet<PathBuf>, mut missing: u64) {
+    if missing == 0 {
+        return;
+    }
+    let mut files: Vec<(SystemTime, PathBuf, u64)> = archives
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let meta = file.metadata().ok()?;
+            Some((meta.modified().ok()?, file.path(), meta.len()))
+        })
+        .collect();
+    files.sort();
+    for (_, path, bytes) in files {
         if missing == 0 {
-            return;
+            break;
         }
-        let mut files: Vec<(SystemTime, PathBuf, u64)> = archives
-            .0
-            .iter()
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flatten()
-            .flatten()
-            .filter_map(|file| {
-                let meta = file.metadata().ok()?;
-                Some((meta.modified().ok()?, file.path(), meta.len()))
-            })
-            .collect();
-        files.sort();
-        for (_, path, bytes) in files {
-            if missing == 0 {
-                break;
-            }
-            if std::fs::remove_file(path).is_ok() {
-                missing = missing.saturating_sub(bytes);
-            }
+        if std::fs::remove_file(path).is_ok() {
+            missing = missing.saturating_sub(bytes);
         }
     }
 }
