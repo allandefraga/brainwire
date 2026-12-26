@@ -189,6 +189,10 @@ half done. Most of them (2026-12-25) hit writes, deletes, index changes, checkpo
 with syncs turned off lost data at the first cut, so it does notice. It assumes a disk that keeps
 what it says it synced.
 
+Another 400 forced kills (SIGKILL) in the middle of bulk loads, index builds and `CREATE` or
+`DROP DATABASE` lost nothing and left nothing half done either. See the
+[measured results](#measured-results-2026-12-11).
+
 ### Replay on start
 
 Opening a store (`Database::open_config`) runs these steps, in order, every

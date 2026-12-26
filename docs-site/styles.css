@@ -51,19 +51,31 @@ pre { margin: 0; padding: 16px; overflow-x: auto; line-height: 1.55; }
 .readers label { display: inline-block; margin-right: 6px; padding: 5px 14px; border: 2px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 15px; cursor: pointer; }
 .readers input:checked + label { border-color: var(--ink); background: var(--sun); color: var(--ink); font-weight: 650; }
 .readers pre { margin: 16px 0; border-radius: 8px; background: var(--ink); color: #f4f1e8; }
-.readers table { width: 100%; border-collapse: collapse; font-size: 15px; }
-.readers th { color: var(--muted); font-size: 13px; font-weight: 500; }
-.readers th, .readers td { padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); text-align: left; }
+.graph { display: block; width: 100%; height: auto; font-size: 15px; }
+.graph path { stroke: var(--blue); stroke-width: 3; }
+.graph rect { fill: #fff; stroke: var(--ink); stroke-width: 2; }
+.graph .hub rect { fill: var(--blue); }
+.graph .hub text { fill: #fff; font-size: 18px; font-weight: 700; }
+.graph .kind { font-weight: 700; }
+.graph text { fill: var(--ink); }
 .readers .note { margin: 14px 0 0; min-height: 3.2em; color: var(--muted); font-size: 15px; }
 .readers .note b { color: var(--ink); }
 .readers .b, #reader-b:checked ~ .a { display: none; }
 #reader-b:checked ~ .b { display: block; }
-#reader-b:checked ~ table .closed td { color: transparent; background: repeating-linear-gradient(-45deg, var(--line) 0 2px, transparent 2px 7px); user-select: none; }
+#reader-b:checked ~ .graph .closed :is(path, rect) { fill: none; stroke: var(--line); stroke-dasharray: 5 6; }
+#reader-b:checked ~ .graph .closed text { visibility: hidden; }
 
 .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 22px; }
 .cards article { padding: 22px 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
 .cards p { margin: 0; }
 .cards .more { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 12px; font-size: 15px; }
+.landing .proof { margin: 28px 0; padding: 44px 40px; border-radius: 16px; background: var(--blue); color: #fff; }
+.proof ul { display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px; margin: 32px 0 0; padding: 0; list-style: none; }
+.proof li { display: flex; flex-direction: column; gap: 10px; }
+.proof b { color: var(--sun); font-size: clamp(48px, 6vw, 72px); line-height: 1; letter-spacing: -.03em; }
+.proof span { flex: 1; }
+.proof a { color: #fff; }
+.proof a:focus-visible { outline-color: var(--sun); }
 .code-block { position: relative; margin: 20px 0; border-radius: 12px; background: var(--ink); color: #f4f1e8; }
 .code-block pre { padding: 52px 20px 20px; }
 .code-block button { position: absolute; top: 12px; right: 12px; padding: 4px 12px; border: 1px solid #6a6c74; border-radius: 6px; background: transparent; color: inherit; font: 14px/1.5 inherit; cursor: pointer; }
@@ -99,8 +111,9 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 24px; padding: 28px 0 48px; bo
 .guide-content blockquote p { margin: 0; }
 
 @media (max-width: 860px) {
-  .hero, .cards, .docs-layout { grid-template-columns: minmax(0, 1fr); }
+  .hero, .cards, .proof ul, .docs-layout { grid-template-columns: minmax(0, 1fr); }
   .hero { gap: 36px; }
+  .landing .proof { padding: 36px 24px; }
   .groups { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; padding-bottom: 0; border-right: 0; }
   .section-nav a:not(:first-child) { display: none; }

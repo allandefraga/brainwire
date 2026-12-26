@@ -20,19 +20,33 @@ Your data is connected. Brainwire stores the connections, answers questions abou
 Cypher, and shows each reader only what they are allowed to see. It is one server you run
 yourself, and it is open source.
 
+Same question, two people:
+
+```cypher
+MATCH (c:Customer {name: 'Acme'})--(x) RETURN c.name, x.kind, x.detail
+```
+
+<p align="center"><img src="assets/two-readers.svg" alt="The finance lead gets three connections of Acme. The support agent gets only the ticket." width="860"></p>
+
+Your app did not filter anything. The database did.
+
+## What you get
+
 **Query**
 
 - [Cypher over Bolt](docs/local-cypher.md): the language and the protocol graph tools already
-  speak. We run the [openCypher conformance suite](docs/opencypher.md) on every change.
+  speak. We run the [openCypher conformance suite](docs/opencypher.md) on every change, and
+  test the [official JavaScript, Java and Go drivers](docs/drivers.md) of Neo4j.
 - [Full-text search](docs/fulltext.md): ranked search over your text, inside the same query.
 - [Vector search](docs/vectors.md): nearest neighbors next to the graph, no second database.
 
 **Protect**
 
 - [Permissions per node](docs/node-acl.md): the engine filters every read, so a forgotten
-  `WHERE` in your app does not leak a row. A deny always wins.
+  `WHERE` in your app does not let a hidden row through. A deny always wins.
 - [Service tokens](docs/bolt-auth.md): decide who reads, who writes and who administers the server.
 - [Token login](docs/token-login.md): people log in with the tokens of your identity provider.
+- [Audit log](docs/audit-log.md): who logged in, what was refused, what changed.
 
 **Connect**
 
@@ -49,6 +63,17 @@ yourself, and it is open source.
 - [Online backup](docs/checkpoints.md): copy a graph without stopping it.
 - [Sizes itself](docs/memory-defaults.md): reads the container's memory limit and picks its
   own budgets.
+- [Metrics](docs/metrics.md): Prometheus, with a ready Grafana dashboard and alerts.
+
+## We tried to break it
+
+Each number links to how we got it, and to what it does not prove.
+
+| | |
+| ---: | --- |
+| **1 GiB** | of memory was enough to serve a graph of 21 million nodes and 29 million relationships on a laptop. [What was fast, and what was not](docs/limits.md#little-memory-a-large-graph) |
+| **0** | confirmed writes lost in 400 forced kills and more than 900 simulated power cuts. [How we pulled the plug](docs/durability.md#which-disk-to-use) |
+| **97.7%** | of the openCypher conformance suite passes: 3,809 of 3,897 tests. [What does not pass](docs/opencypher.md) |
 
 ## Quickstart
 
