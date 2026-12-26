@@ -77,7 +77,7 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |
-| Experimental second server, no promotion yet | [Standby](standby.md) |
+| Experimental second server, promoted by hand | [Standby](standby.md) |
 | Explore the managed pilot plan | [Scope and readiness checks](managed-pilot.md) |
 
 ## Design records

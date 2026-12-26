@@ -1,14 +1,14 @@
 # Experimental standby server
 
 A second Brainwire server keeps a copy of every stored graph close behind the first, over the
-network. It is **experimental and off by default**, and this release has **no promotion**: the
-copies are kept, checked and measured, but a command that turns the standby into the primary is
-not there yet. To survive the loss of a machine today, use a replicated block volume and
-[checkpoints](checkpoints.md).
+network. When the first is lost, a person or their orchestrator makes the second the primary. It is
+**experimental and off by default**, and **nothing fails over by itself**: no third machine watches
+the two, so no program here can tell a dead primary from a cut cable.
 
 It is asynchronous: a commit is acknowledged before the copy has it, so losing the primary loses
-the last commits that had not been copied. A copy also repeats mistakes: a wrong `DELETE` reaches
-it, so it does not replace checkpoints.
+the last commits that had not been copied, also those that clients were told of. A copy also
+repeats mistakes: a wrong `DELETE` reaches it, so it does not replace
+[checkpoints](checkpoints.md).
 
 ```mermaid
 flowchart LR
@@ -37,7 +37,7 @@ in a file with mode 0400, 0600, 0440 or 0640.
 role = "primary"
 cluster_id = "graphs"
 listen = "0.0.0.0:7690"
-peer = "db2.internal:7690"          # the standby; its certificate must name this host
+peer = "db2.internal:7690"          # the other server; its certificate must name this host
 token_file = "/run/secrets/standby-token"
 
 [tls]
@@ -74,6 +74,10 @@ Without `[tls]` both sides refuse any address but this machine's own. A changed 
 token needs a restart of that server. Leave the port of `listen` closed to everyone but the
 standby: whoever reaches it still needs the token **and** a trusted certificate.
 
+The primary calls `peer`, too: every 5 seconds, and once before it opens its graphs. Only a
+promoted server answers there ([the fence](#the-fence)). So write down now, on each machine, the
+other role's file as well: the same names and secrets, with `listen` on the primary's.
+
 ## Watch it
 
 `brainwire standby status` on the standby's machine, with the same configuration, says what the
@@ -81,7 +85,7 @@ running server last wrote. It fails when the server is not running or not connec
 for scripts.
 
 ```text
-standby 0.46.0, other side 0.46.0, last contact 0.4 s ago
+standby 0.46.0 at epoch 1, other side 0.46.0, last contact 0.4 s ago
 copies made 2, compared 812 MiB, differences found 0
 GRAPH                            STATE        OPERATIONS        LAG
 default                          following             0      0.4 s
@@ -102,6 +106,96 @@ what the primary commits meanwhile. **OPERATIONS** is how many the copy lacks of
 With `server.metrics_listen` both sides also report the `brainwire_standby_*`
 [metrics](metrics.md). Alert on the lag, on `failing` and on any difference.
 
+## Make the standby the primary
+
+```mermaid
+flowchart TD
+  L["the primary is lost,<br/>or is to be replaced"] --> O["1. switch the old primary OFF,<br/>and keep it off"]
+  O --> S["2. stop the standby's server"]
+  S --> P["3. brainwire standby promote<br/>--standby-config standby.toml"]
+  P -->|"refuses: the old one answers,<br/>or a copy is not whole"| R["read the reasons;<br/>nothing was changed"]
+  R -->|"put it right"| P
+  R -->|"--force"| M
+  P --> M["epoch + 1, in one step<br/>for all graphs"]
+  M --> G["4. serve --standby-config<br/>with role = primary"]
+  G --> C["5. send the clients here"]
+```
+
+```console
+$ brainwire standby promote --standby-config standby.toml
+GRAPH                                  POSITION  AGE
+default                                   48210  holds what the primary had 41 s ago
+orders                                   973310  holds what the primary had 41 s ago; 31 later operations were seen and are missing
+THE OLD PRIMARY HAS TO BE OFF, and stay off: nothing here can stop it. Commits that it made after the positions above are lost, also those its clients were told of.
+Promoted: /var/lib/brainwire is the primary, at epoch 2. Next: start this server with a standby configuration of role = "primary", then send the clients here.
+```
+
+It uses the same `brainwire.toml` and environment as that server. **AGE** counts up to now, so it
+includes the time that the primary has been off.
+
+| It refuses when | `--force` |
+| --- | --- |
+| The standby's server still runs, the standby never met its primary, or a login, key or certificate file that the configuration names does not load | does not help |
+| The primary answers at `peer`, or its port is open. It is asked three times, for up to about 14 seconds | promotes: two servers then take commits until one is stopped |
+| A copy was found to differ from the primary, or does not open | promotes without that graph: it is **not served** |
+| A graph never arrived whole | promotes without it |
+| A new copy of a graph was due and did not arrive | promotes the present copy, which stays at its old position |
+| The access policy file is not the one the primary had | promotes with the one that is here |
+
+A copy that is only behind is no reason to refuse: read its line. Stopped at any moment, also by
+`kill -9`, promotion leaves either a standby or a promoted server for all graphs alike; run it
+again, and it finishes or says that it is done. The first start of the promoted server opens each
+copy as an ordinary graph and may be stopped and repeated in the same way.
+
+A graph that differs stays closed until you restore a [checkpoint](checkpoints.md) of it. The file
+`standby.differs` in its directory keeps it so; delete the file only if a copy known to be wrong is
+better than none.
+
+**A planned change** loses nothing if you stop the clients first, wait until `standby status` shows
+0 **OPERATIONS** and a **LAG** shorter than the time since the last commit, then stop the primary,
+stop the standby and promote.
+
+**The old primary comes back** as the standby of the new one, with an empty data directory and the
+standby's file: `mv data data.old`, then start it. Its old directory cannot follow, and the two must
+never be merged. To look for commits that were lost, copy `data.old`, delete
+`.brainwire-standby.json` in the copy, and open that on its own.
+
+**A promotion by mistake** can be taken back while you have the old primary's directory: stop the
+promoted server and run `promote` there. That one then holds the later epoch, and what was written
+to the promoted server is lost.
+
+### What must already be on the standby's machine
+
+Graphs, their permissions, ontology and indexes, and the definitions of virtual graphs are copied.
+The rest is yours to keep the same on both:
+
+| Needed | `promote` checks |
+| --- | --- |
+| `brainwire.toml` and the environment, with the same `default_database` | that it loads, and that the default graph has a copy |
+| The access policy (`server.auth_file`) | that it loads and is the same file as the primary's |
+| Keys of signed tokens (`jwt.jwks_file`), the Bolt certificate and key | that they load |
+| Both standby configurations, the shared token, certificate and key of the link | the one you give it |
+| Credentials of virtual graphs, those set online too: they live in memory only | lists the graphs that need them |
+| Files that a virtual graph reads from the local disk | those of a DuckDB source |
+| A build that serves virtual graphs, if you have any | says so |
+| Checkpoints, their schedule and their disk; the certificate names, DNS or address that clients use | nothing |
+
+A definition that seems to hold a credential is not copied: `standby status` and `promote` name it,
+never its content. Define it again on the promoted server.
+
+### The fence
+
+Each promotion raises the pair's **epoch**. A primary that reaches a promoted server at its `peer`,
+proven by the certificate and the token, takes no more commits, stops, and refuses to start on that
+directory from then on, also without `--standby-config`. It asks before it opens its graphs, so a
+machine that comes back after a promotion does not serve.
+
+This **does not protect a network split**. A primary that is cut off from the promoted server but
+not from its clients goes on taking commits, and they are lost. It does not protect you either when
+the promoted server is down, or runs without `--standby-config` and so does not answer. Only
+switching the old machine off, or taking its disk away, is certain; moving a DNS name is not, since
+clients keep their connections.
+
 ## What it does by itself
 
 - Graphs created on the primary are copied; dropped ones are removed on the standby. A graph that
@@ -113,12 +207,17 @@ With `server.metrics_listen` both sides also report the `brainwire_standby_*`
   storage family, counted in the status and the metrics, and the graph is copied again. A graph
   that did not change since its last whole comparison is skipped. At 4 MiB a second 100 GB takes
   about 7 hours, and the primary reads as much from its disk.
+- Definitions of virtual graphs, and what is attached to stored graphs, are compared every 5
+  seconds and copied when they changed.
 - The primary must not run a newer release than the standby: upgrade the standby first.
 
 ## What it does not do
 
-- **No promotion.** Do not open the standby's directory with other commands: they refuse.
-- Definitions of virtual graphs, configuration, logins and checkpoints are not copied.
+- **No automatic failover**, and no reads on the standby. Do not open its directory with other
+  commands: they refuse.
+- Configuration, logins, credentials of virtual graphs and checkpoints
+  [are not copied](#what-must-already-be-on-the-standbys-machine).
+- One primary has one standby.
 - It does not work with `--cluster-config` or the request ledger.
 - One commit of more than 256 MiB does not go over the link; its graph is copied whole again.
 - A whole copy needs room for a second copy of that graph on the standby, for a moment.
@@ -193,5 +292,8 @@ Two things to do by hand, because a release older than this one does not know th
   later the graph must be copied again. The server's commands refuse a standby's directory for that.
   Unfinished index builds go on, and ids are not used twice.
 
-Nothing here stops an old primary that is still running. Until that part exists, make sure
-yourself that it is off before you write to a promoted copy, and never merge the two.
+## Promotion, inside
+
+`.brainwire-standby.json` in the data directory says which side it is, at which epoch, and whether
+it was replaced. Promotion rewrites it, and that one rename is the whole change. The graphs still
+hold `standby.following` then; `Database::open` ends that for each at the next start.

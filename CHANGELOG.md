@@ -5,8 +5,9 @@
 - **Experimental: a standby server.** `serve --standby-config` keeps a copy of every stored graph on
   a second server, over mutual TLS and a shared token, a moment behind the primary. The standby
   compares the content of both sides all the time, and `brainwire standby status` and the metrics
-  tell how old each copy is. It is asynchronous, off by default, and has no promotion yet. See
-  [standby](docs/standby.md).
+  tell how old each copy is. `brainwire standby promote` makes it the primary by hand, after it has
+  said what each copy holds; there is no automatic failover. It is asynchronous: the last commits
+  before a loss can be missing. Off by default. See [standby](docs/standby.md).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
