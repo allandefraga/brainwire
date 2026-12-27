@@ -121,6 +121,7 @@ fn the_budget_covers_what_algorithms_allocate() {
         "algo.kCore() YIELD node, coreValue",
         "algo.closeness() YIELD node, score, reachable",
         "algo.fastRP({embeddingDimension: 16}) YIELD node, embedding",
+        "algo.eigenvectorCentrality({weightAttribute: 'w'}) YIELD node, score",
         "algo.betweenness({samplingSize: 1, samplingSeed: 3}) YIELD node, score",
         "algo.MSF({weightAttribute: 'w'}) YIELD edges, nodes",
         "algo.MSF({relationshipTypes: ['NONE']}) YIELD edges, nodes",

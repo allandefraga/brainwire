@@ -22,6 +22,7 @@ pub const ALGO: &[&str] = &[
     "algo.kCore",
     "algo.closeness",
     "algo.fastRP",
+    "algo.eigenvectorCentrality",
 ];
 
 /// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,

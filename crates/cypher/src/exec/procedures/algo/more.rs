@@ -663,3 +663,63 @@ pub(super) fn fast_rp_call(
         })
         .collect()
 }
+
+pub(super) fn eigenvector_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.eigenvectorCentrality",
+        args,
+        &[
+            "nodeLabels",
+            "relationshipTypes",
+            "weightAttribute",
+            "maxIterations",
+            "tolerance",
+        ],
+    )?;
+    let rounds = positive(&map, "maxIterations", 100, 10_000)?;
+    let tolerance = number(&map, "tolerance")?.unwrap_or(1e-7);
+    if tolerance < 0.0 {
+        return Err(semantic("tolerance must not be negative"));
+    }
+    let weight = text(&map, "weightAttribute")?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.eigenvectorCentrality", &map, labels, types)?;
+    let w = weights(ctx, &net, weight.as_deref())?;
+    let n = net.ids.len();
+    ctx.budget.charge(n * 16)?;
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    // Power iteration on A + I, so a graph that only alternates (a pair of nodes, a bipartite
+    // graph) still settles; the shift leaves the eigenvectors as they are.
+    let mut x = vec![1.0 / (n as f64).sqrt(); n];
+    let mut y = x.clone();
+    for _ in 0..rounds {
+        ctx.budget.tick()?;
+        y.copy_from_slice(&x);
+        for (e, w) in net.edges.iter().zip(&w) {
+            ctx.budget.tick()?;
+            y[e.to] += w * x[e.from];
+        }
+        let norm = y.iter().map(|v| v * v).sum::<f64>().sqrt();
+        y.iter_mut().for_each(|v| *v /= norm);
+        let change = x
+            .iter()
+            .zip(&y)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        std::mem::swap(&mut x, &mut y);
+        if change <= tolerance {
+            break;
+        }
+    }
+    net.ids
+        .iter()
+        .zip(x)
+        .map(|(id, s)| bind(vec![Val::Node(*id), Val::Float(s)]))
+        .collect()
+}

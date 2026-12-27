@@ -1,6 +1,7 @@
 //! Louvain, node similarity, triangles, k-core, closeness, FastRP and eigenvector centrality,
 //! each against a slow, obvious reference written here, on random small graphs with self
 //! loops, parallel relationships, isolated nodes, two separate parts and no nodes at all.
+#![allow(clippy::needless_range_loop)]
 use std::collections::BTreeMap;
 
 use brainwire_core::{schema::GraphMapping, value::Value};
@@ -720,6 +721,105 @@ fn fast_rp_refuses_bad_options() {
             query(
                 &db,
                 &format!("CALL algo.fastRP({bad}) YIELD node RETURN node")
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+// ---- Eigenvector centrality ----
+
+fn eigenvector(db: &Database, options: &str) -> Vec<f64> {
+    let mut r: Vec<_> = rows(db, &format!("CALL algo.eigenvectorCentrality({options}) YIELD node, score RETURN node.entity_id, score"))
+        .into_iter()
+        .map(|r| (index(&r[0]), r[1].parse().unwrap()))
+        .collect();
+    r.sort_by_key(|r| r.0);
+    r.into_iter().map(|r| r.1).collect()
+}
+
+/// `rounds` steps of x <- (A^T + I) x on a dense matrix, normalised each time.
+fn eigenvector_ref(g: &G, weighted: bool, rounds: usize) -> Vec<f64> {
+    let n = g.n;
+    let mut a = vec![vec![0.0f64; n]; n];
+    for &(u, v, w, _) in &g.edges {
+        a[u][v] += if weighted { w as f64 } else { 1.0 };
+    }
+    let mut x = vec![1.0 / (n as f64).sqrt(); n];
+    for _ in 0..rounds {
+        let mut y = x.clone();
+        for v in 0..n {
+            for u in 0..n {
+                y[v] += a[u][v] * x[u];
+            }
+        }
+        let norm = norm(&y);
+        x = y.iter().map(|v| v / norm).collect();
+    }
+    x
+}
+
+#[test]
+fn eigenvector_matches_the_dense_iteration() {
+    for seed in 0..60 {
+        let g = random(seed + 6000);
+        let (_d, db) = load(&g);
+        for weighted in [false, true] {
+            let w = if weighted {
+                ", weightAttribute:'w'"
+            } else {
+                ""
+            };
+            let got = eigenvector(&db, &format!("{{maxIterations:25, tolerance:0{w}}}"));
+            assert_eq!(got.len(), g.n);
+            if g.n == 0 {
+                continue;
+            }
+            let want = eigenvector_ref(&g, weighted, 25);
+            for v in 0..g.n {
+                assert!(
+                    (got[v] - want[v]).abs() < 1e-9,
+                    "seed {seed} {weighted} node {v}: {} vs {} {g:?}",
+                    got[v],
+                    want[v]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn eigenvector_of_a_path_is_known() {
+    // The path a - b - c, both ways: the leading eigenvector of its adjacency matrix is
+    // (1, sqrt 2, 1) / 2.
+    let g = G {
+        n: 3,
+        edges: [(0, 1), (1, 0), (1, 2), (2, 1)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let got = eigenvector(&db, "{maxIterations:1000, tolerance:1e-13}");
+    let want = [0.5, 0.5 * 2f64.sqrt(), 0.5];
+    for v in 0..3 {
+        assert!((got[v] - want[v]).abs() < 1e-9, "{got:?}");
+    }
+}
+
+#[test]
+fn eigenvector_refuses_bad_options() {
+    let (_d, db) = load(&random(5));
+    for bad in [
+        "{maxIterations:0}",
+        "{tolerance:-1}",
+        "{weightAttribute:'missing'}",
+        "{nope:1}",
+    ] {
+        assert!(
+            query(
+                &db,
+                &format!("CALL algo.eigenvectorCentrality({bad}) YIELD node RETURN node")
             )
             .is_err(),
             "{bad}"

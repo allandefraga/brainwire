@@ -174,3 +174,37 @@ without relationships gets all zeros. A node's random start depends on the seed 
 position among the visible nodes, so it changes when nodes are added or hidden: compute the
 vectors again after the graph changes, and keep one seed for vectors you compare. Memory is
 about 100 bytes per node per 3 dimensions.
+
+## Eigenvector centrality
+
+```cypher
+CALL algo.eigenvectorCentrality({weightAttribute: 'w'})
+YIELD node, score
+RETURN node.name, score ORDER BY score DESC LIMIT 10
+```
+
+```mermaid
+flowchart LR
+  a --> hub
+  b --> hub
+  c --> hub
+  hub --> x
+  x2 --> x
+```
+
+A node is important when important nodes point at it: the score of a node is proportional to
+the sum of the scores of the nodes with a relationship into it, weighted. Scores are the leading
+eigenvector, scaled to unit length, by power iteration starting from equal scores. The iteration
+adds the identity matrix to the adjacency matrix, which leaves the answer unchanged and lets
+graphs that would otherwise swing back and forth (two nodes pointing at each other) settle. In a
+graph with separate parts, or one that is not strongly connected, the score concentrates in
+the part with the largest eigenvalue and the others tend to 0.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `weightAttribute` | none (every weight 1) | relationship property, finite and not negative |
+| `maxIterations` | 100 (1-10,000) | iterations at most |
+| `tolerance` | 1e-7 | stop when no score changes by more than this; 0 runs all iterations |
+
+Parallel relationships add up and a self loop counts for its node. It does not report whether it
+converged: use a larger `maxIterations` and a smaller `tolerance` and compare. Memory is linear.
