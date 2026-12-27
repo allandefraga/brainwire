@@ -1,5 +1,8 @@
 //! Brainwire configuration, synthetic observatory and embedded Cypher CLI.
 
+#[macro_use(eprintln)]
+extern crate brainwire_core;
+
 mod admin;
 mod auth_setup;
 mod bulk_session;

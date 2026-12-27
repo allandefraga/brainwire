@@ -495,3 +495,34 @@ fn many_graphs_open_whatever_the_soft_limit_of_open_files() {
     bolt.query("DROP DATABASE g1");
     bolt.query(&format!("CREATE DATABASE g{refused}"));
 }
+
+/// A log collector may die before the server does. Nothing the server says can then be written,
+/// and that must neither fail a statement nor the shutdown.
+#[cfg(unix)]
+#[test]
+fn a_server_whose_log_nobody_reads_any_more_goes_on_and_ends_well() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = {
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().port()
+    };
+    let mut server = Server(
+        command(dir.path())
+            .env("BRAINWIRE_SERVER_LISTEN", format!("127.0.0.1:{port}"))
+            .arg("serve")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // Its first line says that it serves.
+    let mut out = server.0.stdout.take().unwrap();
+    assert_ne!(out.read(&mut [0; 4096]).unwrap(), 0, "it stopped");
+    drop((out, server.0.stderr.take()));
+    // Housekeeping runs each second here, and says so.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(server.0.id() as i32, libc::SIGTERM) };
+    assert!(server.0.wait().unwrap().success());
+}

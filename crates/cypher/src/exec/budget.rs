@@ -28,6 +28,8 @@ const WAIT_STEP: usize = 64 << 10;
 const STALL_GRACE: Duration = Duration::from_millis(20);
 /// Process memory often falls by itself within this time (the block cache shrinks).
 const PROCESS_GRACE: Duration = Duration::from_millis(2_500);
+/// The same for a query that can start again, while nobody works: two samples of that memory.
+const YIELD_GRACE: Duration = Duration::from_millis(200);
 /// A query is heavy once it holds more than `1 / HEAVY_SHARE` of the pool.
 const HEAVY_SHARE: usize = 8;
 /// Heavy autocommit reads that run at once, at least; the light ones keep flowing beside them.
@@ -107,7 +109,7 @@ impl Stand {
 /// Results of earlier RUNs that a transaction may hold while it waits for a slot: 1/1024 of the
 /// pool, so 64 of them leave the two that run 15/16 of it.
 const IDLE_SHARE: usize = 1024;
-/// The RUN runs once: a write, a later RUN of a transaction that may write, or a row went out.
+/// The RUN runs once: a later RUN of a transaction that may write, or a row went out.
 const ONCE: u8 = 0;
 /// It may still start again from nothing.
 const MAY_AGAIN: u8 = 1;
@@ -209,8 +211,9 @@ impl Turn {
         }
         self.needs_slot(total)
     }
+    /// Writes need none: they end soon.
     fn needs_slot(&self, total: usize) -> Result<(), ExecError> {
-        if self.again.load(Ordering::Acquire) == ONCE {
+        if self.again.load(Ordering::Acquire) == ONCE || !self.reads.load(Ordering::Relaxed) {
             return Ok(());
         }
         if !self.heavy.swap(true, Ordering::Relaxed) {
@@ -490,6 +493,11 @@ impl QueryMemoryPool {
             stalled_since = stalled.then(|| stalled_since.unwrap_or(now));
             let last = now >= wait.until || (wait.gone)();
             let patient = (wait.until.saturating_duration_since(started) / 2).min(PROCESS_GRACE);
+            let moment = if class == YIELDING {
+                patient.min(YIELD_GRACE)
+            } else {
+                patient
+            };
             // Slow readers may keep the rest for long. One that can start again does not hold
             // up the others meanwhile. Only the youngest: two that give way together meet again
             // and lose their work again.
@@ -500,12 +508,13 @@ impl QueryMemoryPool {
                 match attempt() {
                     Ok(()) => break Ok(()),
                     // Process memory may fall by itself (the block cache shrinks), so it gets
-                    // a moment, and the whole wait when no other query would profit.
+                    // a moment, and the whole wait when no other query would profit. One that can
+                    // start again loses less than the others would by waiting for it.
                     Err((error, pool))
                         if last
                             || pool
                             || blocks
-                            || (now >= started + patient
+                            || (now >= started + moment
                                 && running().any(|other| other.1 != wait.age)) =>
                     {
                         wait.gave_way.set(!last);
@@ -651,9 +660,10 @@ impl Reservation {
         turn.again.store(ONCE, Ordering::Release);
     }
     /// Its text is parsed. `again`: until its first row it may start again from nothing, and that
-    /// gives the parsed text back too.
-    pub(super) fn parsed(&self, again: bool) {
+    /// gives the parsed text back too. `reads`: once long, it pauses while short statements arrive.
+    pub(super) fn parsed(&self, again: bool, reads: bool) {
         let turn = &self.turn;
+        turn.reads.store(reads, Ordering::Relaxed);
         turn.paused.store(0, Ordering::Relaxed);
         turn.began.store(self.pool.fair.now(), Ordering::Relaxed);
         let own = turn.tree.load(Ordering::Relaxed);
@@ -676,10 +686,6 @@ impl Reservation {
     }
     pub(super) fn leave_slot(&self) {
         self.turn.release_slot();
-    }
-    /// Whether this RUN, once long, pauses while short statements arrive.
-    pub(super) fn may_pause(&self, reads: bool) {
-        self.turn.reads.store(reads, Ordering::Relaxed);
     }
     /// Before its first row goes out: its blocking work is over, so others may be heavy now, and
     /// it cannot start again. False if it gave way before: the row must not go out.
@@ -1241,13 +1247,16 @@ impl<'a> Budget<'a> {
                 || heavy.texts.contains(&turn.text.load(Ordering::Relaxed))
         };
         let text = kept + meanwhile;
-        if text == 0 && !slot {
+        let run = turn.need.load(Ordering::Relaxed);
+        // A light read goes back to its line in the pool. A write that gave way has more to lose,
+        // so it waits here for the room it had.
+        let writes = run > 0 && !turn.reads.load(Ordering::Relaxed);
+        if text == 0 && !slot && !writes {
             return Ok(None);
         }
         if text > limit {
             return Err(own.pool.exhausted(text));
         }
-        let run = turn.need.load(Ordering::Relaxed);
         let run = if slot {
             run.max(limit / HEAVY_SHARE)
         } else {
@@ -3122,14 +3131,14 @@ mod tests {
         /// A RUN of query `text` that is parsed and may start again.
         fn begin(&self, text: u64) {
             self.begin_run(text);
-            self.parsed(true);
+            self.parsed(true, true);
         }
         /// Its turn before it is parsed, waited for as long as `patience`.
         fn takes_turn(&self, patience: Duration) -> Result<(), ExecError> {
             let budget = Budget::new(ExecutionLimits::default(), Some(self));
             budget.wait_until(Instant::now() + patience);
             budget.admit_text(0, 0, true)?;
-            self.parsed(true);
+            self.parsed(true, true);
             Ok(())
         }
     }
@@ -3165,6 +3174,27 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!(pool.line.parked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn one_that_can_start_again_does_not_hold_up_the_others_while_process_memory_is_short() {
+        let pool = Arc::new(QueryMemoryPool::new(1_000));
+        pool.set_admission_wait(Duration::from_secs(30));
+        pool.set_process_headroom(|| 100);
+        let (write, read) = (patient(&pool, None), patient(&pool, None));
+        read.reservation.as_deref().unwrap().begin(7);
+        write.charge(40).unwrap();
+        read.charge(40).unwrap();
+        std::thread::scope(|scope| {
+            let grows = scope.spawn(move || write.charge(40).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            let started = Instant::now();
+            assert!(read.charge(40).is_err());
+            assert!(started.elapsed() < PROCESS_GRACE / 2);
+            let own = read.reservation.as_deref().unwrap();
+            assert!(own.start_again(Instant::now() + Duration::from_secs(30)));
+            assert!(grows.join().unwrap());
+        });
     }
 
     #[test]

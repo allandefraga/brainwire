@@ -1,3 +1,6 @@
+#[macro_use(eprintln)]
+extern crate brainwire_core;
+
 #[cfg(feature = "duckdb-engine")]
 mod cache;
 #[cfg(feature = "duckdb-engine")]

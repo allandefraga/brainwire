@@ -64,8 +64,11 @@ flowchart LR
 - **A read that must give way starts again by itself**, as long as no row of it
   went out, on the same snapshot. So does the youngest query when every query waits.
   This holds for autocommit, `execute_read`, `execute_query` and every RUN of a
-  transaction opened with access mode READ. A write, and a later RUN of a
-  transaction opened for writing, runs once and needs no heavy slot.
+  transaction opened with access mode READ.
+- **So does a write that is the first statement of its transaction**: its client has no answer
+  yet, so its changes are thrown away and written again on a fresh snapshot, once there is
+  room for them. It needs no heavy slot. A later RUN of a transaction opened for writing, and a
+  statement with `CALL`, runs once.
 - **A heavy read does not hold up the others.** One that waits for 2.5 seconds with
   other queries behind it, for example because slow clients still read their
   results, gives its memory back and starts again too. After that it waits until
@@ -82,8 +85,8 @@ A query can still be refused:
 
 - **After the wait**, or at once behind 128 waiters, with a retryable error and the
   reason. A message that holds input memory waits half as long.
-- **When every query waits**, and the youngest is a write or belongs to an open
-  transaction: that one is refused with a retryable error, so the others go on.
+- **When every query waits**, and the youngest runs once (see above): that one is refused with a
+  retryable error, so the others go on.
 - **At once**, with `reason=statement_limit`, when one value such as a `collect()`
   list does not fit `memory.query`. The code is the same, so a driver may retry
   it, but a retry does not help: give the server more memory or ask for less.

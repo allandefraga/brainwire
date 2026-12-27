@@ -1363,17 +1363,8 @@ impl<'db> QueryTransaction<'db> {
             };
             check().err()
         });
-        // The snapshot stays, and nothing of this transaction is in it: a read that starts
-        // again reads the same.
-        let again = self.may_start_again();
+        let again = self.may_start_again() && run.is_none() && !explain;
         let first = std::mem::take(&mut self.fresh);
-        let again = again
-            && run.is_none()
-            && !explain
-            && !query
-                .deep_clauses()
-                .iter()
-                .any(|clause| clause.writes() || matches!(clause, Clause::Call { .. }));
         // Nothing outside the transaction happens in it, so it may run more than once.
         let takes_turns = first
             && self.takes_turns
@@ -1384,13 +1375,21 @@ impl<'db> QueryTransaction<'db> {
                     if !plan::is_admin_call(name) && !sets_acl(name))
                     || batched(clause)
             });
+        let writes = query.deep_clauses().iter().any(|clause| clause.writes());
+        // A read that starts again keeps the snapshot, and nothing of this transaction is in it.
+        // A write throws its changes away and begins on a fresh one.
+        let again = again
+            && (!writes || takes_turns)
+            && !query
+                .deep_clauses()
+                .iter()
+                .any(|clause| matches!(clause, Clause::Call { .. }));
         // Until when it may wait for its turn, and run.
         let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
         // What wrote holds its keys until COMMIT, so it never pauses for others.
-        let reads = !self.wrote && !query.deep_clauses().iter().any(|clause| clause.writes());
-        reservation.parsed(again);
-        reservation.may_pause(reads);
+        let reads = !self.wrote && !writes;
+        reservation.parsed(again, reads);
         let cancelled = || {
             self.cancellation
                 .as_ref()
@@ -1437,6 +1436,14 @@ impl<'db> QueryTransaction<'db> {
             };
             if reservation.start_again(until) {
                 self.fresh = first;
+                if writes {
+                    let txn = self.txn.take().expect("active transaction");
+                    let txn = txn.restart(std::time::Instant::now(), &cancelled);
+                    match load_catalog(self.txn.insert(txn)) {
+                        Ok(catalog) => self.catalog = catalog,
+                        Err(error) => break Err(error),
+                    }
+                }
                 return Ok(None);
             }
             if !takes_turns || !matches!(result, Ok((_, true))) {

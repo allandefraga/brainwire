@@ -7,6 +7,9 @@
 //! into the AST in `ast`. The executor (Task 4) walks
 //! that AST against one atomic store transaction.
 
+#[macro_use(eprintln)]
+extern crate brainwire_core;
+
 pub mod ast;
 pub mod functions;
 pub mod lexer;

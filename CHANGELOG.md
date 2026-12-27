@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Large writes that arrive together wait for each other.** When the memory for queries was full,
+  a write was refused and its client had to send it again. The first statement of a transaction now
+  gives its memory back, waits for room and runs again before it is answered, as reads already do.
+  See [waiting for memory](docs/query-allocation-guards.md#waiting-for-memory).
+- **A server goes on when nobody reads its log.** After the process that read its log had died, a
+  statement could fail with `query worker stopped` and a shutdown ended with an error.
 - **A server of the examples grows with its container.** `deploy/compose.yaml`, the Swarm file and
   the Kubernetes manifests pinned the cache and the query memory, so a larger container did not
   make them larger. They now follow its memory, and `BRAINWIRE_CONTAINER_MEMORY` sets it for
