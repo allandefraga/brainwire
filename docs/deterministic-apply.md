@@ -42,8 +42,8 @@ Apply-only stores must not perform independent writes. Quorum transactions stage
 allocator counters in the exported overlay and invalidate local allocator caches
 after apply. Per-graph compare-and-set revisions reject stale leader proposals;
 request identities distinguish crash replay from a separate identical mutation.
-The quorum implementation retains its entire log; snapshot transfer, compaction,
-dynamic membership and replacement of a permanently erased voter remain pending.
+The [quorum guide](quorum-replication.md) says how a voter gets a copy of the leader when the
+log no longer reaches back.
 
 ```sh
 cargo test -p brainwire-store --test replicated_apply --locked --offline

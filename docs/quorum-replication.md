@@ -4,7 +4,16 @@ Brainwire has an opt-in OpenRaft group for the whole database instance. Exactly
 three fixed voters each retain an independent RocksDB consensus store and all
 named graphs. A majority of two can commit; one remaining voter cannot serve
 quorum-authorized transactions. This is replication of the whole instance,
-not graph sharding or distributed query execution.
+not graph sharding or distributed query execution. It is still experimental: see
+[what is not covered](#what-is-not-covered).
+
+| Situation | What happens |
+| --- | --- |
+| The leader dies | Another voter leads after 1.5 to 2 seconds. Drivers with a `neo4j://` address and managed transactions go on by themselves |
+| The leader is stopped with SIGTERM | It ends the running write and names the next leader, about 1 second |
+| A voter was away for long | It takes the log, or a copy of the leader when the log no longer reaches back |
+| A voter lost its disk | `cluster replace` on an empty volume |
+| Two voters are away | No reads and no writes until one is back |
 
 The native operations below are a local three-process pilot. The current
 container/Swarm/Kubernetes single-instance manifests do not provision this group.
@@ -64,17 +73,24 @@ max_log_bytes = 1073741824
 [[peers]]
 id = 1
 address = "127.0.0.1:19001"
+bolt_address = "127.0.0.1:17681"
 [[peers]]
 id = 2
 address = "127.0.0.1:19002"
+bolt_address = "127.0.0.1:17682"
 [[peers]]
 id = 3
 address = "127.0.0.1:19003"
+bolt_address = "127.0.0.1:17683"
 EOF_CLUSTER
   ./target/release/brainwire cluster --cluster-config "$bw_demo_root/node$i/cluster.toml" \
     provision --config "$bw_demo_root/node$i/server.toml"
 done
 ```
+
+`bolt_address` is where clients reach that voter's Bolt listener. It is optional:
+give one to every voter or to none, the same on all three. It can be added or
+changed later with a restart.
 
 Provision is a one-time operation on an empty independent root. It records the
 cluster ID, voter ID, fixed peer map and consensus database. Ordinary `serve`
@@ -114,7 +130,27 @@ PY
 `init` initializes the exact configured voters, then proposes Bootstrap. Keep
 its request ID if the reply is lost. Graph creation happens only through committed
 commands. The registry and each graph's original ontology are immutable identities;
-this increment has no graph drop or ontology migration operation.
+there is no graph drop and no ontology change yet.
+
+### Start with a large first load
+
+One replicated write is below 1 MiB, so load a lot of data into a standalone
+server first (for example with [bulk load](online-bulk-load.md)), stop it,
+and start every voter from that one data directory:
+
+```sh
+./target/release/brainwire cluster --cluster-config "$bw_demo_root/node$i/cluster.toml" \
+  provision --config "$bw_demo_root/node$i/server.toml" --from /path/to/standalone/data
+```
+
+Do this for the three voters, with the same directory or an exact copy of it.
+Provisioning checks each graph and writes its digest and catalog to
+`.brainwire-seeds.json` in the voter's data directory. Give that file to
+`cluster init --schemas`. The digest is part of the first command: a voter that
+holds other data stops instead of joining; replace it as one that lost its disk.
+The leader refuses an `init` or `create` that names such a graph with a plain
+ontology instead, because that would hide that two voters hold different rows.
+Graphs with typed properties, full-text, vector or relationship indexes are refused.
 
 ## Status, graph creation and request outcomes
 
@@ -150,14 +186,12 @@ Probe and inspect reports also include `retained_log_capacity`: `normal`,
 `warning` at 80%, `critical` at 95%, or `unknown` when the sample cannot be
 validated. It describes the configured retained Raft log cap, not free disk
 space. The warning is advisory: it neither reserves capacity nor guarantees the
-next write will fit. Current experimental replication does not purge this log.
+next write will fit; see [how the log is kept short](#the-log-snapshots-and-request-outcomes).
 The cap counts serialized retained log entries, not the RocksDB directory: the
-request-outcome ledger, WAL, metadata, compaction overhead and filesystem use
-need additional disk space. With no log purge, ordinary applied requests retain
-their corresponding log entries, so the cap also limits ledger growth indirectly;
-it is not a separate ledger quota. Monitor actual disk usage as well as the log
+request outcomes, WAL, metadata, compaction overhead and filesystem use
+need additional disk space. Monitor actual disk usage as well as the log
 capacity. Startup validates the retained entries and request outcomes, so recovery
-time can grow with the retained history.
+time grows with both.
 When all three initialized voters report committed and applied indexes,
 `replication_progress` shows the sampled min/max/spread and each voter's lag
 behind the highest sampled index. These requests run concurrently but are not
@@ -225,14 +259,25 @@ reply; reusing its request ID for different content returns Conflict.
 
 ## Python writes and uncertain commits
 
-Connect directly to the leader's Bolt endpoint using the existing Python driver
-and [file credentials](bolt-auth.md). A `neo4j://` driver works against the
-leader. A follower gives out no routing table, because it takes neither reads nor
-writes and does not know the leader's Bolt address: the driver then tries the other
-addresses it was given. There is no automatic follower forwarding. Recheck cluster status after a leader change and
-reconnect to that leader. Every transaction begins after a leader quorum read
+Use a `neo4j://` address of any voter, the existing Python driver
+and [file credentials](bolt-auth.md). With `bolt_address` in the cluster file each
+voter answers the driver with the current leader, which takes all reads and
+writes, and with all three voters as routers. When the leader changes, a managed
+transaction (`execute_write`, `execute_read`) gets an error that the driver
+retries by itself on the next leader; the application sees a pause. Without
+`bolt_address` a follower gives out no routing table and the driver tries the
+other addresses it was given. A `bolt://` address goes to one voter only.
+
+Every transaction begins after a leader quorum read
 barrier; an existing transaction reads its own snapshot. Followers and isolated
-leaders reject new transactions rather than serve stale follower reads.
+leaders reject new transactions rather than serve stale reads.
+
+A COMMIT whose leader was lost can have either end. The voter that took it asks
+the next leader and tells the client: committed, or not applied, which the driver
+retries. Two cases stay unknown and are never retried by a driver: the process that
+took the COMMIT died (the driver raises an incomplete commit, also for a read), or
+no leader was found within 15 seconds (`CommitOutcomeUnknown`). For those, use a
+request ID.
 
 Use explicit transaction metadata for a stable write identity. The Python driver
 encodes `metadata` as Bolt `tx_metadata`. Generate the seed once per logical
@@ -256,8 +301,7 @@ request_key = hashlib.sha256(json.dumps(
 ).encode()).hexdigest()
 print("Durable request key:", request_key)
 
-# Replace the endpoint with the leader reported by cluster status.
-with connect("bolt://127.0.0.1:17681", "tickets", auth=auth_from_env(),
+with connect("neo4j://127.0.0.1:17681", "tickets", auth=auth_from_env(),
                           liveness_check_timeout=30) as graph:
     driver = graph.driver
     with driver.session(database="tickets") as session:
@@ -272,7 +316,7 @@ The effective request key is SHA-256 of the compact UTF-8 JSON array
 principal is `writer`; use your actual authenticated ID. Seeds accept 1–128 ASCII
 letters/digits or the punctuation `-`, `_`, `:`, `.`; spaces are rejected. Control `init`/`create` request IDs are used directly.
 
-After `CommitOutcomeUnknown`, inspect the effective key with
+After an unknown outcome, inspect the effective key with
 `cluster request --id YOUR_PRINTED_KEY`. `Lookup` containing `Applied` means the
 write committed; a repeat BEGIN with the same key reports
 `RequestAlreadyCommitted` before rerunning any Cypher. `Conflict` means that
@@ -330,8 +374,7 @@ Command-size validation stops serializing once the 2 MiB limit is exceeded,
 and request digests are computed incrementally without a full JSON copy. The
 serialized bytes and SHA-256 request identity remain compatible with previous
 versions; other transport and storage allocations remain outside this change.
-Snapshots and log purging are not implemented; these checks do not establish
-multi-machine failover readiness or repair an already corrupt log.
+These checks do not repair an already corrupt log.
 
 Plaintext peer transport is permitted only on loopback. Non-loopback listener
 or peer addresses require mutual TLS, a shared private peer token, and a CA trusted
@@ -367,37 +410,70 @@ with the same complete retained volume, cluster/node IDs and peer map. A missing
 identity, consensus store, committed registry or graph/catalog fails startup.
 Stopping a container or losing a process is different from losing its voter disk.
 
-This increment has no snapshot transfer, log purge/compaction, replacement voter,
-dynamic membership, readdressing or automatic rebuild from partial/lost storage.
-Never re-provision a wiped voter under its old ID, copy another voter's directory,
-or roll an individual disk back to an old snapshot. Restoring a temporarily
-unmounted original volume is the supported restart case; full disk-loss recovery
-needs a separate designed and qualified procedure.
+Never copy another voter's directory by hand, roll one voter's disk back to an
+old snapshot, or run two servers under one voter ID. Restoring a temporarily
+unmounted original volume is a normal restart.
 
-Retained encoded log bytes default to 1 GiB per voter; `max_log_bytes` accepts
-1 MiB–64 GiB. Approaching the cap requires capacity planning: exhaustion fails
-closed and does not discard history. `cluster status` reports `log_bytes`,
-`max_log_bytes` and `log_remaining_bytes` separately for the queried voter.
-These are retained encoded entry bytes, not disk usage, RocksDB allocation or RSS;
-headroom is diagnostic, not a reservation for the next transaction. Compare all
-three members: their local configured caps may differ.
+### The log, snapshots and request outcomes
 
-If the cap is exhausted, preserve every original voter volume. Stop ingestion,
-inspect each member, increase `max_log_bytes` within its supported range on each
-voter, and restart using the same complete volumes and identities. Keep a majority
-available where possible; after recovery verify membership, committed/applied
-progress and catchup before resuming ingestion. A Raft storage error can stop a
-member until restart. Increasing the cap permits retaining more history; it does
-not reclaim disk, implement snapshots or replace a lost voter. Never delete Raft
-files to make space. Lowering the cap below retained bytes refuses startup.
+Each voter removes applied entries from its log once it holds more than half of
+`max_log_bytes` (1 MiB–64 GiB, 1 GiB by default), down to a quarter. The leader
+keeps what a voter still needs up to three quarters. A voter that needs older
+entries copies the leader: files of a checkpoint of its graphs and consensus
+state, with a digest for each file. It verifies them, closes its graphs, swaps
+the directories and goes on with the log. A stop at any point continues or starts
+over at the next start. Writes go on meanwhile.
+
+Consequences for sizing:
+
+- `max_log_bytes` should hold more than twice what is written while one copy of the
+  data travels between two voters. With less, the copied voter needs another copy.
+- A copy needs free space for the whole data on the receiving voter, next to its
+  old data, and on the leader the files that compaction replaces meanwhile.
+- When a log is full the leader lets writes wait up to 10 seconds, then refuses them
+  as not applied, which drivers retry. One entry (up to 4 MiB) can pass the limit.
+- A transaction that a former leader still has open delays the swap; after 30
+  seconds that voter stops with a storage error and finishes at its next start.
+
+A request ID is remembered for the next **1,000,000 log entries** (a write is one
+entry). Within that window the same ID never applies twice, also across leader
+changes, copies and replaced voters. After it, the ID is new: do not repeat a
+write with an old seed later than that. An outcome takes about 300 bytes of
+disk, so all of them up to about 300 MB.
+
+### Replace a voter that lost its disk
+
+With an empty volume mounted, the same configuration files and both other voters
+running, run on the lost voter:
+
+```sh
+./target/release/brainwire cluster --cluster-config "$bw_demo_root/node$i/cluster.toml" \
+  replace --config "$bw_demo_root/node$i/server.toml"
+```
+
+Then start it as usual. The command copies the leader, verifies the digests,
+opens every graph, and writes the voter's identity last; until then `serve`
+refuses the directory, so the voter cannot vote before it holds everything it may
+have promised. It refuses a data directory with data, and it refuses while a
+server still answers under this voter's ID or while the two others do not agree on
+a leader. Stopped halfway, run it again. **Make sure that the old server cannot come
+back with its old disk:** one that is cut off, not dead, looks the same from here.
+
+### Upgrade
+
+Stop all three voters, then start all three with the new version; this was tested
+once from 0.45.0. Voters of different versions together were not tested: an earlier one cannot copy a leader and
+does not forget request outcomes at the same entry. Do not go back afterwards: earlier
+versions do not open a log that was cut.
 
 Query allocation budgets are not a promise
 about replication/RocksDB process RSS.
 
-SIGTERM drains a voter's client sessions for `server.shutdown_grace_ms`, then
-stops it; it does not transfer leadership first, so the remaining voters elect a
-new leader as after a process loss. Stop **all three servers** before an offline
-audit, then run for each voter:
+On SIGTERM a leader lets the running write end, asks a voter with the whole log to
+take over and waits for it (3 seconds at most), then drains its client
+sessions for `server.shutdown_grace_ms`. New transactions wait meanwhile and go to
+the next leader. Stop **all three servers** before an offline audit, then run for
+each voter:
 
 ```sh
 for i in 1 2 3; do
@@ -407,17 +483,46 @@ done
 ```
 
 Audit reports per-graph logical digests and apply revisions. Compare replicas
-once acknowledged writes have caught up; an audit alone does not prove safe
-replacement of a lost voter. The local synthetic qualification harness is
-[`quorum_replication.py`](../crates/server/tests/quorum_replication.py), covering
-majority failover, partition refusal, retained-disk restart and request outcomes.
-The [October 14 distributed-operations follow-up](benchmarks/2026-10-14-distributed-ops.md)
-records the parallel-inspection change and the latest local release acceptance.
-The [October 15 log-cap recovery qualification](benchmarks/2026-10-15-distributed-ops.md)
-adds an opt-in small-cap test that resolves an uncertain commit against the
-same retained voter volumes after the configured limit is raised. It is not
-evidence that the 1 GiB default has been exhausted or that multi-machine
-recovery is qualified.
+once acknowledged writes have caught up.
+
+## What was tested
+
+[`quorum_replication.py`](../crates/server/tests/quorum_replication.py) runs three
+processes on one machine. `--chaos N` adds N rounds of faults under a writer and a
+reader that never stop, with a log limit of 2 MiB: SIGKILL of the leader, a leader
+cut off for 4 seconds, SIGTERM of the leader, a voter away until the log was cut and killed
+three times while it copies, and a voter whose disk is removed. It then checks that
+no acknowledged write is lost, none is applied twice, no read is older than an
+acknowledged write, the three digests are equal, and a principal with node
+permissions gets the same rows and shown IDs whichever voter leads.
+
+Three runs of four rounds on 27 December 2026 (debug build, macOS, a machine busy with
+other work): 7,656 acknowledged writes, 19,730 reads, 39 snapshots begun, and every
+check passed. The pause is the longest time between two acknowledged writes of
+one Python client with `execute_write`, which includes the driver's own wait of
+about a second before it tries again.
+
+| Fault | Times | Median of each run | Worst |
+| --- | --- | --- | --- |
+| Leader killed with SIGKILL | 12 | 3.1–3.2 s | 6.2 s |
+| Leader lost with its disk | 6 | 3.0–3.2 s | 3.5 s |
+| Leader cut off for 4 s | 12 | 5.2–6.1 s | 6.8 s |
+| Leader stopped with SIGTERM | 12 | 2.0–2.2 s | 2.2 s |
+| A voter copies the leader | 24 | 0.1–0.2 s | 0.2 s |
+
+Of the 18 kills of a leader, 14 hit a COMMIT, whose outcome its client could not know.
+
+## What is not covered
+
+- Everything above ran on one machine with loopback networking: no real network, no
+  power loss, no slow or full disk, no clock trouble, no test over days.
+- Small data. The time of a copy with a large graph was not measured.
+- Always three fixed voters: no adding, removing or readdressing.
+- No ontology change, graph drop, typed properties, or full-text, vector and
+  relationship indexes on a cluster graph.
+- One write transaction at a time, each below 1 MiB. All reads go to the leader.
+- An outcome stays unknown when the leader's process dies during a COMMIT.
+- No container or Kubernetes profile with three voters.
 
 ## Startup validation
 

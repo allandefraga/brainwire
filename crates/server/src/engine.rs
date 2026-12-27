@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::{AccessContext, GraphAccess};
 use brainwire_bolt::packstream::{PackValue, MAX_DEPTH};
-use brainwire_bolt::session::{EngineError, Lasting, OutputMemory, QueryEngine, QueryResult};
+use brainwire_bolt::session::{
+    EngineError, Lasting, OutputMemory, QueryEngine, QueryResult, Route,
+};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
@@ -19,7 +21,7 @@ use brainwire_cypher::{
 };
 use brainwire_store::txn::Changes;
 
-use crate::cluster::Replica;
+use crate::cluster::{Replica, NOT_APPLIED};
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
 #[path = "graph_ddl.rs"]
@@ -63,7 +65,7 @@ enum Command {
         mpsc::Sender<Result<Option<OutputMemory>, EngineError>>,
     ),
     /// The database a ROUTE means; outside a transaction only.
-    Route(Option<String>, mpsc::Sender<Result<String, EngineError>>),
+    Route(Option<String>, mpsc::Sender<Result<Route, EngineError>>),
     Commit(mpsc::Sender<Result<Option<String>, EngineError>>),
     Abort(mpsc::Sender<Result<(), EngineError>>),
 }
@@ -371,7 +373,7 @@ impl QueryEngine for DbEngine {
         self.ask(Command::Check)
     }
 
-    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+    fn route(&mut self, db: Option<&str>) -> Result<Route, EngineError> {
         self.ask(|reply| Command::Route(db.map(str::to_owned), reply))
     }
 
@@ -540,21 +542,29 @@ fn route(
     access: &AccessContext,
     replica: Option<&Replica>,
     name: &str,
-) -> Result<(), EngineError> {
+) -> Result<Route, EngineError> {
     graph_access(access, name)?;
-    // The peers' Bolt addresses are not known here, so a follower cannot point to the leader:
-    // it refuses, and the driver asks the next address it was given.
-    if replica.is_some_and(|replica| !replica.leads()) {
-        return Err(error(
-            "Neo.TransientError.General.DatabaseUnavailable",
-            "this server is not the leader; ask another one",
-        ));
+    let mut route = Route::here(name);
+    if let Some(replica) = replica {
+        // The driver asks the next address it was given.
+        route.group = replica
+            .route()
+            .map_err(|message| error("Neo.TransientError.General.DatabaseUnavailable", message))?;
     }
     #[cfg(feature = "virtual-duckdb-engine")]
     if databases.virtual_graph(name).is_some() || databases.credentials_required(name).is_some() {
-        return Ok(());
+        return Ok(route);
     }
-    open_database(databases, name).map(drop)
+    let found = open_database(databases, name);
+    if found.is_err() && replica.is_some_and(|replica| !replica.leads()) {
+        // This voter may not have the graph yet; the leader's answer is the one that counts.
+        return Err(error(
+            "Neo.TransientError.Database.DatabaseUnavailable",
+            format!("database {name:?} is not open on this voter; ask the leader"),
+        ));
+    }
+    found?;
+    Ok(route)
 }
 
 fn open_database(
@@ -1176,6 +1186,8 @@ fn worker(
                                                 == "replicated transaction revision conflict"
                                             {
                                                 "Neo.TransientError.Transaction.Conflict"
+                                            } else if message.starts_with(NOT_APPLIED) {
+                                                "Neo.TransientError.General.DatabaseUnavailable"
                                             } else if message.contains("exceeds")
                                                 || message.contains("validation limits")
                                             {
@@ -1225,9 +1237,7 @@ fn worker(
             }
             Command::Route(name, reply) => {
                 let name = name.as_deref().unwrap_or(&default_database);
-                let _ = reply.send(
-                    route(&databases, &access, replica.as_deref(), name).map(|()| name.to_owned()),
-                );
+                let _ = reply.send(route(&databases, &access, replica.as_deref(), name));
             }
             Command::Check(reply) => {
                 let _ = reply.send(if bulk_ended {
@@ -3186,7 +3196,7 @@ mod tests {
     fn a_route_is_granted_and_named_as_a_begin_would_be() {
         let (_directory, _databases, mut engine) = scoped_engine_fixture();
         assert_eq!(
-            engine.route(None).unwrap_err().code,
+            engine.route(None).err().unwrap().code,
             "Neo.ClientError.Security.Forbidden"
         );
         engine
@@ -3200,17 +3210,17 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert_eq!(engine.route(Some("other")).unwrap(), "other");
-        let hidden = engine.route(Some("default")).unwrap_err();
-        let missing = engine.route(Some("nothing")).unwrap_err();
+        assert_eq!(engine.route(Some("other")).unwrap().db, "other");
+        let hidden = engine.route(Some("default")).err().unwrap();
+        let missing = engine.route(Some("nothing")).err().unwrap();
         assert_eq!(
             (hidden.code, hidden.message),
             (missing.code, missing.message)
         );
         engine.set_access(AccessContext::Unrestricted).unwrap();
-        assert_eq!(engine.route(None).unwrap(), "default");
+        assert_eq!(engine.route(None).unwrap().db, "default");
         assert_eq!(
-            engine.route(Some("nothing")).unwrap_err().code,
+            engine.route(Some("nothing")).err().unwrap().code,
             "Neo.ClientError.Database.DatabaseNotFound"
         );
     }

@@ -273,6 +273,23 @@ fn transaction_timeout(extra: &PackValue) -> Result<Option<Duration>, Response> 
 
 const VISIBILITY_KEY: &str = "brainwire_visibility";
 
+/// What ROUTE answers.
+pub struct Route {
+    /// The database's name; the default one when the request names none.
+    pub db: String,
+    /// The Bolt address of the leader and those of all members; `None`: this server is alone.
+    pub group: Option<(String, Vec<String>)>,
+}
+
+impl Route {
+    pub fn here(db: impl Into<String>) -> Self {
+        Self {
+            db: db.into(),
+            group: None,
+        }
+    }
+}
+
 pub trait QueryEngine {
     /// Engines must explicitly support protected identities; legacy engines fail closed.
     fn set_access(&mut self, access: AccessContext) -> Result<(), EngineError> {
@@ -360,10 +377,10 @@ pub trait QueryEngine {
     ) -> Result<(), EngineError> {
         self.begin_with_timeout(db, read_only, request_id, visibility, timeout)
     }
-    /// The name of the database `db` means (the default one when absent), if this server
-    /// accepts transactions on it now. Asked outside a transaction, for ROUTE.
-    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
-        Ok(db.unwrap_or("default").to_owned())
+    /// Where transactions on `db` go, if they can go somewhere now. Asked outside a
+    /// transaction, for ROUTE.
+    fn route(&mut self, db: Option<&str>) -> Result<Route, EngineError> {
+        Ok(Route::here(db.unwrap_or("default")))
     }
     /// Check before delivering buffered output from an active transaction.
     fn check_transaction(&mut self) -> Result<(), EngineError> {
@@ -660,7 +677,8 @@ impl<E: QueryEngine> Session<E> {
         self.address = address.map(|address| address.to_string());
     }
 
-    /// One server is the whole table: it writes, reads and routes.
+    /// One server is the whole table: it writes, reads and routes. In a group the leader writes
+    /// and reads, and every member routes.
     fn route(
         &mut self,
         routing: &PackValue,
@@ -669,26 +687,32 @@ impl<E: QueryEngine> Session<E> {
     ) -> Result<Response, Response> {
         let db = Self::database(extra)?;
         check_bookmarks(Some(bookmarks))?;
-        let db = self.engine.route(db.as_deref()).map_err(|error| {
+        let route = self.engine.route(db.as_deref()).map_err(|error| {
             // For `fail`, which clears it.
             self.db = db;
             Self::engine_failure(error)
         })?;
-        let address = client_address(routing)
-            .or_else(|| self.address.clone())
-            .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
-        let servers = ["WRITE", "READ", "ROUTE"].map(|role| {
+        let (leader, routers) = match route.group {
+            Some(group) => group,
+            None => {
+                let address = client_address(routing)
+                    .or_else(|| self.address.clone())
+                    .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
+                (address.clone(), vec![address])
+            }
+        };
+        let leader = vec![leader];
+        let roles = [("WRITE", &leader), ("READ", &leader), ("ROUTE", &routers)];
+        let servers = roles.map(|(role, addresses)| {
+            let addresses = addresses.iter().cloned().map(PackValue::String);
             PackValue::Map(vec![
-                (
-                    "addresses".into(),
-                    PackValue::List(vec![PackValue::String(address.clone())]),
-                ),
+                ("addresses".into(), PackValue::List(addresses.collect())),
                 ("role".into(), PackValue::String(role.into())),
             ])
         });
         let table = PackValue::Map(vec![
             ("ttl".into(), PackValue::Int(ROUTING_TTL_SECONDS)),
-            ("db".into(), PackValue::String(db)),
+            ("db".into(), PackValue::String(route.db)),
             ("servers".into(), PackValue::List(servers.into())),
         ]);
         Ok(meta(vec![("rt", table)]))
@@ -2312,6 +2336,53 @@ mod tests {
             matches!(&s.handle(route(None, None))[0], Response::Failure { code, .. }
             if code == "Neo.ClientError.Request.Invalid")
         );
+    }
+
+    #[test]
+    fn route_names_the_leader_of_a_group_and_every_member() {
+        struct Member;
+        impl QueryEngine for Member {
+            fn route(&mut self, _: Option<&str>) -> Result<Route, EngineError> {
+                let routers = vec!["a:1".into(), "b:1".into()];
+                Ok(Route {
+                    db: "sales".into(),
+                    group: Some(("b:1".into(), routers)),
+                })
+            }
+            fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+                unreachable!()
+            }
+            fn commit(&mut self) -> Result<Option<String>, EngineError> {
+                unreachable!()
+            }
+            fn abort(&mut self) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn run(
+                &mut self,
+                _: Option<&str>,
+                _: &str,
+                _: &PackValue,
+            ) -> Result<QueryResult, EngineError> {
+                unreachable!()
+            }
+        }
+        let answer = format!("{:?}", ready(Member).handle(route(Some("a:1"), None))[0]);
+        let shown = |role: &str, addresses: &[&str]| {
+            let addresses = addresses.iter().map(|a| PackValue::String((*a).into()));
+            let entry = PackValue::Map(vec![
+                ("addresses".into(), PackValue::List(addresses.collect())),
+                ("role".into(), PackValue::String(role.into())),
+            ]);
+            format!("{entry:?}")
+        };
+        for entry in [
+            shown("WRITE", &["b:1"]),
+            shown("READ", &["b:1"]),
+            shown("ROUTE", &["a:1", "b:1"]),
+        ] {
+            assert!(answer.contains(&entry), "{answer}");
+        }
     }
 
     #[test]

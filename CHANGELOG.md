@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Experimental quorum replication goes on by itself in more cases.** The log is cut and no longer
+  stops writes at `max_log_bytes`; a voter that fell behind it copies the leader. With the new
+  optional `bolt_address` of each peer, every voter routes `neo4j://` drivers to the leader, and
+  managed transactions survive a leader change as a pause. A leader hands over on SIGTERM. A write
+  whose leader was lost is settled by the next one instead of staying unknown, except when the
+  process that took it died. `cluster replace` rebuilds a voter that lost its disk, and
+  `cluster provision --from` starts the three voters from a loaded standalone server. A request ID
+  is now remembered for 1,000,000 log entries, not for ever. Upgrade the three voters together; an
+  earlier version does not open a log that was cut. See
+  [what is not covered](docs/quorum-replication.md#what-is-not-covered).
 - **Large writes that arrive together wait for each other.** When the memory for queries was full,
   a write was refused and its client had to send it again. The first statement of a transaction now
   gives its memory back, waits for room and runs again before it is answered, as reads already do.

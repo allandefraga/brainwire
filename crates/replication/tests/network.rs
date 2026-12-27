@@ -19,12 +19,21 @@ impl Application for App {
     fn apply(&self, _: &Command) -> Result<Reply, String> {
         Ok(Reply::Applied { revision: 1 })
     }
+    fn checkpoint(&self, to: &std::path::Path) -> Result<(), String> {
+        std::fs::create_dir(to)
+            .and_then(|()| std::fs::write(to.join("state"), "graphs"))
+            .map_err(|e| e.to_string())
+    }
+    fn install(&self, _: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 struct Fixture {
     dir: TempDir,
     peers: BTreeMap<u64, BasicNode>,
     settings: Vec<Arc<TransportSettings>>,
     rafts: Vec<Raft>,
+    stores: Vec<Storage>,
     tasks: Vec<JoinHandle<Result<(), brainwire_replication::network::TransportError>>>,
 }
 impl Fixture {
@@ -57,6 +66,7 @@ impl Fixture {
         }
         let mut settings = Vec::new();
         let mut rafts = Vec::new();
+        let mut stores = Vec::new();
         let mut tasks = Vec::new();
         for (index, listener) in listeners.into_iter().enumerate() {
             let id = index as u64 + 1;
@@ -70,8 +80,9 @@ impl Fixture {
                 )
                 .unwrap(),
             );
-            let store =
-                Storage::open(dir.path().join(format!("db{id}")), 32 << 20, Arc::new(App)).unwrap();
+            let path = dir.path().join(format!("{id}/db"));
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let store = Storage::open(path, 32 << 20, Arc::new(App)).unwrap();
             let raft_config = openraft::Config {
                 snapshot_policy: openraft::SnapshotPolicy::Never,
                 ..Default::default()
@@ -91,8 +102,9 @@ impl Fixture {
                 listener,
                 config.clone(),
                 raft.clone(),
-                store,
+                store.clone(),
             )));
+            stores.push(store);
             settings.push(config);
             rafts.push(raft);
         }
@@ -101,7 +113,40 @@ impl Fixture {
             peers,
             settings,
             rafts,
+            stores,
             tasks,
+        }
+    }
+    /// Commits `count` writes and returns the leader.
+    async fn write(&self, name: &str, count: usize) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut done = 0;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "no stable leader");
+            let leader = self.rafts[0].metrics().borrow().current_leader;
+            let Some(leader) = leader else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            while done < count {
+                let command = Command::Write {
+                    request_id: format!("{name}-{done}"),
+                    graph: "g".into(),
+                    expected_revision: 0,
+                    batch: vec![1],
+                };
+                if self.rafts[leader as usize - 1]
+                    .client_write(command)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                done += 1;
+            }
+            if done == count {
+                return leader;
+            }
         }
     }
     async fn shutdown(mut self) {
@@ -620,4 +665,131 @@ fn token_permissions_allow_private_owner_and_read_only_secret_groups() {
     assert!(TransportSettings::load(1, "test".into(), peers.clone(), &projected, None).is_ok());
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(TransportSettings::load(1, "test".into(), peers, &projected, None).is_err());
+}
+
+/// A voter that was away while the log was cut gets the state of the leader, and one that lost
+/// its disk gets it only once nothing answers under its identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_behind_the_log_and_a_lost_one_copy_the_leader() {
+    for tls in [false, true] {
+        copies_the_leader(tls).await;
+    }
+}
+async fn copies_the_leader(tls: bool) {
+    use brainwire_replication::snapshot::{fetch, FetchError};
+    use brainwire_replication::storage::{CONSENSUS, GRAPHS};
+    let fixture = Fixture::new(tls).await;
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let leader = fixture.write("before", 5).await;
+    let away = (1..=3).find(|id| *id != leader).unwrap();
+    let other = 6 - leader - away;
+    let at = away as usize - 1;
+    fixture.rafts[at].runtime_config().elect(false);
+    fixture.tasks[at].abort();
+    fixture.write("meanwhile", 40).await;
+    for id in [leader, other] {
+        let raft = &fixture.rafts[id as usize - 1];
+        raft.trigger().snapshot().await.unwrap();
+        let covered = |metrics: &openraft::RaftMetrics<_, _>| metrics.snapshot.is_some();
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(covered, "the snapshot")
+            .await
+            .unwrap();
+        raft.trigger().purge_log(30).await.unwrap();
+        let purged =
+            |metrics: &openraft::RaftMetrics<_, _>| metrics.purged.is_some_and(|id| id.index == 30);
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(purged, "the cut")
+            .await
+            .unwrap();
+    }
+    let known = fixture.stores[at].last_applied().unwrap().unwrap().index;
+    assert!(known < 30);
+
+    let settings = fixture.settings[at].clone();
+    let address = &fixture.peers[&away].addr;
+    let serving = |listener| {
+        tokio::spawn(serve(
+            listener,
+            fixture.settings[at].clone(),
+            fixture.rafts[at].clone(),
+            fixture.stores[at].clone(),
+        ))
+    };
+    let task = serving(TcpListener::bind(address).await.unwrap());
+    fixture.rafts[at]
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(44), "the snapshot and what follows")
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    assert!(fixture.stores[at].lookup("meanwhile-0").unwrap().is_some());
+
+    let into = fixture.dir.path().join("copy");
+    let refused = fetch(&settings, leader, true, &into).await;
+    assert!(
+        matches!(&refused, Err(FetchError::Refused { code, .. }) if code == "voter_still_running"),
+        "{refused:?}"
+    );
+    task.abort();
+    let _ = task.await;
+    let refused = fetch(&settings, other, true, &into).await;
+    assert!(
+        matches!(refused, Err(FetchError::Refused { leader: Some(id), .. }) if id == leader),
+        "{refused:?}"
+    );
+    fetch(&settings, leader, true, &into).await.unwrap();
+    assert!(
+        into.join(GRAPHS).join("state").is_file() && into.join(CONSENSUS).join("CURRENT").is_file()
+    );
+    // Without the other voter nobody confirms the leader, which may be an old one.
+    fixture.tasks[other as usize - 1].abort();
+    let refused = fetch(&settings, leader, true, &into).await;
+    assert!(
+        matches!(&refused, Err(FetchError::Refused { code, .. }) if code == "not_a_confirmed_leader"),
+        "{refused:?}"
+    );
+    fixture.shutdown().await;
+}
+
+/// Also when only the two of them are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voter_a_leader_names_takes_over() {
+    let fixture = Fixture::new(false).await;
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let old = fixture.write("first", 3).await;
+    let next = (1..=3).rev().find(|id| *id != old).unwrap();
+    let third = 6 - old - next;
+    let refused = request(
+        &fixture.settings[third as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(refused, Ok(RpcResponse::Rejected { .. })));
+    fixture.tasks[third as usize - 1].abort();
+    fixture.rafts[third as usize - 1].shutdown().await.unwrap();
+    let raft = &fixture.rafts[old as usize - 1];
+    raft.runtime_config().heartbeat(false);
+    let asked = request(
+        &fixture.settings[old as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(asked, Ok(RpcResponse::Accepted)), "{asked:?}");
+    let began = std::time::Instant::now();
+    raft.wait(Some(Duration::from_secs(4)))
+        .metrics(
+            |metrics| metrics.current_leader == Some(next),
+            "the next leader",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    println!("took over in {:?}", began.elapsed());
 }

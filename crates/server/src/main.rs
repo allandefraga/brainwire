@@ -251,6 +251,16 @@ enum ClusterCommands {
     Provision {
         #[arg(long)]
         config: PathBuf,
+        /// Data directory of a stopped standalone server: the voter starts with its graphs.
+        /// Give every voter the same one, then `init` with the schema file this names.
+        #[arg(long)]
+        from: Option<PathBuf>,
+    },
+    /// Rebuild this voter, which lost its disk, from the leader. Its data directory is empty,
+    /// it does not run, and both other voters do.
+    Replace {
+        #[arg(long)]
+        config: PathBuf,
     },
     /// Audit committed graphs offline after stopping every replica.
     Audit {
@@ -857,9 +867,16 @@ fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
     let config = cluster::ClusterConfig::load(path)?;
     if let ClusterCommands::Provision {
         config: server_config,
+        from,
     } = &command
     {
-        return cluster::provision(&config, server_config);
+        return cluster::provision(&config, server_config, from.as_deref());
+    }
+    if let ClusterCommands::Replace {
+        config: server_config,
+    } = &command
+    {
+        return cluster::replace(&config, server_config);
     }
     if let ClusterCommands::Audit {
         config: server_config,
@@ -875,7 +892,9 @@ fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
     }
     let response = match command {
         ClusterCommands::Inspect | ClusterCommands::Probe { .. } => unreachable!(),
-        ClusterCommands::Audit { .. } | ClusterCommands::Provision { .. } => unreachable!(),
+        ClusterCommands::Audit { .. }
+        | ClusterCommands::Provision { .. }
+        | ClusterCommands::Replace { .. } => unreachable!(),
         ClusterCommands::Status => cluster::control(&config, RpcRequest::Status)?,
         ClusterCommands::Request { id } => {
             cluster::control(&config, RpcRequest::Lookup { request_id: id })?
