@@ -69,9 +69,9 @@ connection; the refused request itself was not executed.
 
 What the drain does **not** do: it does not interrupt a running query before the
 grace is over (`server.query_timeout_ms` still applies), a call that does not look
-at its cancellation, such as a long storage operation, can outlast the bound, it
-does not hand leadership over in a quorum cluster, and it is not a
-continued-availability or failover mechanism. A client that loses its
+at its cancellation, such as a long storage operation, can outlast the bound, and it
+is not a continued-availability or failover mechanism for one server. The leader of a
+[quorum cluster](quorum-replication.md) hands over before its drain begins. A client that loses its
 connection before an acknowledgement must still treat the outcome as unknown.
 
 ## Executable qualification

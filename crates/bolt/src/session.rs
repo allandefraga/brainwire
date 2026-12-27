@@ -2339,6 +2339,53 @@ mod tests {
     }
 
     #[test]
+    fn route_names_the_leader_of_a_group_and_every_member() {
+        struct Member;
+        impl QueryEngine for Member {
+            fn route(&mut self, _: Option<&str>) -> Result<Route, EngineError> {
+                let routers = vec!["a:1".into(), "b:1".into()];
+                Ok(Route {
+                    db: "sales".into(),
+                    group: Some(("b:1".into(), routers)),
+                })
+            }
+            fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+                unreachable!()
+            }
+            fn commit(&mut self) -> Result<Option<String>, EngineError> {
+                unreachable!()
+            }
+            fn abort(&mut self) -> Result<(), EngineError> {
+                Ok(())
+            }
+            fn run(
+                &mut self,
+                _: Option<&str>,
+                _: &str,
+                _: &PackValue,
+            ) -> Result<QueryResult, EngineError> {
+                unreachable!()
+            }
+        }
+        let answer = format!("{:?}", ready(Member).handle(route(Some("a:1"), None))[0]);
+        let shown = |role: &str, addresses: &[&str]| {
+            let addresses = addresses.iter().map(|a| PackValue::String((*a).into()));
+            let entry = PackValue::Map(vec![
+                ("addresses".into(), PackValue::List(addresses.collect())),
+                ("role".into(), PackValue::String(role.into())),
+            ]);
+            format!("{entry:?}")
+        };
+        for entry in [
+            shown("WRITE", &["b:1"]),
+            shown("READ", &["b:1"]),
+            shown("ROUTE", &["a:1", "b:1"]),
+        ] {
+            assert!(answer.contains(&entry), "{answer}");
+        }
+    }
+
+    #[test]
     fn hello_says_the_address_and_route_repeats_it() {
         let mut s = Session::new(StubEngine, AuthMode::AllowAll);
         s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));

@@ -2,6 +2,8 @@
 //! log no longer has. A voter fetches the files itself, the leader only tells it to; so one
 //! transfer serves a voter that fell behind and one that lost its disk.
 
+#![allow(clippy::result_large_err)] // The size of the storage error is that of OpenRaft.
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,7 +92,8 @@ pub async fn compact(raft: Raft, storage: Storage) {
 
 /// The snapshot this voter fetches because its leader told it to. One at a time.
 #[derive(Clone, Default)]
-pub(crate) struct Pull(Arc<Mutex<Option<JoinHandle<Result<(), String>>>>>);
+pub(crate) struct Pull(Arc<Mutex<Option<Installation>>>);
+type Installation = JoinHandle<Result<(), String>>;
 
 impl Pull {
     /// Starts it, or says how far it is.

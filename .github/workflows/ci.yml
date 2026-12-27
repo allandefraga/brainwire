@@ -256,7 +256,7 @@ jobs:
         timeout-minutes: 10
         run: >-
           python crates/server/tests/quorum_replication.py
-          --binary target/debug/brainwire --rows 20
+          --binary target/debug/brainwire --rows 20 --chaos 1
 
       - name: Verify populated volume upgrade from previous release
         shell: bash

@@ -1170,6 +1170,39 @@ mod config_tests {
     }
 
     #[test]
+    fn bolt_addresses_are_for_all_voters_or_none() {
+        let load = |named: [&str; 3]| {
+            let peers = (1..).zip(named).map(|(id, bolt)| super::Peer {
+                id,
+                address: format!("127.0.0.1:1900{id}"),
+                bolt_address: Some(bolt.to_owned()).filter(|bolt| !bolt.is_empty()),
+            });
+            ClusterConfig {
+                node_id: 1,
+                cluster_id: "test".into(),
+                listen: "127.0.0.1:19001".into(),
+                peers: peers.collect(),
+                token_file: "unused".into(),
+                tls: None,
+                max_log_bytes: 1 << 20,
+            }
+            .bolt_addresses()
+        };
+        assert!(load(["", "", ""]).unwrap().is_empty());
+        assert_eq!(load(["a:1", "b:1", "[::1]:1"]).unwrap()[&2], "b:1");
+        for wrong in [
+            ["a:1", "b:1", ""],
+            ["a:1", "a:1", "c:1"],
+            ["a:1", "b:1", "c"],
+            ["a:1", "b:1", ":1"],
+            ["a:1", "b:1", "c:0"],
+            ["a:1", "b:1", "bolt://c:1"],
+        ] {
+            assert!(load(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
     fn static_peer_listener_requires_a_fixed_nonzero_port() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cluster.toml");
