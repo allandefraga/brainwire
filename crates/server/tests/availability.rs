@@ -88,6 +88,11 @@ impl Member {
     }
 }
 
+/// A new ext4 volume is not quite empty.
+fn new_volume(member: &Member) {
+    std::fs::create_dir_all(member.dir.join("data/lost+found")).unwrap();
+}
+
 fn next(status: &Value) -> String {
     let problems = status["problems"].as_array().unwrap().iter();
     let steps = problems.map(|problem| problem["next"].as_str().unwrap());
@@ -114,8 +119,9 @@ fn three_voters_run_and_are_managed_with_variables_alone() {
         voter.set("QUORUM_NODE_ID", &format!("brainwire-{ordinal}"));
         voter.set("QUORUM_HEARTBEAT_MS", "150");
         voter.set("QUORUM_ELECTION_TIMEOUT_MS", "700");
-        let (well, said, _) = voter.run("cluster", &["provision"], None);
-        assert!(well && said.contains("provisioned"), "{said}");
+        new_volume(voter);
+        let (well, said, errors) = voter.run("cluster", &["provision"], None);
+        assert!(well && said.contains("provisioned"), "{said}{errors}");
     }
     let (well, before) = voters[0].status(None);
     assert!(!well && before["health"] == "down", "{before:#}");
@@ -167,6 +173,7 @@ fn three_voters_run_and_are_managed_with_variables_alone() {
     let lost = other;
     servers[lost] = None;
     std::fs::remove_dir_all(voters[lost].dir.join("data")).unwrap();
+    new_volume(&voters[lost]);
     let (_, status) = voters[lost].status(None);
     assert!(
         next(&status).contains("brainwire cluster replace"),
@@ -185,6 +192,23 @@ fn three_voters_run_and_are_managed_with_variables_alone() {
     let (well, status) = voters[last].status(servers[last].as_ref());
     assert!(!well && status["health"] == "down", "{status:#}");
     assert!(next(&status).contains("start one more"), "{status:#}");
+
+    // Back to one server: the graph's directory of a stopped voter, moved to a new one.
+    drop(servers);
+    let single = root.path().join("single");
+    std::fs::create_dir_all(single.join("data")).unwrap();
+    std::fs::copy(
+        voters[0].dir.join("policy.json"),
+        single.join("policy.json"),
+    )
+    .unwrap();
+    let graph = voters[last].dir.join("data/tickets");
+    std::fs::rename(graph, single.join("data/tickets")).unwrap();
+    let server = start(&single, &[]);
+    assert_eq!(write(&server, "t2"), "ok");
+    let mut bolt = Bolt::connect(&server, "admin", ADMIN);
+    let answers = bolt.run_with("MATCH (t:Ticket) RETURN count(t)", map(&[]), "tickets");
+    assert!(format!("{answers:?}").contains("[Int(2)]"), "{answers:?}");
 }
 
 #[test]

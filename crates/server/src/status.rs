@@ -17,7 +17,7 @@ use crate::standby::{self, Role};
 #[serde(rename_all = "lowercase")]
 enum Health {
     Healthy,
-    /// It serves, and something needs a hand before the next fault.
+    /// Something needs a hand before the next fault.
     Degraded,
     Down,
 }
@@ -89,7 +89,7 @@ impl Report {
         let mut out = String::new();
         let health = match self.health {
             Health::Healthy => "healthy",
-            Health::Degraded => "degraded: it serves, and needs a hand",
+            Health::Degraded => "degraded: needs a hand before the next fault",
             Health::Down => "down",
         };
         let leader = self.leader.as_deref().unwrap_or("not known");

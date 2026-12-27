@@ -286,10 +286,9 @@ impl ClusterConfig {
                 );
             }
         } else {
-            if std::fs::read_dir(root)
+            if !held(root)
                 .map_err(|_| "cannot inspect cluster data directory")?
-                .next()
-                .is_some()
+                .is_empty()
             {
                 return Err("new cluster requires an empty independent data directory; existing stores are not adopted".into());
             }
@@ -1030,6 +1029,13 @@ fn seed(config: &Config, from: &Path) -> Result<(), String> {
     application::durable_json(&root.join(application::SEEDS), &seeds)
 }
 
+/// What a data directory holds, without the directory that a new ext4 volume comes with.
+fn held(root: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    let mut held = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
+    held.retain(|entry| entry.file_name() != "lost+found");
+    Ok(held)
+}
+
 /// Makes this voter a copy of the leader, in place of the one that lost its disk. The identity
 /// is written last: until then `serve` refuses the directory, so nothing votes before it holds
 /// everything the lost voter could have promised (see `snapshot::refuse`).
@@ -1039,8 +1045,7 @@ pub(crate) fn replace(cluster: &ClusterConfig, config: &Config) -> Result<(), St
     let io = |e: std::io::Error| format!("cannot prepare {}: {e}", root.display());
     std::fs::create_dir_all(root).map_err(io)?;
     let started = root.join(REPLACING);
-    let left = std::fs::read_dir(root).map_err(io)?;
-    let left = left.collect::<Result<Vec<_>, _>>().map_err(io)?;
+    let left = held(root).map_err(io)?;
     if !left.is_empty() && (!started.is_file() || root.join(IDENTITY).exists()) {
         return Err(
             "replacing a voter requires an empty data directory; this one holds data".into(),
@@ -1134,10 +1139,9 @@ pub(crate) fn provision(
     cluster.transport()?;
     let root = &config.server.data_dir;
     if root.exists()
-        && std::fs::read_dir(root)
+        && !held(root)
             .map_err(|_| "cannot inspect new member directory")?
-            .next()
-            .is_some()
+            .is_empty()
     {
         return Err("one-time provisioning requires an empty directory; never re-provision a lost voter under its previous ID, use `cluster replace`".into());
     }
