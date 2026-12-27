@@ -578,6 +578,40 @@ mod tests {
         assert!(applied_state(&db).unwrap().is_none());
     }
     #[test]
+    fn an_index_too_large_for_one_commit_is_refused_and_nothing_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        let mapping = |indexed: &str| -> GraphMapping {
+            serde_json::from_str(&format!(
+                r#"{{"version":"1","nodes":[{{"label":"Page","properties":["title"],"indexed_fields":[{indexed}]}}]}}"#
+            ))
+            .unwrap()
+        };
+        let catalog = db.apply_replica_ontology(&mapping("")).unwrap();
+        let mut txn = db.begin();
+        for i in 0..=crate::graph::MAX_ATOMIC_BACKFILL_KEYS {
+            let title = std::collections::BTreeMap::from([(
+                "title".to_owned(),
+                brainwire_core::value::Value::Int(i as i64),
+            )]);
+            crate::graph::merge_node(&mut txn, &catalog, "Page", &i.to_string(), &title).unwrap();
+        }
+        txn.commit().unwrap();
+        let wider = mapping("\"title\"");
+        let recorded = |_: &[u8]| panic!("recorded a change that is refused");
+        for refused in [
+            check_ontology(&db, &wider),
+            apply_ontology(&db, &wider, [1; 32], recorded).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&refused, Err(ApplyError::Refused(why)) if why.contains("100000 entries")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(applied_state(&db).unwrap(), None);
+        assert_eq!(db.catalog().unwrap(), Some(catalog));
+    }
+    #[test]
     fn actual_failed_commit_does_not_persist_data_or_ledger() {
         let directory = tempfile::tempdir().unwrap();
         let resources = Resources::new(StoreConfig::for_tests());

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use brainwire_core::schema::{Catalog, GraphMapping};
 use brainwire_replication::{Application, Command, Reply};
@@ -378,15 +378,17 @@ impl Application for GraphApplication {
                 drop(graphs);
                 let database = self.databases.get(graph).filter(|_| known);
                 let database = database.ok_or_else(|| format!("no graph {graph:?}"))?;
-                let started = Instant::now();
-                replicated_apply::check_ontology(&database, &mapping).map_err(|e| e.to_string())?;
-                if started.elapsed() > LONGEST_CHANGE {
-                    return Err(format!(
+                let (answer, answered) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = answer.send(replicated_apply::check_ontology(&database, &mapping));
+                });
+                return match answered.recv_timeout(LONGEST_CHANGE) {
+                    Ok(checked) => checked.map_err(|e| e.to_string()),
+                    Err(_) => Err(format!(
                         "the new indexes take longer than {LONGEST_CHANGE:?} to build, and all \
                          voters would wait"
-                    ));
-                }
-                return Ok(());
+                    )),
+                };
             }
         };
         let graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
