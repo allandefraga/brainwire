@@ -75,6 +75,7 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | Monitoring | [Metrics for Prometheus](metrics.md) · [Audit and slow-statement log](audit-log.md) |
 | Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) · [WAL, memory and disk, with a crash test](durability.md) |
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
+| Choose between one server, a copy in a bucket, a standby and three voters | [How available the database is](availability.md) |
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |
 | Experimental second server, promoted by hand | [Standby](standby.md) |

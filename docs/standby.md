@@ -25,11 +25,17 @@ flowchart LR
 The standby asks for everything; the primary only answers. No commit waits for the standby, and a
 standby that is slow, hung or gone costs the primary nothing but the log files it keeps for it.
 
+To choose between this and another setup, read [how available the database is](availability.md).
+
 ## Set it up
 
 You need two machines with the same release, a certificate for each signed by an authority of your
 own (each names its host, for server and client use), and one shared token of 32 to 256 characters
 in a file with mode 0400, 0600, 0440 or 0640.
+
+The settings are [variables](availability.md#turn-it-on), and only `BRAINWIRE_STANDBY_ROLE` and
+`BRAINWIRE_STANDBY_PEER` differ between the two machines. Then no command below needs
+`--standby-config`. They can also stay in a file for each role, as in the rest of this page.
 
 `primary.toml` on the first machine:
 
@@ -76,10 +82,37 @@ standby: whoever reaches it still needs the token **and** a trusted certificate.
 
 The primary calls `peer`, too: every 5 seconds, and once before it opens its graphs. Only a
 promoted server answers there ([the fence](#the-fence)). So write down now, on each machine, the
-other role's file as well: the same names and secrets, with `listen` on the primary's.
+other role's file as well: the same names and secrets, with `listen` on the primary's. With
+variables only the role changes, since a standby may have a `listen` and does not open it.
+
+### Two containers
+
+[`compose.standby.yaml`](../deploy/compose.standby.yaml) starts a primary and its standby on one
+computer, for a trial. [`quorum_files.sh`](../deploy/quorum_files.sh) writes an `.env` file,
+certificates that end after 30 days and the login tokens; it needs `openssl` and Python.
+
+```sh
+sh deploy/quorum_files.sh ./pair-files tickets server1 server2
+pair() { docker compose --env-file pair-files/.env -f deploy/compose.standby.yaml "$@"; }
+pair up -d --build
+pair exec server2 brainwire status
+```
+
+The login is in `pair-files/auth/writer.json`, and the primary answers on port 17691 of the host. To
+make the other one the primary:
+
+```sh
+pair stop server1 && pair stop server2
+pair run --rm --no-deps server2 standby promote
+printf 'SERVER1_ROLE=standby\nSERVER2_ROLE=primary\n' >> pair-files/.env
+pair up -d --no-deps server2                       # answers on port 17692
+```
+
+`server1` comes back as the standby once its volume is empty.
 
 ## Watch it
 
+`brainwire status` says whether the pair is healthy and what to do next. In more detail,
 `brainwire standby status` on the standby's machine, with the same configuration, says what the
 running server last wrote. It fails when the server is not running or not connected; `--json` is
 for scripts.
@@ -233,7 +266,7 @@ clients keep their connections.
 - Configuration, logins, credentials of virtual graphs and checkpoints
   [are not copied](#what-must-already-be-on-the-standbys-machine).
 - One primary has one standby.
-- It does not work with `--cluster-config` or the request ledger.
+- It does not work with three voters or the request ledger.
 - One commit of more than 256 MiB does not go over the link; its graph is copied whole again.
 - A whole copy needs room for a second copy of that graph on the standby, for a moment.
 

@@ -148,6 +148,7 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml down
 | See a complete example | [Company graph](examples/company_brain/README.md) · [Obsidian vault](examples/obsidian/README.md) |
 | Look around in a terminal | [Terminal workspace](docs/connected-status.md) |
 | Run it for real | [Protected deployment](docs/protected-containers.md) · [Operator checklist](docs/beta-operator-checklist.md) |
+| Keep a copy, or go on when a machine is lost | [How available the database is](docs/availability.md) |
 | Know how it works inside | [Architecture](docs/architecture.md) |
 
 Everything else is in the [guide index](docs/README.md).
