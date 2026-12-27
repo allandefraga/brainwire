@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Backups can go to Google Cloud Storage and Azure Blob Storage, not only S3.** The same helper,
+  commands and bucket layout, chosen by the URL: `s3://`, `gs://` or `az://`. Each store has
+  create-only writes, a compare-and-swap lock and checksums, and existing S3 backups still
+  restore. A new `--lock-timeout` takes over the lock of a run that died sooner than an hour, for
+  copies every few minutes. Tested against MinIO, and against the fake-gcs-server and Azurite
+  emulators; not against the cloud services themselves. See
+  [object storage backup](docs/object-storage-backup.md).
 - **Experimental quorum replication goes on by itself in more cases.** The log is cut and no longer
   stops writes at `max_log_bytes`; a voter that fell behind it copies the leader. With the new
   optional `bolt_address` of each peer, every voter routes `neo4j://` drivers to the leader, and
