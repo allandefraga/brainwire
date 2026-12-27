@@ -535,7 +535,7 @@ pub(super) fn serve(
                 }
                 let params = admission
                     .admit(deadline, None)
-                    .and_then(|()| params_from_pack(&params));
+                    .and_then(|()| params_from_pack(params));
                 let (started, interrupting) = match params {
                     Err(e) => (Err(e), None),
                     Ok(params) => results.start(receiver, databases, deadline, &query, &params),

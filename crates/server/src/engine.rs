@@ -883,7 +883,7 @@ fn worker(
                             }
                             let params = admission
                                 .admit(deadline, ran_query.then_some(&transaction))
-                                .and_then(|()| params_from_pack(&params));
+                                .and_then(|()| params_from_pack(params));
                             let output = match params {
                                 Err(error) => Err(error),
                                 Ok(params) => {
@@ -1675,41 +1675,40 @@ fn type_error(message: impl Into<String>) -> EngineError {
     error("Neo.ClientError.Statement.TypeError", message)
 }
 
-fn params_from_pack(value: &PackValue) -> Result<BTreeMap<String, Value>, EngineError> {
+/// Takes the message instead of copying it: a parameter can be a batch of thousands of rows.
+fn params_from_pack(value: PackValue) -> Result<BTreeMap<String, Value>, EngineError> {
     let PackValue::Map(entries) = value else {
         return Err(type_error("parameters must be a map"));
     };
     entries
-        .iter()
-        .map(|(key, value)| value_from_pack(value, 0).map(|value| (key.clone(), value)))
+        .into_iter()
+        .map(|(key, value)| value_from_pack(value, 0).map(|value| (key, value)))
         .collect()
 }
 
-fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError> {
+fn value_from_pack(value: PackValue, depth: usize) -> Result<Value, EngineError> {
     if depth > MAX_DEPTH {
         return Err(type_error("a parameter is nested too deep"));
     }
     Ok(match value {
         PackValue::Null => Value::Null,
-        PackValue::Bool(v) => Value::Bool(*v),
-        PackValue::Int(v) => Value::Int(*v),
-        PackValue::Float(v) => Value::Float(*v),
-        PackValue::String(v) => Value::Str(v.clone()),
+        PackValue::Bool(v) => Value::Bool(v),
+        PackValue::Int(v) => Value::Int(v),
+        PackValue::Float(v) => Value::Float(v),
+        PackValue::String(v) => Value::Str(v),
         PackValue::List(items) => Value::List(
             items
-                .iter()
+                .into_iter()
                 .map(|item| value_from_pack(item, depth + 1))
                 .collect::<Result<_, _>>()?,
         ),
         PackValue::Map(entries) => Value::Map(
             entries
-                .iter()
-                .map(|(key, item)| {
-                    value_from_pack(item, depth + 1).map(|value| (key.clone(), value))
-                })
+                .into_iter()
+                .map(|(key, item)| value_from_pack(item, depth + 1).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?,
         ),
-        PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(*tag, fields) {
+        PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(tag, &fields) {
             Some(value) => Value::Temporal(value.map_err(type_error)?),
             None if matches!(tag, 0x58 | 0x59) => {
                 return Err(type_error(
@@ -1718,7 +1717,7 @@ fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError
             }
             None => return Err(type_error("unsupported parameter value type")),
         },
-        PackValue::Bytes(v) => Value::Bytes(v.clone()),
+        PackValue::Bytes(v) => Value::Bytes(v),
     })
 }
 
@@ -2364,7 +2363,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let values = params_from_pack(&input).unwrap();
+        let values = params_from_pack(input).unwrap();
         assert_eq!(values["x"], Value::Int(2));
         assert_eq!(
             values["doc"],
@@ -2376,7 +2375,7 @@ mod tests {
                 Value::Map(BTreeMap::from([("k".into(), Value::Int(-3))])),
             ])
         );
-        assert!(params_from_pack(&PackValue::List(vec![])).is_err());
+        assert!(params_from_pack(PackValue::List(vec![])).is_err());
     }
 
     #[test]

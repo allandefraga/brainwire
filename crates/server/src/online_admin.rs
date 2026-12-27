@@ -10,6 +10,7 @@ use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, QueryResult};
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{Clause, Expr};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::databases::Databases;
@@ -41,10 +42,14 @@ fn argument(message: impl Into<String>) -> EngineError {
 }
 
 /// A literal, a parameter, or a map or list of them.
-fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineError> {
+/// Borrowed when it is one of the first two: a parameter can be a batch of rows.
+fn value<'a>(
+    e: &'a Expr,
+    params: &'a BTreeMap<String, Value>,
+) -> Result<Cow<'a, Value>, EngineError> {
     match e {
-        Expr::Literal(v) => Ok(v.clone()),
-        Expr::Param(p) => params.get(p).cloned().ok_or_else(|| {
+        Expr::Literal(v) => Ok(Cow::Borrowed(v)),
+        Expr::Param(p) => params.get(p).map(Cow::Borrowed).ok_or_else(|| {
             error(
                 "Neo.ClientError.Statement.ParameterMissing",
                 format!("parameter ${p} is missing"),
@@ -52,14 +57,14 @@ fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineErro
         }),
         Expr::Map(items) => items
             .iter()
-            .map(|(k, e)| Ok((k.clone(), value(e, params)?)))
+            .map(|(k, e)| Ok((k.clone(), value(e, params)?.into_owned())))
             .collect::<Result<_, _>>()
-            .map(Value::Map),
+            .map(|m| Cow::Owned(Value::Map(m))),
         Expr::List(items) => items
             .iter()
-            .map(|e| value(e, params))
+            .map(|e| value(e, params).map(Cow::into_owned))
             .collect::<Result<_, _>>()
-            .map(Value::List),
+            .map(|l| Cow::Owned(Value::List(l))),
         _ => Err(argument(
             "administrative procedures take literals and parameters only",
         )),
@@ -219,7 +224,7 @@ fn run(
             format!("{name} cannot be part of a UNION"),
         ));
     }
-    let args: Vec<Value> = args
+    let args: Vec<Cow<Value>> = args
         .iter()
         .map(|a| value(a, params))
         .collect::<Result<_, _>>()?;
@@ -259,7 +264,7 @@ fn run(
             let vgraph = text(&args[0], "name")?;
             let mapping = text(&args[1], "mapping (a JSON string)")?;
             let mut replace = false;
-            match args.get(2) {
+            match args.get(2).map(|v| &**v) {
                 None | Some(Value::Null) => {}
                 Some(Value::Map(options)) => {
                     for (k, v) in options {

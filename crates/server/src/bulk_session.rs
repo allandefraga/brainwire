@@ -21,6 +21,7 @@
 //! The session mutex is held neither while merging nor while draining: a session being published answers
 //! `nodes`, `edges` and `abort` with an immediate error.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -404,7 +405,7 @@ fn names(v: &Value, what: &str) -> Result<Vec<String>, Refusal> {
 
 fn arity(
     name: &str,
-    args: &[Value],
+    args: &[Cow<Value>],
     range: std::ops::RangeInclusive<usize>,
 ) -> Result<(), Refusal> {
     if range.contains(&args.len()) {
@@ -520,7 +521,7 @@ fn acl(m: &BTreeMap<String, Value>) -> Result<Option<NodeAcl>, Refusal> {
 /// caller is an admin and evaluated the arguments.
 pub(crate) fn procedure(
     name: &str,
-    args: &[Value],
+    args: &[Cow<Value>],
     databases: &Databases,
     graph: &str,
 ) -> Result<Vec<Vec<PackValue>>, Refusal> {
@@ -532,7 +533,7 @@ pub(crate) fn procedure(
             let rels = names(&args[1], "rels")?;
             let default =
                 || default_budget(crate::process_memory::installed().map(|memory| memory.limit()));
-            let budget = match args.get(2) {
+            let budget = match args.get(2).map(|v| &**v) {
                 None | Some(Value::Null) => default(),
                 Some(Value::Int(n)) if *n <= 0 => default(),
                 Some(Value::Int(n)) if *n > MAX_BUDGET => {
@@ -590,7 +591,7 @@ pub(crate) fn procedure(
             arity(name, args, 3..=3)?;
             let session = sessions.find(&text(&args[0], "session")?, graph)?;
             let label = text(&args[1], "label")?;
-            let Value::List(rows) = &args[2] else {
+            let Value::List(rows) = &*args[2] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
             let reader = session.reader()?;
@@ -621,7 +622,7 @@ pub(crate) fn procedure(
             let rel = text(&args[1], "rel")?;
             let src_label = text(&args[2], "srcLabel")?;
             let dst_label = text(&args[3], "dstLabel")?;
-            let Value::List(rows) = &args[4] else {
+            let Value::List(rows) = &*args[4] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
             let reader = session.reader()?;
