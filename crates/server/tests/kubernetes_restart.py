@@ -202,6 +202,23 @@ def run(kind_binary, image, rows, node_image):
                     verify(uri)
                 recoveries.append({"action": action, "podUid": pod["metadata"]["uid"], "restartCount": pod["status"]["containerStatuses"][0]["restartCount"]})
                 print(f"verified {action}, same retained PVC", flush=True)
+            def cache_mib():
+                found = re.search(r" cache=(\d+) MiB", kube("logs", "pod/brainwire-0"))
+                assert found, "the server no longer says its cache size when it starts"
+                return int(found.group(1))
+            # Growing is one number: the cache follows the memory of the Pod.
+            before = cache_mib()
+            old_uid = kube("get", "pod/brainwire-0", "-o", "jsonpath={.metadata.uid}")
+            kube("set", "resources", "statefulset/brainwire", "--limits=cpu=2,memory=3Gi")
+            kube("rollout", "status", "statefulset/brainwire", "--timeout=180s", timeout=200)
+            ready()
+            assert kube("get", "pod/brainwire-0", "-o", "jsonpath={.metadata.uid}") != old_uid
+            assert kube("get", "pvc/data-brainwire-0", "-o", "jsonpath={.metadata.uid}") == pvc_uid
+            grown = cache_mib()
+            assert grown * 2 == before * 3, f"2 GiB gave {before} MiB of cache, 3 GiB gave {grown}"
+            with endpoint() as uri:
+                verify(uri)
+            print(f"verified growth 2 to 3 GiB, cache {before} to {grown} MiB, same retained PVC", flush=True)
             stop()
             audit = json.loads(offline_job("audit", ["db", "check", "default", "--json"]))
             assert audit["status"] == "ok"

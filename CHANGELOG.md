@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A server of the examples grows with its container.** `deploy/compose.yaml`, the Swarm file and
+  the Kubernetes manifests pinned the cache and the query memory, so a larger container did not
+  make them larger. They now follow its memory, and `BRAINWIRE_CONTAINER_MEMORY` sets it for
+  Compose. With the 2 GiB of the examples the cache goes from 256 to 512 MiB. See
+  [give it more memory](docs/orchestrators.md#give-it-more-memory-cpu-or-disk).
 - **Experimental: a standby server.** `serve --standby-config` keeps a copy of every stored graph on
   a second server, over mutual TLS and a shared token, a moment behind the primary. The standby
   compares the content of both sides all the time, and `brainwire standby status` and the metrics

@@ -56,16 +56,11 @@ spec:
             # left and close the graphs.
             - name: BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS
               value: "40000"
-            - name: BRAINWIRE_MEMORY_CACHE
-              value: 256MiB
-            - name: BRAINWIRE_MEMORY_MEMTABLES
-              value: 32MiB
-            - name: BRAINWIRE_MEMORY_QUERY
-              value: 256MiB
           resources:
             requests:
               cpu: 250m
               memory: 512Mi
+            # Cache, query memory and write buffers follow the memory limit: change it to grow.
             limits:
               cpu: "2"
               memory: 2Gi

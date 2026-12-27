@@ -7,9 +7,6 @@ services:
       BRAINWIRE_SERVER_LISTEN: 0.0.0.0:7687
       # Inside stop_grace_period, with room to cancel what is left and close the graphs.
       BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS: "40000"
-      BRAINWIRE_MEMORY_CACHE: 256MiB
-      BRAINWIRE_MEMORY_MEMTABLES: 32MiB
-      BRAINWIRE_MEMORY_QUERY: 256MiB
     volumes:
       - brainwire-data:/data
     networks:
@@ -39,7 +36,7 @@ services:
         condition: any
         delay: 10s
       resources:
-        limits:
+        limits:  # cache, query memory and write buffers follow it
           memory: 2G
           cpus: "2"
         reservations:

@@ -43,12 +43,10 @@ services:
       BRAINWIRE_SERVER_LISTEN: 0.0.0.0:7687
       # Inside stop_grace_period, with room to cancel what is left and close the graphs.
       BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS: "40000"
-      BRAINWIRE_MEMORY_CACHE: 256MiB
-      BRAINWIRE_MEMORY_MEMTABLES: 32MiB
-      BRAINWIRE_MEMORY_QUERY: 256MiB
     volumes:
       - brainwire-demo-data:/data
-    mem_limit: 2g
+    # Cache, query memory and write buffers follow this number: change it to grow.
+    mem_limit: ${BRAINWIRE_CONTAINER_MEMORY:-2g}
     stop_grace_period: 60s
     healthcheck:
       test: ["CMD", "brainwire", "probe", "--mode", "ready", "--timeout-ms", "500"]

@@ -112,6 +112,47 @@ rm -- "$BRAINWIRE_KUBECONFIG"
 rmdir -- "$BRAINWIRE_KUBE_DIR"
 ```
 
+### Give it more memory, CPU or disk
+
+One number grows a server: the memory of its container. The block cache, the query memory and
+the write buffers are shares of it ([memory defaults](memory-defaults.md)), so do not pin them.
+The data stays on its volume; the server restarts once, and clients that retry do not notice more
+than a pause.
+
+```mermaid
+flowchart LR
+  A["Container of 2 GiB<br/>cache 512 MiB"] -->|"stop, same volume, start"| B["Container of 8 GiB<br/>cache 2 GiB"]
+  V[("Volume<br/>graph files")] --- A
+  V --- B
+```
+
+Docker Compose:
+
+```sh
+BRAINWIRE_CONTAINER_MEMORY=8g docker compose -f deploy/compose.yaml -f deploy/compose.auth.yaml up --detach --wait
+```
+
+Kubernetes, in the shell of the quickstart above. The request is what the node reserves: raise it
+with the limit, or the Pod is the first to go when the node runs out of memory.
+
+```sh
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo set resources statefulset/brainwire \
+  --requests=cpu=2,memory=8Gi --limits=cpu=4,memory=8Gi
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo rollout status statefulset/brainwire --timeout=900s
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo logs brainwire-0 | grep "cache="
+```
+
+Put the same numbers in your overlay, or the next `apply` takes them back. For more disk, edit the
+claim and not the StatefulSet, whose volume template cannot change. The storage class must say
+`allowVolumeExpansion: true`; the one of kind does not:
+
+```sh
+kubectl patch pvc data-brainwire-0 --patch '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'
+```
+
+More replicas do not make it grow: each one would be another database. For a copy to take over,
+see [standby](standby.md).
+
 ### Existing isolated cluster
 
 Render locally without contacting a cluster. The base manifest is a building
