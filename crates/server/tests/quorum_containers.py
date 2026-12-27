@@ -1,8 +1,9 @@
 """Three voters in containers, from deploy/quorum_files.sh and deploy/compose.quorum.yaml.
 
-Under a writer that never stops: an ontology change, the leader's container killed, a volume lost
-and its voter replaced, and all three containers recreated one at a time with a new configuration.
-No acknowledged write may be lost or applied twice, and the digests of the voters must agree.
+Every setting comes from variables: there is no configuration file. Under a writer that never
+stops: an ontology change, the leader's container killed, a volume lost and its voter replaced, and
+all three containers recreated one at a time with a new setting. No acknowledged write may be lost
+or applied twice, and the digests of the voters must agree.
 Makes and removes one compose project; needs Docker, openssl and the image of `--image`.
 """
 import argparse
@@ -15,8 +16,6 @@ import threading
 import time
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-CLUSTER = ["cluster", "--cluster-config", "/etc/brainwire/cluster.toml"]
-CONFIG = ["--config", "/etc/brainwire/server.toml"]
 VOTERS = (1, 2, 3)
 GRAPH = "tickets"
 NARROW = {"version": "1", "nodes": [{"label": "Ticket", "properties": ["subject"]},
@@ -32,8 +31,7 @@ def run(image, project):
     with tempfile.TemporaryDirectory(prefix="bw-quorum-", dir=os.environ.get("TMPDIR")) as folder:
         files = Path(folder) / "files"
         subprocess.run(["sh", str(REPOSITORY / "deploy/quorum_files.sh"), str(files), GRAPH], check=True, capture_output=True)
-        environment = {**os.environ, "BRAINWIRE_QUORUM_DIR": str(files), "BRAINWIRE_IMAGE": image,
-                       "BRAINWIRE_CONTAINER_MEMORY": "1g"}
+        environment = {**os.environ, "BRAINWIRE_IMAGE": image, "BRAINWIRE_CONTAINER_MEMORY": "1g"}
 
         def docker(*arguments, check=True, timeout=120):
             result = subprocess.run(["docker", *arguments], env=environment, capture_output=True, text=True, timeout=timeout)
@@ -42,14 +40,14 @@ def run(image, project):
             return result
 
         def compose(*arguments, **options):
-            return docker("compose", "-p", project, "-f", str(REPOSITORY / "deploy/compose.quorum.yaml"), *arguments, **options)
+            return docker("compose", "-p", project, "--env-file", str(files / ".env"), "-f", str(REPOSITORY / "deploy/compose.quorum.yaml"), *arguments, **options)
 
         def alone(voter, *arguments):
             """A command on the volume of a voter that does not run."""
-            return compose("run", "--rm", "--no-deps", "-T", f"voter{voter}", *CLUSTER, *arguments).stdout
+            return compose("run", "--rm", "--no-deps", "-T", f"voter{voter}", "cluster", *arguments).stdout
 
         def ask(voter, *arguments, check=True):
-            return compose("exec", "-T", f"voter{voter}", "brainwire", *CLUSTER, *arguments, check=check)
+            return compose("exec", "-T", f"voter{voter}", "brainwire", "cluster", *arguments, check=check)
 
         def status(voter):
             result = ask(voter, "status", check=False)
@@ -128,15 +126,15 @@ def run(image, project):
             compose("rm", "-f", f"voter{lost}")
             docker("volume", "rm", f"{project}_data{lost}")
             began = time.monotonic()
-            assert json.loads(alone(lost, "replace", *CONFIG))["status"] == "replaced"
+            assert json.loads(alone(lost, "replace"))["status"] == "replaced"
             seconds["replace"] = round(time.monotonic() - began, 1)
             compose("up", "-d", "--no-deps", f"voter{lost}")
             rejoined(lost)
 
         def roll():
+            with open(files / ".env", "a") as variables:
+                variables.write("BRAINWIRE_QUORUM_MAX_LOG=256MiB\n")
             for voter in VOTERS:
-                configuration = files / f"voter{voter}/cluster.toml"
-                configuration.write_text("max_log_bytes = 268435456\n" + configuration.read_text())
                 compose("up", "-d", "--no-deps", "--force-recreate", f"voter{voter}")
                 until(lambda: (status(voter) or {}).get("max_log_bytes") == 256 << 20, "the new configuration is not in use")
                 rejoined(voter)
@@ -150,7 +148,7 @@ def run(image, project):
         thread = threading.Thread(target=writer)
         try:
             for voter in VOTERS:
-                alone(voter, "provision", *CONFIG)
+                alone(voter, "provision")
             compose("up", "-d")
             (files / "voter1/schemas.json").write_text(json.dumps({GRAPH: NARROW}))
             until(lambda: status(1), "voter 1 does not answer")
@@ -173,10 +171,13 @@ def run(image, project):
                 rows("MATCH (t:Ticket {subject:'w-1'}) CREATE (:Person {entity_id:'p', name:'n'})-[:OPENED]->(t)")
             for voter in VOTERS:
                 rejoined(voter)
+                said = json.loads(compose("exec", "-T", f"voter{voter}", "brainwire", "status", "--json").stdout)
+                assert said["health"] == "healthy" and len(said["voters"]) == 3, said
+            assert not list(files.rglob("*.toml")), "a configuration file"
             healthy = docker("inspect", "-f", "{{.State.OOMKilled}} {{.RestartCount}}",
                              *(f"{project}-voter{voter}-1" for voter in VOTERS)).stdout.split()
             compose("stop")
-            audits = [json.loads(alone(voter, "audit", *CONFIG))["graphs"][GRAPH] for voter in VOTERS]
+            audits = [json.loads(alone(voter, "audit"))["graphs"][GRAPH] for voter in VOTERS]
             report = {"acknowledged": len(acked), "present": len(present), "counted": counted, "found_by_index": indexed[0][0],
                       "unknown": unknown, "failed": failed, "lost": sorted(set(acked) - present), "seconds": seconds,
                       "longest_write_pause_seconds": pauses, "audits": audits}

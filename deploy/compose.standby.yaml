@@ -1,0 +1,59 @@
+# A primary and its standby for a trial on one machine: see docs/standby.md, "Two containers".
+# All it needs is in the .env file that deploy/quorum_files.sh writes:
+#   docker compose --env-file FILES/.env -f deploy/compose.standby.yaml up -d
+# The files beside it must be readable by UID 10001 in the containers.
+x-environment: &environment
+  BRAINWIRE_AVAILABILITY_MODE: standby
+  BRAINWIRE_AVAILABILITY_CLUSTER_ID: ${BRAINWIRE_AVAILABILITY_CLUSTER_ID:-brainwire}
+  # Only the primary listens.
+  BRAINWIRE_AVAILABILITY_LISTEN: 0.0.0.0:19000
+  BRAINWIRE_AVAILABILITY_TOKEN_FILE: /etc/brainwire/peer-token
+  BRAINWIRE_AVAILABILITY_TLS_CERT_FILE: /etc/brainwire/cert.pem
+  BRAINWIRE_AVAILABILITY_TLS_KEY_FILE: /etc/brainwire/key.pem
+  BRAINWIRE_AVAILABILITY_TLS_CA_FILE: /etc/brainwire/ca.pem
+  BRAINWIRE_SERVER_AUTH_FILE: /etc/brainwire/policy.json
+  # Without a value: passed on when the .env file has them.
+  BRAINWIRE_SERVER_DEFAULT_DATABASE:
+  BRAINWIRE_STANDBY_RETENTION_SECS:
+  BRAINWIRE_STANDBY_MIN_FREE:
+  BRAINWIRE_STANDBY_CHECK_MIB_PER_SEC:
+
+x-server: &server
+  image: ${BRAINWIRE_IMAGE:-brainwire:local}
+  build:
+    context: ..
+  restart: unless-stopped
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 4096
+  mem_limit: ${BRAINWIRE_CONTAINER_MEMORY:-2g}
+  stop_grace_period: 60s
+
+services:
+  # After a promotion, change the two roles in the .env file.
+  server1:
+    <<: *server
+    environment:
+      <<: *environment
+      BRAINWIRE_STANDBY_ROLE: ${SERVER1_ROLE:-primary}
+      BRAINWIRE_STANDBY_PEER: server2:19000
+    ports: ["127.0.0.1:17691:7687"]
+    volumes:
+      - data1:/data
+      - ${BRAINWIRE_PEER_FILES:?Set the directory that quorum_files.sh made}/server1:/etc/brainwire:ro
+  server2:
+    <<: *server
+    environment:
+      <<: *environment
+      BRAINWIRE_STANDBY_ROLE: ${SERVER2_ROLE:-standby}
+      BRAINWIRE_STANDBY_PEER: server1:19000
+    ports: ["127.0.0.1:17692:7687"]
+    volumes:
+      - data2:/data
+      - ${BRAINWIRE_PEER_FILES}/server2:/etc/brainwire:ro
+
+volumes:
+  data1:
+  data2:

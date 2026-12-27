@@ -1,0 +1,113 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: brainwire
+spec:
+  # The voters must find each other before any of them is ready.
+  publishNotReadyAddresses: true
+  ports:
+    - name: bolt
+      port: 7687
+      targetPort: bolt
+    - name: peers
+      port: 19000
+      targetPort: peers
+---
+# Create the Secrets brainwire-auth and brainwire-peers before applying.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: brainwire
+spec:
+  # Always three: voters are not added or removed.
+  replicas: 3
+  podManagementPolicy: Parallel
+  minReadySeconds: 10
+  template:
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: brainwire
+      initContainers:
+        # An empty volume is a new voter or a voter that lost its disk, and only an operator
+        # knows which: this waits for `brainwire cluster provision` or `cluster replace`.
+        - name: provision
+          image: brainwire:local
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              trap 'exit 1' TERM
+              ready() { [ -f /data/.brainwire-cluster.json ] && [ -f /data/.brainwire-raft/CURRENT ]; }
+              ready && exit 0
+              echo "empty volume: run 'brainwire cluster provision' here, or 'brainwire cluster replace' for a lost disk"
+              until ready; do sleep 2; done
+              # The command that made them runs in this container: let it end.
+              sleep 5
+          envFrom:
+            - configMapRef:
+                name: brainwire-quorum
+          env:
+            - name: BRAINWIRE_QUORUM_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BRAINWIRE_SERVER_AUTH_FILE
+              value: /run/secrets/brainwire-policy.json
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: auth
+              mountPath: /run/secrets
+              readOnly: true
+            - name: peers
+              mountPath: /run/peers
+              readOnly: true
+      containers:
+        - name: brainwire
+          ports:
+            - name: peers
+              containerPort: 19000
+          envFrom:
+            - configMapRef:
+                name: brainwire-quorum
+          env:
+            # The pod brainwire-0 is voter 1.
+            - name: BRAINWIRE_QUORUM_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: peers
+              mountPath: /run/peers
+              readOnly: true
+          # A follower takes no queries and is ready: it votes and holds a copy.
+          startupProbe:
+            exec:
+              command: ["brainwire", "cluster", "probe", "--kind", "liveness"]
+          readinessProbe:
+            exec:
+              command: ["brainwire", "cluster", "probe", "--kind", "liveness"]
+      volumes:
+        - name: peers
+          secret:
+            secretName: brainwire-peers
+            optional: false
+            defaultMode: 0440
