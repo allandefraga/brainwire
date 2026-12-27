@@ -16,6 +16,7 @@ pub const ALGO: &[&str] = &[
     "algo.HarmonicCentrality",
     "algo.MSF",
     "algo.maxFlow",
+    "algo.louvain",
 ];
 
 /// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,

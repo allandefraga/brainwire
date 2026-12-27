@@ -810,6 +810,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "CALL algo.betweenness({samplingSeed: 7}) YIELD node, score RETURN node.entity_id, score",
         "CALL algo.HarmonicCentrality({}) YIELD node, score RETURN node.entity_id, score",
         "CALL algo.labelPropagation({}) YIELD node, communityId RETURN node.entity_id, communityId",
+        "CALL algo.louvain({weightAttribute: 'w'}) YIELD node, communityId, modularity RETURN node.entity_id, communityId, modularity",
         "CALL algo.pageRank(null, 'R') YIELD node, score RETURN node, score",
         "CALL graph.scc() YIELD node, component RETURN node.entity_id, component",
         // Scopes of their own.

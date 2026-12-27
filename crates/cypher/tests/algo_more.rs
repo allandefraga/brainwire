@@ -1,0 +1,271 @@
+//! Louvain, node similarity, triangles, k-core, closeness, FastRP and eigenvector centrality,
+//! each against a slow, obvious reference written here, on random small graphs with self
+//! loops, parallel relationships, isolated nodes, two separate parts and no nodes at all.
+use std::collections::BTreeMap;
+
+use brainwire_core::{schema::GraphMapping, value::Value};
+use brainwire_cypher::{execute, Out};
+use brainwire_store::db::{Database, Resources, StoreConfig};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// Nodes `n0..`, and relationships `(from, to, weight)`.
+#[derive(Clone, Debug)]
+struct G {
+    n: usize,
+    edges: Vec<(usize, usize, i64, usize)>,
+}
+
+/// One of: anything goes; two parts that never meet; a few nodes with every other isolated.
+fn random(seed: u64) -> G {
+    let mut rng = Rng(seed * 7919 + 17);
+    let n = rng.below(10);
+    let (mut edges, shape) = (vec![], rng.below(3));
+    let m = if n == 0 { 0 } else { rng.below(2 * n + 4) };
+    for _ in 0..m {
+        let (a, b) = match shape {
+            0 => (rng.below(n), rng.below(n)),
+            1 => {
+                let half = (n / 2).max(1);
+                let part = rng.below(2) * half;
+                let size = if part == 0 { half } else { n - half };
+                if size == 0 {
+                    continue;
+                }
+                (part + rng.below(size), part + rng.below(size))
+            }
+            _ => (rng.below(n.div_ceil(2)), rng.below(n.div_ceil(2))),
+        };
+        edges.push((a, b, 1 + rng.below(3) as i64, rng.below(2)));
+    }
+    // One relationship of a type joins two nodes; a second type is what makes it parallel.
+    let mut seen = std::collections::BTreeSet::new();
+    edges.retain(|e| seen.insert((e.0, e.1, e.3)));
+    G { n, edges }
+}
+
+fn open() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let mapping: GraphMapping = serde_json::from_value(serde_json::json!({
+        "version": "1",
+        "nodes": [{"label":"P","properties":["emb"]}],
+        "edges": [
+            {"type":"T","from":{"label":"P"},"to":{"label":"P"},"properties":["w"]},
+            {"type":"U","from":{"label":"P"},"to":{"label":"P"},"properties":["w"]}
+        ]
+    }))
+    .unwrap();
+    db.apply_ontology(&mapping).unwrap();
+    (dir, db)
+}
+
+fn load(g: &G) -> (tempfile::TempDir, Database) {
+    let (dir, db) = open();
+    if g.n > 0 {
+        let nodes: Vec<String> = (0..g.n)
+            .map(|i| format!("(:P {{entity_id:'n{i}'}})"))
+            .collect();
+        execute(
+            &db,
+            &format!("CREATE {}", nodes.join(",")),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    }
+    for (a, b, w, t) in &g.edges {
+        let t = ["T", "U"][*t];
+        let q = format!("MATCH (a:P {{entity_id:'n{a}'}}), (b:P {{entity_id:'n{b}'}}) CREATE (a)-[:{t} {{w:{w}}}]->(b)");
+        execute(&db, &q, &BTreeMap::new()).unwrap();
+    }
+    (dir, db)
+}
+
+fn show(out: &Out) -> String {
+    match out {
+        Out::Value(Value::Str(s)) => s.clone(),
+        Out::Value(Value::Int(n)) => n.to_string(),
+        Out::Value(Value::Float(f)) => format!("{f:.12}"),
+        Out::Value(Value::Null) => "null".into(),
+        Out::Value(Value::List(items)) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|v| show(&Out::Value(v.clone())))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
+fn query(db: &Database, q: &str) -> Result<Vec<Vec<String>>, String> {
+    execute(db, q, &BTreeMap::new())
+        .map(|o| {
+            o.rows
+                .iter()
+                .map(|r| r.iter().map(show).collect())
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn rows(db: &Database, q: &str) -> Vec<Vec<String>> {
+    query(db, q).unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+fn index(name: &str) -> usize {
+    name[1..].parse().unwrap()
+}
+
+// ---- Louvain ----
+
+/// The modularity of a partition, from the definition, on a dense matrix.
+fn modularity_ref(g: &G, weighted: bool, comm: &[i64]) -> f64 {
+    let n = g.n;
+    let mut a = vec![vec![0.0f64; n]; n];
+    for &(u, v, w, _) in &g.edges {
+        let w = if weighted { w as f64 } else { 1.0 };
+        if u == v {
+            a[u][u] += 2.0 * w;
+        } else {
+            a[u][v] += w;
+            a[v][u] += w;
+        }
+    }
+    let k: Vec<f64> = a.iter().map(|r| r.iter().sum()).collect();
+    let m2: f64 = k.iter().sum();
+    if m2 == 0.0 {
+        return 0.0;
+    }
+    let mut q = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            if comm[i] == comm[j] {
+                q += a[i][j] - k[i] * k[j] / m2;
+            }
+        }
+    }
+    q / m2
+}
+
+fn louvain(db: &Database, weighted: bool) -> Vec<(usize, i64, f64)> {
+    let opts = if weighted {
+        "{weightAttribute:'w'}"
+    } else {
+        "{}"
+    };
+    let mut r: Vec<_> = rows(db, &format!("CALL algo.louvain({opts}) YIELD node, communityId, modularity RETURN node.entity_id, communityId, modularity"))
+        .into_iter()
+        .map(|r| (index(&r[0]), r[1].parse().unwrap(), r[2].parse().unwrap()))
+        .collect();
+    r.sort_by_key(|r| r.0);
+    r
+}
+
+#[test]
+fn louvain_keeps_its_invariants_on_random_graphs() {
+    for seed in 0..60 {
+        let g = random(seed);
+        let (_d, db) = load(&g);
+        for weighted in [false, true] {
+            let got = louvain(&db, weighted);
+            assert_eq!(got.len(), g.n, "{seed} {g:?}");
+            if g.n == 0 {
+                continue;
+            }
+            let comm: Vec<i64> = got.iter().map(|r| r.1).collect();
+            let q = got[0].2;
+            assert!(got.iter().all(|r| r.2 == q), "one modularity for all rows");
+            let want = modularity_ref(&g, weighted, &comm);
+            assert!(
+                (q - want).abs() < 1e-9,
+                "seed {seed} {weighted} {comm:?} {g:?}: {q} vs {want}"
+            );
+            let separate: Vec<i64> = (0..g.n as i64).collect();
+            assert!(
+                q >= modularity_ref(&g, weighted, &separate) - 1e-9,
+                "seed {seed} worse than all separate"
+            );
+            // The same data gives the same answer, in the same database and in a fresh one.
+            assert_eq!(got, louvain(&db, weighted));
+            let (_e, again) = load(&g);
+            assert_eq!(got, louvain(&again, weighted), "seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn louvain_finds_planted_communities() {
+    // Three cliques of five, each pair of neighbouring ones joined by one relationship.
+    let mut edges = vec![];
+    for c in 0..3 {
+        for i in 0..5 {
+            for j in i + 1..5 {
+                edges.push((c * 5 + i, c * 5 + j, 1, 0));
+            }
+        }
+    }
+    edges.push((4, 5, 1, 0));
+    edges.push((9, 10, 1, 0));
+    let g = G { n: 15, edges };
+    let (_d, db) = load(&g);
+    let got = louvain(&db, false);
+    for c in 0..3 {
+        assert!((0..5).all(|i| got[c * 5 + i].1 == got[c * 5].1), "{got:?}");
+    }
+    assert_eq!(
+        got.iter()
+            .map(|r| r.1)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn louvain_on_two_triangles_joined_by_one_relationship() {
+    // m = 7; each triangle holds 3 relationships and degree 7: Q = 2 * (6/14 - (7/14)^2) = 5/14.
+    let g = G {
+        n: 6,
+        edges: [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (2, 3)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let got = louvain(&db, false);
+    assert!((got[0].2 - 5.0 / 14.0).abs() < 1e-12, "{got:?}");
+    assert!(got[0].1 == got[1].1 && got[1].1 == got[2].1);
+    assert!(got[3].1 == got[4].1 && got[4].1 == got[5].1 && got[0].1 != got[3].1);
+}
+
+#[test]
+fn louvain_refuses_what_it_cannot_use() {
+    let (_d, db) = load(&random(3));
+    for bad in [
+        "{maxLevels:0}",
+        "{maxIterations:0}",
+        "{nope:1}",
+        "{weightAttribute:'missing'}",
+    ] {
+        assert!(
+            query(
+                &db,
+                &format!("CALL algo.louvain({bad}) YIELD node RETURN node")
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+}

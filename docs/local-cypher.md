@@ -558,6 +558,7 @@ flowchart LR
 | `algo.HarmonicCentrality({...})` | `nodeLabels, relationshipTypes` | `node, score, reachable` |
 | `algo.MSF({...})` | the same, plus `objective`, `weightAttribute` | `edges, nodes` (one row per tree) |
 | `algo.maxFlow({...})` | `sourceNodes, targetNodes, relationshipTypes` (one), `capacityProperty` (`capacity`), `nodeLabels` | `nodes, edges, edgeFlows, maxFlow` |
+| `algo.louvain({...})` and others | see [graph-algorithms.md](graph-algorithms.md) | |
 | `db.constraints()` | none | `type, label, properties, entitytype, status` (no rows: there are no constraints) |
 | `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
 | `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |

@@ -15,6 +15,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use val::{PathVal, Val};
 
+mod more;
+
 type Map = BTreeMap<String, Val>;
 type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
 type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
@@ -35,6 +37,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.HarmonicCentrality" => &["node", "score", "reachable"],
         "algo.MSF" => &["edges", "nodes"],
         "algo.maxFlow" => &["nodes", "edges", "edgeFlows", "maxFlow"],
+        "algo.louvain" => &["node", "communityId", "modularity"],
         _ => return None,
     })
 }
@@ -339,6 +342,7 @@ pub(super) fn run(
         "algo.HarmonicCentrality" => harmonic(ctx, args, bind),
         "algo.MSF" => msf(ctx, args, bind),
         "algo.maxFlow" => max_flow(ctx, args, bind),
+        "algo.louvain" => more::louvain_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -1230,6 +1234,7 @@ mod tests {
             "algo.labelPropagation({nodeLabels:['A', 'B'], relationshipTypes:['T']})",
             "algo.betweenness({samplingSeed: 7})",
             "algo.HarmonicCentrality()",
+            "algo.louvain()",
         ] {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");

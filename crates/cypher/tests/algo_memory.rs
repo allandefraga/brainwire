@@ -115,6 +115,7 @@ fn the_budget_covers_what_algorithms_allocate() {
         "algo.WCC() YIELD node, componentId",
         "algo.pageRank(null, null) YIELD node, score",
         "algo.labelPropagation() YIELD node, communityId",
+        "algo.louvain({weightAttribute: 'w'}) YIELD node, communityId, modularity",
         "algo.betweenness({samplingSize: 1, samplingSeed: 3}) YIELD node, score",
         "algo.MSF({weightAttribute: 'w'}) YIELD edges, nodes",
         "algo.MSF({relationshipTypes: ['NONE']}) YIELD edges, nodes",
