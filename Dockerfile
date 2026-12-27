@@ -59,12 +59,15 @@ COPY --from=builder /src/brainwire /usr/local/bin/brainwire
 COPY --from=duckdb-extensions /ext /opt/brainwire/duckdb-extensions
 COPY LICENSE /usr/share/licenses/brainwire/LICENSE
 COPY crates/core/tests/fixtures/graph_mapping.json /opt/brainwire/example-schema.json
-# The S3 backup helper, as source only (no Python here): a host copies it out and runs it, so the
-# digest of the image also pins the helper.
+# The object-storage backup helper (S3, Google Cloud Storage, Azure Blob Storage), as source only
+# (no Python here): a host copies it out and runs it, so the digest of the image also pins the
+# helper. requirements.txt is for s3://, requirements-gs.txt for gs://, requirements-az.txt for az://.
 COPY examples/python/s3_backup_requirements.txt /opt/brainwire/backup/requirements.txt
+COPY examples/python/s3_backup_requirements_gs.txt /opt/brainwire/backup/requirements-gs.txt
+COPY examples/python/s3_backup_requirements_az.txt /opt/brainwire/backup/requirements-az.txt
 COPY brainwire /opt/brainwire/backup/brainwire
 COPY examples/python/connection.py examples/python/checkpoint_backup.py examples/python/s3_checkpoint.py \
-    examples/python/s3_backup.py /opt/brainwire/backup/examples/python/
+    examples/python/backup_stores.py examples/python/s3_backup.py /opt/brainwire/backup/examples/python/
 
 ENV BRAINWIRE_SERVER_DATA_DIR=/data \
     BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR=/opt/brainwire/duckdb-extensions \
