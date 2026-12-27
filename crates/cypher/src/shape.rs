@@ -24,6 +24,12 @@ pub fn shape(query: &str) -> Option<(&'static str, String)> {
         return Some(("database", shape));
     }
     let tokens: Vec<_> = tokenize(query).ok()?;
+    // A comment nobody closed: the lexer reads on, and the words in it are not names.
+    if tokens.windows(2).any(|pair| {
+        pair[0].tok == Tok::Slash && pair[1].tok == Tok::Star && pair[0].end == pair[1].start
+    }) {
+        return None;
+    }
     let toks: Vec<&Tok> = tokens.iter().map(|t| &t.tok).collect();
     let mut out = String::new();
     let mut previous = &Tok::Semicolon;
@@ -198,6 +204,7 @@ mod tests {
         }
         // Not Cypher to its end: nothing is kept, since what a quote hides is unknown.
         assert_eq!(shape("RETURN 'open secret"), None);
+        assert_eq!(shape("RETURN 1 /* the open secret"), None);
         assert_eq!(shape(&" ".repeat(super::MAX_SHAPE_SOURCE + 1)), None);
     }
 
