@@ -283,6 +283,15 @@ enum ClusterCommands {
         #[arg(long)]
         request_id: Option<String>,
     },
+    /// Apply an ontology to a graph on all voters, as `db apply-ontology` does on a standalone server.
+    Ontology {
+        #[arg(long)]
+        graph: String,
+        #[arg(long)]
+        ontology: PathBuf,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
     /// Inspect the durable outcome key reported by an uncertain Bolt commit.
     Request {
         #[arg(long)]
@@ -952,6 +961,18 @@ fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
                 },
             )?
         }
+        ClusterCommands::Ontology {
+            graph,
+            ontology,
+            request_id,
+        } => cluster::propose_control(
+            &config,
+            Command::ChangeOntology {
+                request_id: request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                graph,
+                schema: cluster::bounded_read(&ontology, 1 << 20)?,
+            },
+        )?,
     };
     if matches!(
         response,

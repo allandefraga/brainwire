@@ -15,8 +15,8 @@ not graph sharding or distributed query execution. It is still experimental: see
 | A voter lost its disk | `cluster replace` on an empty volume |
 | Two voters are away | No reads and no writes until one is back |
 
-The native operations below are a local three-process pilot. The current
-container/Swarm/Kubernetes single-instance manifests do not provision this group.
+The native operations below are a local three-process pilot; [three
+containers](#three-containers) run on one host. There is no Swarm or Kubernetes profile.
 Use independent persistent volumes when packaging these processes yourself.
 Each private peer listener needs a fixed nonzero port matching the intended
 network routing. Port `0` is rejected because an ephemeral port cannot be
@@ -129,8 +129,35 @@ PY
 
 `init` initializes the exact configured voters, then proposes Bootstrap. Keep
 its request ID if the reply is lost. Graph creation happens only through committed
-commands. The registry and each graph's original ontology are immutable identities;
-there is no graph drop and no ontology change yet.
+commands. There is no graph drop.
+
+### Change an ontology
+
+```sh
+./target/release/brainwire cluster --cluster-config "$bw_demo_root/node1/cluster.toml" \
+  ontology --graph tickets --ontology new-ontology.json --request-id tickets-2
+```
+
+It follows the rules of `db apply-ontology` on a standalone server: labels, properties and
+relationship types are added, and an index that the file does not name goes, unless
+`CREATE INDEX` made it before a first load. All voters apply it as one log entry, together with the next
+revision of the graph. A write that began before it is refused once as a conflict, which
+drivers retry, so no row misses a new index. If the reply is lost, repeat the command with
+the same request ID: it is applied once.
+
+The leader tries the change first and says why it refuses one:
+
+- an index with more than 100,000 entries, or one that takes it over 2 seconds to build. A
+  standalone server builds these in the background; here reads and writes wait meanwhile;
+- typed properties and full-text indexes.
+
+An index made here has the form of every index of a cluster graph: infinite numbers and list
+elements have no entries in it, unlike one of a standalone server.
+
+Over Bolt, `CALL db.createLabel` and `CALL db.createRelationshipType` work as on a
+standalone server. `CREATE INDEX`, `DROP INDEX` and `db.dropProperty` are refused.
+After a change, `cluster init` or `cluster create` with the first ontology and a new
+request ID answers with a conflict.
 
 ### Start with a large first load
 

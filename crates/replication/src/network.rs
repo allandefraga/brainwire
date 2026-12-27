@@ -896,6 +896,9 @@ impl RaftNetwork<TypeConfig> for PeerClient {
     }
 }
 
+/// Starts the code of a rejection that says why the leader did not take a command.
+pub const REFUSED: &str = "refused_command: ";
+
 pub(crate) fn rejected(code: &str, leader: Option<u64>) -> RpcResponse {
     RpcResponse::Rejected {
         code: code.into(),
@@ -969,9 +972,18 @@ async fn dispatch(
             if command.validate().is_err() {
                 return rejected("invalid_command", None);
             }
-            if let Err(reason) = storage.accepts(&command) {
-                eprintln!("cluster: refused a command: {reason}");
-                return rejected("refused_command", None);
+            if let Err(error) = raft.ensure_linearizable().await {
+                let leader = error.forward_to_leader().and_then(|to| to.leader_id);
+                return rejected("proposal_failed", leader);
+            }
+            let (store, asked) = (storage.clone(), command.clone());
+            match tokio::task::spawn_blocking(move || store.accepts(&asked)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    eprintln!("cluster: refused a command: {reason}");
+                    return rejected(&format!("{REFUSED}{reason}"), None);
+                }
+                Err(_) => return rejected("storage_unavailable", None),
             }
             match raft.client_write(command).await {
                 Ok(response) => RpcResponse::Proposed {

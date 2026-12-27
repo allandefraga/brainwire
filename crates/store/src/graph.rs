@@ -461,7 +461,9 @@ impl Database {
         Ok(next)
     }
 
-    fn stage_ontology(
+    /// Stages the catalog that follows `mapping`, and its indexes. `extended`: of a standalone
+    /// graph ([`Self::apply_replica_ontology`] says what differs).
+    pub(crate) fn stage_ontology(
         &self,
         txn: &mut Txn<'_>,
         mapping: &GraphMapping,
@@ -536,15 +538,21 @@ impl Database {
                 }
             }
         }
-        // An index the new ontology no longer declares. A replica only repeats what its source
-        // does to the entries.
+        // An index the new ontology no longer declares. A replica runs no jobs, and nothing writes
+        // to it beside this.
         for old in previous.iter().flat_map(|old| &old.node_types) {
             let kept = |field| {
                 let ty = next.node_types.iter().find(|ty| ty.id == old.id);
                 ty.is_some_and(|ty| ty.indexed.contains(field))
             };
-            for field in old.indexed.iter().filter(|field| extended && !kept(field)) {
-                crate::catalog::queue_drop(txn, &index_field_prefix(old.id, field));
+            for field in old.indexed.iter().filter(|field| !kept(field)) {
+                let prefix = index_field_prefix(old.id, field);
+                if extended {
+                    crate::catalog::queue_drop(txn, &prefix);
+                } else {
+                    let end = crate::txn::prefix_end(&prefix).expect("ends with a length mark");
+                    txn.delete_index_range(Cf::Idx, prefix, end);
+                }
             }
         }
         for (id, field) in rebuilt {

@@ -1322,7 +1322,12 @@ impl<'db> QueryTransaction<'db> {
             .clauses
             .iter()
             .any(|clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name)));
-        if changes_catalog && self.replicated_mode {
+        // A label or a relationship type is one catalog write, which a batch carries.
+        let declares = |name: &str| matches!(name, "db.createLabel" | "db.createRelationshipType");
+        let replicable = query.clauses.iter().all(|clause| {
+            !matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) && !declares(name))
+        });
+        if !replicable && self.replicated_mode {
             self.fail();
             let creates = |procedure: &str| {
                 query
@@ -1335,7 +1340,7 @@ impl<'db> QueryTransaction<'db> {
             } else if creates("db.createFulltextIndex") {
                 "full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
             } else {
-                "catalog changes are not replicated; apply them to a standalone server"
+                "a cluster graph changes its indexes only with its ontology: `brainwire cluster ontology`"
             }));
         }
         let mut limits = self.limits;

@@ -1,6 +1,6 @@
 use brainwire_replication::network::{
     request, serve, NetworkFactory, RpcRequest, RpcResponse, TlsFiles, TransportSettings,
-    MAX_BODY_BYTES,
+    MAX_BODY_BYTES, REFUSED,
 };
 use brainwire_replication::{Application, BasicNode, Command, Raft, Reply, Storage};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -18,6 +18,12 @@ struct App;
 impl Application for App {
     fn apply(&self, _: &Command) -> Result<Reply, String> {
         Ok(Reply::Applied { revision: 1 })
+    }
+    fn accepts(&self, command: &Command) -> Result<(), String> {
+        match command {
+            Command::Write { graph, .. } if graph == "unknown" => Err("no such graph".into()),
+            _ => Ok(()),
+        }
     }
     fn checkpoint(&self, to: &std::path::Path) -> Result<(), String> {
         std::fs::create_dir(to)
@@ -309,6 +315,25 @@ async fn real_three_peer_quorum_proposal_lookup_and_status() {
             fixture.diagnostics()
         );
     }
+    // A follower may not have what the command needs yet: only the leader judges it.
+    let judged = |id| {
+        let command = Command::Write {
+            request_id: "test-2".into(),
+            graph: "unknown".into(),
+            expected_revision: 0,
+            batch: vec![1],
+        };
+        request(&fixture.settings[0], id, RpcRequest::Propose { command })
+    };
+    let (sent_on, refused) = (judged(follower).await, judged(leader).await);
+    assert!(
+        matches!(sent_on, Ok(RpcResponse::Rejected { leader: Some(id), .. }) if id == leader),
+        "{sent_on:?}"
+    );
+    assert!(
+        matches!(refused, Ok(RpcResponse::Rejected { ref code, leader: None }) if *code == format!("{REFUSED}no such graph")),
+        "{refused:?}"
+    );
     // Without quorum, even an absent ID must never become an authoritative None.
     for id in 1..=3 {
         if id != leader {

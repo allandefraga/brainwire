@@ -1226,10 +1226,11 @@ impl<'db> Txn<'db> {
         self.postings.push((key, value));
     }
 
-    /// Delete every key of `cf` in `[from, to)` with one range tombstone. For
-    /// a dropped full-text or vector index id only, which nothing writes any more.
+    /// Delete every key of `cf` in `[from, to)` with one range tombstone. No writer conflicts
+    /// with it: only for a dropped full-text or vector index id, which nothing writes any more,
+    /// and for a dropped index of a replica, which has one writer.
     pub(crate) fn delete_index_range(&mut self, cf: Cf, from: Vec<u8>, to: Vec<u8>) {
-        debug_assert!(cf == Cf::VectorIdx || crate::fulltext::is_fulltext_key(cf, &from));
+        debug_assert!(matches!(cf, Cf::Idx | Cf::VectorIdx));
         self.touch();
         self.range_deletes.push((cf, from, to));
     }
