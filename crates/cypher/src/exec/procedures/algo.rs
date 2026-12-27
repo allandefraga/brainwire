@@ -38,6 +38,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.MSF" => &["edges", "nodes"],
         "algo.maxFlow" => &["nodes", "edges", "edgeFlows", "maxFlow"],
         "algo.louvain" => &["node", "communityId", "modularity"],
+        "algo.nodeSimilarity" => &["node1", "node2", "similarity"],
         _ => return None,
     })
 }
@@ -343,6 +344,7 @@ pub(super) fn run(
         "algo.MSF" => msf(ctx, args, bind),
         "algo.maxFlow" => max_flow(ctx, args, bind),
         "algo.louvain" => more::louvain_call(ctx, args, bind),
+        "algo.nodeSimilarity" => more::similarity_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -1239,6 +1241,10 @@ mod tests {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");
         }
+        assert_eq!(
+            run("MATCH (a:A) CALL algo.nodeSimilarity() YIELD node1 RETURN count(node1)"),
+            (1, rows(0))
+        );
         assert_eq!(
             run("MATCH (a:A) CALL algo.MSF() YIELD nodes RETURN count(nodes)"),
             (1, rows(50 * 49))

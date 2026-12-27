@@ -269,3 +269,116 @@ fn louvain_refuses_what_it_cannot_use() {
         );
     }
 }
+
+// ---- Node similarity ----
+
+fn out_sets(g: &G) -> Vec<std::collections::BTreeSet<usize>> {
+    let mut sets = vec![std::collections::BTreeSet::new(); g.n];
+    for &(a, b, ..) in &g.edges {
+        sets[a].insert(b);
+    }
+    sets
+}
+
+/// Every pair, one by one: Jaccard of the out-neighbour sets, as a list of (node1, node2, score).
+fn similarity_ref(
+    g: &G,
+    top: usize,
+    cutoff: f64,
+    degree_cutoff: usize,
+) -> Vec<(usize, usize, f64)> {
+    let sets = out_sets(g);
+    let mut all = vec![];
+    for u in 0..g.n {
+        let mut mine = vec![];
+        for v in 0..g.n {
+            if u == v || sets[u].len() < degree_cutoff || sets[v].len() < degree_cutoff {
+                continue;
+            }
+            let common = sets[u].intersection(&sets[v]).count() as f64;
+            let union = sets[u].union(&sets[v]).count() as f64;
+            let s = common / (sets[u].len() as f64 + sets[v].len() as f64 - common);
+            assert!((s - common / union).abs() < 1e-12);
+            if common > 0.0 && s >= cutoff {
+                mine.push((u, v, s));
+            }
+        }
+        mine.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.cmp(&b.1)));
+        mine.truncate(top);
+        all.extend(mine);
+    }
+    all
+}
+
+fn similarity(db: &Database, options: &str) -> Result<Vec<(usize, usize, f64)>, String> {
+    query(db, &format!("CALL algo.nodeSimilarity({options}) YIELD node1, node2, similarity RETURN node1.entity_id, node2.entity_id, similarity"))
+        .map(|r| r.iter().map(|r| (index(&r[0]), index(&r[1]), r[2].parse().unwrap())).collect())
+}
+
+#[test]
+fn node_similarity_matches_the_pairwise_reference() {
+    for seed in 0..60 {
+        let g = random(seed + 1000);
+        let (_d, db) = load(&g);
+        for (top, cutoff, degree) in [
+            (10, 0.0, 1),
+            (1, 0.0, 1),
+            (2, 0.3, 1),
+            (100, 0.0, 2),
+            (3, 0.5, 2),
+        ] {
+            let got = similarity(
+                &db,
+                &format!("{{topK:{top}, similarityCutoff:{cutoff}, degreeCutoff:{degree}}}"),
+            )
+            .unwrap();
+            let want = similarity_ref(&g, top, cutoff, degree);
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "seed {seed} {g:?} {top} {cutoff} {degree}"
+            );
+            for (a, b) in got.iter().zip(&want) {
+                assert!(
+                    a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() < 1e-9,
+                    "seed {seed} {g:?}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn node_similarity_on_a_small_example() {
+    // a -> {x, y, z}, b -> {y, z, w}: two shared of four in all, so 1/2; c -> {x}: 1/3 with a.
+    let g = G {
+        n: 7,
+        edges: [(0, 3), (0, 4), (0, 5), (1, 4), (1, 5), (1, 6), (2, 3)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let got = similarity(&db, "{topK:1}").unwrap();
+    assert_eq!(
+        got.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        [(0, 1), (1, 0), (2, 0)]
+    );
+    assert!(
+        (got[0].2 - 0.5).abs() < 1e-12 && (got[2].2 - 1.0 / 3.0).abs() < 1e-12,
+        "{got:?}"
+    );
+}
+
+#[test]
+fn node_similarity_refuses_bad_options() {
+    let (_d, db) = load(&random(5));
+    for bad in [
+        "{topK:0}",
+        "{degreeCutoff:0}",
+        "{similarityCutoff:2}",
+        "{similarityCutoff:-0.1}",
+        "{nope:1}",
+    ] {
+        assert!(similarity(&db, bad).is_err(), "{bad}");
+    }
+}

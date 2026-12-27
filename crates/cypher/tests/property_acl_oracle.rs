@@ -811,6 +811,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "CALL algo.HarmonicCentrality({}) YIELD node, score RETURN node.entity_id, score",
         "CALL algo.labelPropagation({}) YIELD node, communityId RETURN node.entity_id, communityId",
         "CALL algo.louvain({weightAttribute: 'w'}) YIELD node, communityId, modularity RETURN node.entity_id, communityId, modularity",
+        "CALL algo.nodeSimilarity({topK: 3}) YIELD node1, node2, similarity RETURN node1.entity_id, node2.entity_id, similarity",
         "CALL algo.pageRank(null, 'R') YIELD node, score RETURN node, score",
         "CALL graph.scc() YIELD node, component RETURN node.entity_id, component",
         // Scopes of their own.

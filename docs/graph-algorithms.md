@@ -42,3 +42,34 @@ recomputed from scratch for the answer returned. It is never below the modularit
 every node alone. Finding the best partition is NP-hard: this is the usual greedy search, not a
 proof of the best one. Limit: the graph is held in memory, about 130 bytes per relationship and
 100 per node while it runs.
+
+## Node similarity
+
+```cypher
+CALL algo.nodeSimilarity({topK: 3, similarityCutoff: 0.2})
+YIELD node1, node2, similarity
+RETURN node1.name, node2.name, similarity
+```
+
+```mermaid
+flowchart LR
+  a --> x & y & z
+  b --> y & z & w
+  c --> x
+```
+
+Jaccard similarity of the **outgoing** neighbours of two nodes: shared neighbours divided by
+the neighbours of either (a and b above share 2 of 4, so 0.5). Parallel relationships count
+once; a node with no neighbour is never similar to anything. For each node it returns its `topK`
+most similar nodes, best first, ties by node id; the pair may come out in both directions.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `topK` | 10 (1-1,000,000) | most similar nodes returned for each node |
+| `similarityCutoff` | 0 | smallest similarity returned (0-1); a pair sharing nothing is never returned |
+| `degreeCutoff` | 1 | nodes with fewer neighbours are left out, on both sides of a pair |
+
+It does not compare every pair: for each node it only visits the nodes that share a
+neighbour with it, counting in one array reused for all nodes. Memory is linear in nodes and
+relationships, never in their square. Time grows with how many nodes point at the same
+neighbour: a neighbour followed by a million nodes costs a million steps for each of them.

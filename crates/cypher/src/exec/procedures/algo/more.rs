@@ -19,6 +19,7 @@ fn weights(
     net: &Net,
     property: Option<&str>,
 ) -> Result<Vec<f64>, ExecError> {
+    ctx.budget.charge(net.edges.len() * 8)?;
     let Some(property) = property else {
         return Ok(vec![1.0; net.edges.len()]);
     };
@@ -269,4 +270,111 @@ pub(super) fn louvain_call(
             bind(vec![Val::Node(*id), Val::Int(rep), Val::Float(q)])
         })
         .collect()
+}
+
+/// Distinct `(from, to)` pairs of the projection, as a compressed list of targets per node.
+/// Self loops stay: a node can be its own neighbour. Returns the offsets and the targets.
+fn successors(
+    ctx: &Context<'_, '_>,
+    net: &Net,
+    reverse: bool,
+) -> Result<(Vec<usize>, Vec<u32>), ExecError> {
+    let n = net.ids.len();
+    ctx.budget.charge(net.edges.len() * 16 + n * 8)?;
+    let mut pairs: Vec<(u32, u32)> = net
+        .edges
+        .iter()
+        .map(|e| {
+            let (a, b) = (e.from as u32, e.to as u32);
+            if reverse {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        })
+        .collect();
+    ctx.budget.check_deadline()?;
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut off = vec![0usize; n + 1];
+    for (a, _) in &pairs {
+        off[*a as usize + 1] += 1;
+    }
+    for i in 0..n {
+        off[i + 1] += off[i];
+    }
+    Ok((off, pairs.into_iter().map(|p| p.1).collect()))
+}
+
+pub(super) fn similarity_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.nodeSimilarity",
+        args,
+        &[
+            "nodeLabels",
+            "relationshipTypes",
+            "topK",
+            "similarityCutoff",
+            "degreeCutoff",
+        ],
+    )?;
+    let top = positive(&map, "topK", 10, 1_000_000)?;
+    let degree_cutoff = positive(&map, "degreeCutoff", 1, NO_LIMIT)?;
+    let cutoff = number(&map, "similarityCutoff")?.unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&cutoff) {
+        return Err(semantic("similarityCutoff must be between 0 and 1"));
+    }
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.nodeSimilarity", &map, labels, types)?;
+    let n = net.ids.len();
+    let (out_off, out) = successors(ctx, &net, false)?;
+    let (in_off, inn) = successors(ctx, &net, true)?;
+    // One counter per node, reused for every start node: the memory is linear, never n squared.
+    ctx.budget.charge(n * 16 + 1024)?;
+    let degree = |v: usize| out_off[v + 1] - out_off[v];
+    let (mut shared, mut touched) = (vec![0u32; n], Vec::<u32>::new());
+    let mut best: Vec<(f64, u32)> = Vec::new();
+    let mut rows = Vec::new();
+    for u in 0..n {
+        let du = degree(u);
+        if du < degree_cutoff {
+            continue;
+        }
+        touched.clear();
+        for &w in &out[out_off[u]..out_off[u + 1]] {
+            ctx.budget.tick()?;
+            for &v in &inn[in_off[w as usize]..in_off[w as usize + 1]] {
+                ctx.budget.tick()?;
+                if v as usize != u && degree(v as usize) >= degree_cutoff {
+                    if shared[v as usize] == 0 {
+                        touched.push(v);
+                    }
+                    shared[v as usize] += 1;
+                }
+            }
+        }
+        best.clear();
+        for &v in &touched {
+            let common = shared[v as usize] as f64;
+            shared[v as usize] = 0;
+            let similarity = common / ((du + degree(v as usize)) as f64 - common);
+            if similarity >= cutoff && similarity > 0.0 {
+                best.push((similarity, v));
+            }
+        }
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        best.truncate(top);
+        for &(similarity, v) in &best {
+            rows.push(bind(vec![
+                Val::Node(net.ids[u]),
+                Val::Node(net.ids[v as usize]),
+                Val::Float(similarity),
+            ])?);
+        }
+    }
+    Ok(rows)
 }
