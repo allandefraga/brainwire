@@ -1,6 +1,7 @@
 //! An allocator that counts, for tests of how much memory a statement holds.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 
 pub struct Peak;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -30,6 +31,14 @@ unsafe impl GlobalAlloc for Peak {
 
 #[global_allocator]
 static ALLOCATOR: Peak = Peak;
+
+/// Keeps the other tests of the file waiting: the counters are the process's, so what another
+/// test holds at the same time would be counted too. Every test of the file takes it first.
+#[allow(dead_code)]
+pub fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|held| held.into_inner())
+}
 
 /// Runs `work` and says how far the whole process went over what it held before.
 pub fn measured<T>(work: impl FnOnce() -> T) -> (T, usize) {

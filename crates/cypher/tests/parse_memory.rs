@@ -4,13 +4,10 @@ use brainwire_cypher::{ExecError, ExecutionLimits, QueryMemoryPool, QueryTransac
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 mod peak;
-use peak::measured;
-
-/// The tests measure the whole process, so one runs at a time.
-static ALONE: Mutex<()> = Mutex::new(());
+use peak::{alone, measured};
 
 /// Texts of about `bytes`, each of another shape of tokens and tree.
 fn texts(bytes: usize) -> Vec<(&'static str, String)> {
@@ -92,7 +89,7 @@ fn texts(bytes: usize) -> Vec<(&'static str, String)> {
 /// the charge a text took up to 200 times its length.
 #[test]
 fn no_shape_of_text_takes_more_than_the_limit() {
-    let _alone = ALONE.lock().unwrap();
+    let _alone = alone();
     // A test build recurses once per clause, with frames far larger than a release build has.
     let large = std::thread::Builder::new().stack_size(2 << 30);
     large.spawn(every_shape).unwrap().join().unwrap();
@@ -132,7 +129,7 @@ fn every_shape() {
 /// The tree keeps its place while the statement runs, beside what the statement itself takes.
 #[test]
 fn a_parsed_text_holds_its_memory_until_it_is_dropped() {
-    let _alone = ALONE.lock().unwrap();
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let pool = Arc::new(QueryMemoryPool::new(64 << 20));
@@ -161,7 +158,7 @@ fn a_parsed_text_holds_its_memory_until_it_is_dropped() {
 /// that can never fit, or is longer than any text may be, is refused for good.
 #[test]
 fn a_busy_pool_is_retried_and_a_text_too_long_is_not() {
-    let _alone = ALONE.lock().unwrap();
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let pool = Arc::new(QueryMemoryPool::new(32 << 20));
@@ -203,7 +200,7 @@ fn a_busy_pool_is_retried_and_a_text_too_long_is_not() {
 /// in hand, and a short query does not wait behind them.
 #[test]
 fn long_texts_at_once_take_turns() {
-    let _alone = ALONE.lock().unwrap();
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     // Trees of half of the pool; of a share that four of them would nearly fill, with nothing

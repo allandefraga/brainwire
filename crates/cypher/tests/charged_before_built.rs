@@ -6,7 +6,7 @@ use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
 
 mod peak;
-use peak::measured;
+use peak::{alone, measured};
 
 /// The parameters `query` names: all that is sent is charged.
 fn named(params: &BTreeMap<String, Value>, query: &str) -> BTreeMap<String, Value> {
@@ -24,6 +24,7 @@ const SLACK: usize = 3 << 20;
 
 #[test]
 fn no_statement_holds_more_than_its_limit() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let mib = |c: &str, n: usize| Value::Str(c.repeat((n << 20) / c.len()));
@@ -91,6 +92,7 @@ fn no_statement_holds_more_than_its_limit() {
 /// What a statement builds is charged once: a value that fits beside its arguments still runs.
 #[test]
 fn a_value_that_fits_is_not_charged_twice() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let params = BTreeMap::from([
