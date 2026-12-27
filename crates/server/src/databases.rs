@@ -893,23 +893,7 @@ impl Databases {
         if self.get(name).is_none() && !self.bulk_publishing(name) {
             return Ok(false);
         }
-        let mut handle = self.take_for_bulk(name)?;
-        let deadline = std::time::Instant::now() + DROP_WAIT;
-        let database = loop {
-            match Arc::try_unwrap(handle) {
-                Ok(database) => break database,
-                Err(back) if std::time::Instant::now() >= deadline => {
-                    self.restore_after_bulk(name, back, false);
-                    return Err(format!(
-                        "queries or transactions still use {name:?} after {} s: nothing was \
-                         dropped, try again",
-                        DROP_WAIT.as_secs()
-                    ));
-                }
-                Err(back) => handle = back,
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let database = self.take_alone(name)?;
         // Its rows must not reach what takes the name next.
         if !self.bulk.end_of(name) {
             self.restore_after_bulk(name, Arc::new(database), true);
@@ -940,6 +924,40 @@ impl Databases {
             eprintln!("database {name}: dropped; its files go at the next start: {error}");
         }
         Ok(true)
+    }
+
+    /// Takes `name` out of service once the work on it ended.
+    fn take_alone(&self, name: &str) -> Result<Database, String> {
+        let mut handle = self.take_for_bulk(name)?;
+        let deadline = std::time::Instant::now() + DROP_WAIT;
+        loop {
+            match Arc::try_unwrap(handle) {
+                Ok(database) => return Ok(database),
+                Err(back) if std::time::Instant::now() >= deadline => {
+                    self.restore_after_bulk(name, back, false);
+                    return Err(format!(
+                        "queries or transactions still use {name:?} after {} s: nothing was \
+                         dropped, try again",
+                        DROP_WAIT.as_secs()
+                    ));
+                }
+                Err(back) => handle = back,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Closes a replica's graph so that its files can be replaced; [`Self::reopen`] ends that.
+    pub(crate) fn close(&self, name: &str) -> Result<(), String> {
+        self.take_alone(name).map(drop)
+    }
+
+    pub(crate) fn reopen(&self, name: &str) -> Result<Arc<Database>, String> {
+        self.publishing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+        self.create(name)
     }
 
     pub(crate) fn damaged(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {

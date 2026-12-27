@@ -237,6 +237,13 @@ pub fn run(
         // stops at once (crash-safe), and before the first accept.
         let stop = termination().map_err(|e| format!("cannot install signal handlers: {e}"))?;
         let stop = crate::standby::stop_or_replaced(stop, copies);
+        let leaving = replica.clone();
+        let stop = async move {
+            stop.await;
+            if let Some(replica) = leaving {
+                replica.hand_over().await;
+            }
+        };
         let stores = Arc::clone(&databases);
         let default_name = loaded.config.server.default_database.clone();
         println!(
@@ -359,7 +366,10 @@ impl brainwire_bolt::session::QueryEngine for NoQueries {
     ) -> Result<(), brainwire_bolt::session::EngineError> {
         Self::refuse()
     }
-    fn route(&mut self, _: Option<&str>) -> Result<String, brainwire_bolt::session::EngineError> {
+    fn route(
+        &mut self,
+        _: Option<&str>,
+    ) -> Result<brainwire_bolt::session::Route, brainwire_bolt::session::EngineError> {
         Self::refuse()
     }
     fn commit(&mut self) -> Result<Option<String>, brainwire_bolt::session::EngineError> {
