@@ -19,6 +19,7 @@ use brainwire_bolt::proxy::Network;
 use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
 
+use crate::availability::{self, AvailabilitySection, Mode, QuorumSection, StandbySection};
 use crate::size::ByteSize;
 
 #[path = "memory_defaults.rs"]
@@ -32,6 +33,9 @@ pub struct Config {
     pub housekeeping: HousekeepingSection,
     pub audit: AuditSection,
     pub jwt: JwtSection,
+    pub(crate) availability: AvailabilitySection,
+    pub(crate) standby: StandbySection,
+    pub(crate) quorum: QuorumSection,
 }
 
 /// Login with signed tokens of an identity provider (docs/token-login.md).
@@ -178,13 +182,30 @@ impl Default for HousekeepingSection {
     }
 }
 
-enum Field<'a> {
+/// A setting with a form of its own.
+pub(crate) trait Written {
+    fn set(&mut self, text: &str) -> Result<(), String>;
+    fn text(&self) -> String;
+}
+
+impl<T: FromStr<Err = String> + ToString> Written for T {
+    fn set(&mut self, text: &str) -> Result<(), String> {
+        *self = text.parse()?;
+        Ok(())
+    }
+    fn text(&self) -> String {
+        self.to_string()
+    }
+}
+
+pub(crate) enum Field<'a> {
     Bool(&'a mut bool),
     U64(&'a mut u64),
     Size(&'a mut ByteSize),
     File(&'a mut Option<PathBuf>),
     Level(&'a mut Level),
     Text(&'a mut String),
+    Other(&'a mut dyn Written),
 }
 
 impl Field<'_> {
@@ -211,6 +232,7 @@ impl Field<'_> {
             }
             Field::File(v) => *v = Some(nonblank_path(key, text.into())?),
             Field::Text(v) => *v = text.to_owned(),
+            Field::Other(v) => v.set(text).map_err(bad)?,
             Field::Level(v) => {
                 *v = LEVELS
                     .iter()
@@ -236,18 +258,22 @@ impl Field<'_> {
                 .map_or("", |(name, _)| name)
                 .to_owned(),
             Field::Text(v) => v.clone(),
+            Field::Other(v) => v.text(),
         }
     }
 }
 
 impl Config {
-    /// The field of a `housekeeping.*`, `audit.*` or `jwt.*` key.
+    /// The field of a key outside `server.*` and `memory.*`.
     fn field(&mut self, key: &str) -> Option<Field<'_>> {
         self.housekeeping
             .fields()
             .into_iter()
             .chain(self.audit.fields())
             .chain(self.jwt.fields())
+            .chain(self.availability.fields())
+            .chain(self.standby.fields())
+            .chain(self.quorum.fields())
             .find_map(|(name, field)| (name == key).then_some(field))
     }
 }
@@ -489,7 +515,7 @@ fn networks<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Network>, Co
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 58] = [
+pub(crate) const KEYS: [&str; 76] = [
     "server.listen",
     "server.data_dir",
     "server.metrics_listen",
@@ -548,7 +574,36 @@ pub(crate) const KEYS: [&str; 58] = [
     "jwt.issuer",
     "jwt.audience",
     "jwt.claim",
+    "availability.mode",
+    "availability.cluster_id",
+    "availability.listen",
+    "availability.token_file",
+    "availability.tls_cert_file",
+    "availability.tls_key_file",
+    "availability.tls_ca_file",
+    "standby.role",
+    "standby.peer",
+    "standby.retention_secs",
+    "standby.min_free",
+    "standby.check_mib_per_sec",
+    "quorum.node_id",
+    "quorum.peers",
+    "quorum.max_log",
+    "quorum.heartbeat_ms",
+    "quorum.election_timeout_ms",
+    "quorum.hand_over_ms",
 ];
+
+/// The mode a key belongs to; `None` for the keys that every server has.
+fn needs_mode(key: &str, mode: Mode) -> Option<bool> {
+    match key.split_once('.')? {
+        ("availability", "mode") => None,
+        ("availability", _) => Some(mode != Mode::Off),
+        ("standby", _) => Some(mode == Mode::Standby),
+        ("quorum", _) => Some(mode == Mode::Quorum),
+        _ => None,
+    }
+}
 
 /// The minimum block cache: below this, RocksDB has no room left for the
 /// memtables it charges inside the cache plus any actual block data.
@@ -576,7 +631,16 @@ pub fn unknown_settings<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String>
                 return None;
             }
             let (section, field) = rest.split_once('_').unwrap_or(("", rest));
-            let sectioned = matches!(section, "SERVER" | "MEMORY" | "HOUSEKEEPING" | "AUDIT");
+            let sectioned = matches!(
+                section,
+                "SERVER"
+                    | "MEMORY"
+                    | "HOUSEKEEPING"
+                    | "AUDIT"
+                    | "AVAILABILITY"
+                    | "STANDBY"
+                    | "QUORUM"
+            );
             let field = if sectioned { field } else { rest };
             let meant = known
                 .iter()
@@ -611,13 +675,19 @@ struct FileConfig {
     server: FileServerSection,
     #[serde(default)]
     memory: FileMemorySection,
-    /// These three are checked key by key against `Config::field`.
+    /// These are checked key by key against `Config::field`.
     #[serde(default)]
     housekeeping: BTreeMap<String, toml::Value>,
     #[serde(default)]
     audit: BTreeMap<String, toml::Value>,
     #[serde(default)]
     jwt: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    availability: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    standby: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    quorum: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -703,13 +773,36 @@ pub fn find_file(cwd: &Path) -> Option<PathBuf> {
 /// Loads detected host/container defaults, then TOML and environment overrides.
 /// File and environment discovery remain the caller's responsibility.
 pub fn load(path: Option<&Path>, env: &BTreeMap<String, String>) -> Result<Loaded, ConfigError> {
-    load_with_limit(path, env, memory_defaults::detect())
+    load_all(path, env, memory_defaults::detect(), None)
 }
 
+/// The configuration of this process: `path` or else `./brainwire.toml`, the environment, and
+/// the file of `--standby-config` or `--cluster-config`.
+pub(crate) fn load_here(
+    path: Option<&Path>,
+    mode_file: Option<(Mode, &Path)>,
+) -> Result<Loaded, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
+    let implicit = find_file(&cwd);
+    let env = std::env::vars().collect();
+    let path = path.or(implicit.as_deref());
+    load_all(path, &env, memory_defaults::detect(), mode_file).map_err(|e| format!("config: {e}"))
+}
+
+#[cfg(test)]
 fn load_with_limit(
     path: Option<&Path>,
     env: &BTreeMap<String, String>,
     limit: Option<memory_defaults::MemoryLimit>,
+) -> Result<Loaded, ConfigError> {
+    load_all(path, env, limit, None)
+}
+
+fn load_all(
+    path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    limit: Option<memory_defaults::MemoryLimit>,
+    mode_file: Option<(Mode, &Path)>,
 ) -> Result<Loaded, ConfigError> {
     let mut config = Config::default();
     let mut sources: BTreeMap<&'static str, Source> =
@@ -751,6 +844,9 @@ fn load_with_limit(
         apply_file(path, &mut config, &mut sources, &mut shares)?;
     }
     apply_env(env, &mut config, &mut sources, &mut shares)?;
+    if let Some((mode, path)) = mode_file {
+        apply_mode_file(mode, path, &mut config, &mut sources)?;
+    }
     let detected = limit.as_ref().map(|limit| limit.bytes);
     resolve_shares(&mut config, &shares, detected)?;
     split_total(&mut config, &mut sources)?;
@@ -766,6 +862,7 @@ fn load_with_limit(
         }
     }
     validate(&config)?;
+    validate_mode(&config, &sources)?;
 
     Ok(Loaded {
         config,
@@ -1156,6 +1253,9 @@ fn apply_file(
         ("housekeeping", &file.housekeeping),
         ("audit", &file.audit),
         ("jwt", &file.jwt),
+        ("availability", &file.availability),
+        ("standby", &file.standby),
+        ("quorum", &file.quorum),
     ];
     for (section, name, value) in sections
         .iter()
@@ -1541,6 +1641,66 @@ fn apply_env(
     Ok(())
 }
 
+/// The file of a mode is no lower or higher than the other sources: where both say something,
+/// they say the same.
+fn apply_mode_file(
+    mode: Mode,
+    path: &Path,
+    config: &mut Config,
+    sources: &mut BTreeMap<&'static str, Source>,
+) -> Result<(), ConfigError> {
+    for (key, text) in availability::read_file(mode, path).map_err(ConfigError::Invalid)? {
+        let mut file = config.clone();
+        let field = file.field(key).expect("every setting of a mode is a key");
+        field.set(key, &text)?;
+        match &sources[key] {
+            Source::Default => {
+                *config = file;
+                sources.insert(key, Source::File(path.to_path_buf()));
+            }
+            other => {
+                let (set, wanted) = (value_text(config, key), value_text(&file, key));
+                if set != wanted {
+                    return Err(ConfigError::Invalid(format!(
+                        "{key} is {set} in {} and {wanted} in {}: keep one of them",
+                        source_text(other),
+                        source_text(&Source::File(path.to_path_buf()))
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A setting of a mode that is not on is a mistake: the server would run without it.
+fn validate_mode(
+    config: &Config,
+    sources: &BTreeMap<&'static str, Source>,
+) -> Result<(), ConfigError> {
+    let mode = config.availability.mode;
+    for key in KEYS {
+        if needs_mode(key, mode) == Some(false) && sources[key] != Source::Default {
+            let wanted = match key.split_once('.') {
+                Some(("availability", _)) => "standby or quorum",
+                Some((section, _)) => section,
+                None => "",
+            };
+            return Err(ConfigError::Invalid(format!(
+                "{key} ({}) needs availability.mode = {wanted}, and the mode is {mode}: set \
+                 BRAINWIRE_AVAILABILITY_MODE, or remove the setting",
+                source_text(&sources[key])
+            )));
+        }
+    }
+    match mode {
+        Mode::Off => Ok(()),
+        Mode::Standby => crate::standby::StandbyConfig::of(config).map(drop),
+        Mode::Quorum => crate::cluster::ClusterConfig::of(config).map(drop),
+    }
+    .map_err(ConfigError::Invalid)
+}
+
 fn auth_file_path(path: PathBuf) -> Result<PathBuf, ConfigError> {
     if path.to_string_lossy().trim().is_empty() {
         return Err(ConfigError::BadValue {
@@ -1720,7 +1880,8 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// A commented TOML file with every key at its default. `load` reads this
+/// A commented TOML file with every key at its default, but for those of a mode that is off
+/// (docs/availability.md). `load` reads this
 /// back to exactly `Config::default()` (see the round-trip test below).
 pub fn default_file() -> String {
     let d = Config::default();
@@ -1886,7 +2047,7 @@ pub fn default_file() -> String {
     )
 }
 
-/// One `(key, value, source)` row per entry in `KEYS`, in that order —
+/// One `(key, value, source)` row per entry in `KEYS` that this server uses, in that order —
 /// `config show`'s only source of what to print; `main.rs` just formats
 /// these rows (fix round 1: this replaces a second, hand-copied key list and
 /// a `loaded.sources[key]` index in `main.rs`, either of which panicked if it
@@ -1898,12 +2059,18 @@ pub fn default_file() -> String {
 /// matching arm in the value lookup (same non-happening case) reads as an
 /// empty value rather than hitting an `unreachable!()`.
 pub fn describe(loaded: &Loaded) -> Vec<(&'static str, String, String)> {
+    let mode = loaded.config.availability.mode;
     KEYS.iter()
         .map(|&key| {
-            let value = value_text(&loaded.config, key);
             let source = loaded.sources.get(key).cloned().unwrap_or(Source::Default);
-            (key, value, source_text(&source))
+            (key, source)
         })
+        // A server with no mode set shows nothing of them.
+        .filter(|(key, source)| match needs_mode(key, mode) {
+            Some(used) => used,
+            None => *key != "availability.mode" || *source != Source::Default,
+        })
+        .map(|(key, source)| (key, value_text(&loaded.config, key), source_text(&source)))
         .collect()
 }
 
@@ -3323,9 +3490,10 @@ mod tests {
                 claim: "email".into(),
             }
         );
+        // The keys of a mode: `every_setting_of_a_mode_comes_from_the_environment`.
         for key in KEYS {
             assert!(
-                matches!(&loaded.sources[key], Source::Env(_)),
+                matches!(&loaded.sources[key], Source::Env(_)) || mode_key(key),
                 "key {key} was not sourced from env"
             );
         }
@@ -3468,7 +3636,352 @@ mod tests {
         let loaded = load(None, &env(&[])).unwrap();
         let rows = describe(&loaded);
         let keys: Vec<&str> = rows.iter().map(|(k, _, _)| *k).collect();
-        assert_eq!(keys, KEYS.to_vec());
+        let every: Vec<&str> = KEYS.into_iter().filter(|key| !mode_key(key)).collect();
+        // The 58 that a server with nothing set has always shown.
+        assert_eq!((keys.len(), &keys), (58, &every));
+        assert!(!default_file().contains("availability"));
+    }
+
+    fn mode_key(key: &str) -> bool {
+        ["availability.", "standby.", "quorum."]
+            .iter()
+            .any(|section| key.starts_with(section))
+    }
+
+    const VOTER: [(&str, &str); 6] = [
+        ("BRAINWIRE_AVAILABILITY_MODE", "quorum"),
+        ("BRAINWIRE_AVAILABILITY_CLUSTER_ID", "graphs"),
+        ("BRAINWIRE_AVAILABILITY_LISTEN", "127.0.0.1:19002"),
+        ("BRAINWIRE_AVAILABILITY_TOKEN_FILE", "/run/peer-token"),
+        ("BRAINWIRE_QUORUM_NODE_ID", "2"),
+        (
+            "BRAINWIRE_QUORUM_PEERS",
+            "3=127.0.0.1:19003/c:7687, 1=127.0.0.1:19001/a:7687,2=127.0.0.1:19002/b:7687",
+        ),
+    ];
+    const PRIMARY: [(&str, &str); 6] = [
+        ("BRAINWIRE_AVAILABILITY_MODE", "standby"),
+        ("BRAINWIRE_AVAILABILITY_CLUSTER_ID", "graphs"),
+        ("BRAINWIRE_AVAILABILITY_LISTEN", "127.0.0.1:7690"),
+        ("BRAINWIRE_AVAILABILITY_TOKEN_FILE", "/run/peer-token"),
+        ("BRAINWIRE_STANDBY_ROLE", "primary"),
+        ("BRAINWIRE_STANDBY_PEER", "127.0.0.1:7691"),
+    ];
+
+    /// `base` with some variables set, or taken away where the value is empty.
+    fn with(base: &[(&str, &str)], more: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut all = env(base);
+        for (name, value) in more {
+            match *value {
+                "" => all.remove(*name),
+                value => all.insert((*name).into(), value.into()),
+            };
+        }
+        all
+    }
+
+    fn refused(env: &BTreeMap<String, String>) -> String {
+        load(None, env).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn every_setting_of_a_mode_comes_from_the_environment() {
+        let tls = [
+            ("BRAINWIRE_AVAILABILITY_TLS_CERT_FILE", "/run/own.crt"),
+            ("BRAINWIRE_AVAILABILITY_TLS_KEY_FILE", "/run/own.key"),
+            ("BRAINWIRE_AVAILABILITY_TLS_CA_FILE", "/run/ca.crt"),
+        ];
+        let tuned = [
+            ("BRAINWIRE_QUORUM_MAX_LOG", "256MiB"),
+            ("BRAINWIRE_QUORUM_HEARTBEAT_MS", "200"),
+            ("BRAINWIRE_QUORUM_ELECTION_TIMEOUT_MS", "1500"),
+            ("BRAINWIRE_QUORUM_HAND_OVER_MS", "9000"),
+        ];
+        let loaded = load(None, &with(&VOTER, &[&tls[..], &tuned].concat())).unwrap();
+        let voter = crate::cluster::ClusterConfig::of(&loaded.config).unwrap();
+        assert_eq!((voter.node_id, voter.cluster_id.as_str()), (2, "graphs"));
+        assert_eq!(voter.max_log_bytes, 256 << 20);
+        assert_eq!(voter.election_timeout_ms, 1500);
+        assert_eq!((voter.heartbeat_ms, voter.hand_over_ms), (200, 9000));
+        assert_eq!(voter.tls.unwrap().key, Path::new("/run/own.key"));
+        let rows = describe(&loaded);
+        let of = |section: &str| rows.iter().filter(|r| r.0.starts_with(section)).count();
+        assert_eq!(
+            (of("availability."), of("quorum."), of("standby.")),
+            (7, 6, 0)
+        );
+        for (key, value, source) in rows.iter().filter(|row| mode_key(row.0)) {
+            assert_eq!(*source, format!("env {}", env_var_name(key)), "{value}");
+        }
+        assert!(rows.iter().any(|row| row.1
+            == "1=127.0.0.1:19001/a:7687,2=127.0.0.1:19002/b:7687,3=127.0.0.1:19003/c:7687"));
+
+        let tuned = [
+            ("BRAINWIRE_STANDBY_RETENTION_SECS", "60"),
+            ("BRAINWIRE_STANDBY_MIN_FREE", "1GiB"),
+            ("BRAINWIRE_STANDBY_CHECK_MIB_PER_SEC", "9"),
+        ];
+        let loaded = load(None, &with(&PRIMARY, &[&tls[..], &tuned].concat())).unwrap();
+        let pair = crate::standby::StandbyConfig::of(&loaded.config).unwrap();
+        assert_eq!((pair.retention_secs, pair.min_free.0), (60, 1 << 30));
+        assert_eq!((pair.check_mib_per_sec, pair.listen.is_some()), (9, true));
+        for (key, _, source) in describe(&loaded).iter().filter(|row| mode_key(row.0)) {
+            assert_eq!(*source, format!("env {}", env_var_name(key)));
+        }
+        // The same settings but for the role: it listens when it is the primary.
+        let standby = with(&PRIMARY, &[("BRAINWIRE_STANDBY_ROLE", "standby")]);
+        let config = load(None, &standby).unwrap().config;
+        let pair = crate::standby::StandbyConfig::of(&config).unwrap();
+        assert!(pair.listen.is_none());
+    }
+
+    #[test]
+    fn a_mode_without_its_settings_keeps_the_defaults_there_were() {
+        let voter = crate::cluster::ClusterConfig::of(&load(None, &env(&VOTER)).unwrap().config);
+        let voter = voter.unwrap();
+        assert_eq!((voter.max_log_bytes, voter.heartbeat_ms), (1 << 30, 100));
+        assert_eq!((voter.election_timeout_ms, voter.hand_over_ms), (500, 3000));
+        let pair = load(None, &env(&PRIMARY)).unwrap().config;
+        let pair = crate::standby::StandbyConfig::of(&pair).unwrap();
+        assert_eq!((pair.retention_secs, pair.min_free.0), (3600, 10 << 30));
+        assert_eq!(pair.check_mib_per_sec, 4);
+    }
+
+    #[test]
+    fn a_pod_name_is_a_voter() {
+        for (name, id) in [("brainwire-0", 1), ("a-b-2", 3), ("3", 3)] {
+            let set = with(&VOTER, &[("BRAINWIRE_QUORUM_NODE_ID", name)]);
+            assert_eq!(load(None, &set).unwrap().config.quorum.node_id.0, id);
+        }
+        for wrong in ["0", "-1", "brainwire", "brainwire-", "brainwire-x"] {
+            let set = with(&VOTER, &[("BRAINWIRE_QUORUM_NODE_ID", wrong)]);
+            assert!(refused(&set).contains("quorum.node_id"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mode_that_cannot_work_is_refused_with_the_setting_to_change() {
+        for (base, name, value, wanted) in [
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_MODE",
+                "on",
+                "off, standby or quorum",
+            ),
+            // Settings of a mode that is not on.
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_MODE",
+                "",
+                "BRAINWIRE_AVAILABILITY_CLUSTER_ID",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_MODE",
+                "standby",
+                "BRAINWIRE_QUORUM_NODE_ID",
+            ),
+            (
+                &PRIMARY,
+                "BRAINWIRE_AVAILABILITY_MODE",
+                "quorum",
+                "BRAINWIRE_STANDBY_ROLE",
+            ),
+            (&VOTER, "BRAINWIRE_STANDBY_PEER", "a:1", "standby.peer"),
+            // Settings that are missing, or not well written.
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_CLUSTER_ID",
+                "",
+                "availability.cluster_id",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_LISTEN",
+                "",
+                "availability.listen",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_TOKEN_FILE",
+                "",
+                "availability.token_file",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_TOKEN_FILE",
+                " ",
+                "availability.token_file",
+            ),
+            (&VOTER, "BRAINWIRE_QUORUM_NODE_ID", "", "quorum.node_id"),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_NODE_ID",
+                "4",
+                "not a configured voter",
+            ),
+            (&VOTER, "BRAINWIRE_QUORUM_PEERS", "", "quorum.peers"),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_PEERS",
+                "a:1,b:1,c:1",
+                "ID=HOST:PORT",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_PEERS",
+                "1=a:1,2=b:1",
+                "exactly three",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_TLS_KEY_FILE",
+                "/k",
+                "together",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_AVAILABILITY_LISTEN",
+                "0.0.0.0:19002",
+                "mutual TLS",
+            ),
+            (&PRIMARY, "BRAINWIRE_STANDBY_ROLE", "", "standby.role"),
+            (&PRIMARY, "BRAINWIRE_STANDBY_PEER", "", "standby.peer"),
+            (
+                &PRIMARY,
+                "BRAINWIRE_AVAILABILITY_LISTEN",
+                "",
+                "availability.listen",
+            ),
+            (
+                &PRIMARY,
+                "BRAINWIRE_AVAILABILITY_LISTEN",
+                "db1:7690",
+                "IP:PORT",
+            ),
+            // Values out of bounds, or that break the protocol.
+            (&VOTER, "BRAINWIRE_QUORUM_MAX_LOG", "1KiB", "quorum.max_log"),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_HEARTBEAT_MS",
+                "10",
+                "quorum.heartbeat_ms",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_HEARTBEAT_MS",
+                "200",
+                "three times",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_ELECTION_TIMEOUT_MS",
+                "150",
+                "three times",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_ELECTION_TIMEOUT_MS",
+                "1000",
+                "quorum.hand_over_ms",
+            ),
+            (
+                &VOTER,
+                "BRAINWIRE_QUORUM_HAND_OVER_MS",
+                "1000",
+                "four times",
+            ),
+            (
+                &PRIMARY,
+                "BRAINWIRE_STANDBY_RETENTION_SECS",
+                "0",
+                "standby.retention_secs",
+            ),
+            (
+                &PRIMARY,
+                "BRAINWIRE_STANDBY_CHECK_MIB_PER_SEC",
+                "2048",
+                "check_mib_per_sec",
+            ),
+        ] {
+            let error = refused(&with(base, &[(name, value)]));
+            assert!(error.contains(wanted), "{name}={value}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_a_mode_and_a_variable_must_say_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cluster.toml");
+        let text = "node_id = 2\ncluster_id = 'graphs'\nlisten = '127.0.0.1:19002'\n\
+                    token_file = '/run/peer-token'\nheartbeat_ms = 90\n\
+                    [[peers]]\nid = 1\naddress = '127.0.0.1:19001'\n\
+                    [[peers]]\nid = 2\naddress = '127.0.0.1:19002'\n\
+                    [[peers]]\nid = 3\naddress = '127.0.0.1:19003'\n";
+        std::fs::write(&file, text).unwrap();
+        let read = |set: &[(&str, &str)]| {
+            load_all(None, &env(set), None, Some((Mode::Quorum, file.as_path())))
+        };
+        let loaded = read(&[
+            // The same, written in another way, and what the file does not say.
+            ("BRAINWIRE_QUORUM_NODE_ID", "brainwire-1"),
+            ("BRAINWIRE_QUORUM_MAX_LOG", "2GiB"),
+        ])
+        .unwrap();
+        assert_eq!(loaded.config.quorum.max_log.0, 2 << 30);
+        assert_eq!(loaded.config.quorum.heartbeat_ms, 90);
+        assert_eq!(loaded.sources["quorum.peers"], Source::File(file.clone()));
+        for (name, value) in [
+            ("BRAINWIRE_AVAILABILITY_MODE", "off"),
+            ("BRAINWIRE_AVAILABILITY_MODE", "standby"),
+            ("BRAINWIRE_AVAILABILITY_CLUSTER_ID", "others"),
+            ("BRAINWIRE_QUORUM_NODE_ID", "3"),
+            ("BRAINWIRE_QUORUM_HEARTBEAT_MS", "100"),
+        ] {
+            let error = read(&[(name, value)]).unwrap_err().to_string();
+            let both = error.contains(name) && error.contains(&file.display().to_string());
+            assert!(both && error.contains("keep one of them"), "{error}");
+        }
+        std::fs::write(&file, format!("max_log_byte = 1\n{text}")).unwrap();
+        let error = read(&[]).unwrap_err().to_string();
+        assert!(error.contains("max_log_byte"), "{error}");
+    }
+
+    #[test]
+    fn the_config_file_sets_a_mode_too_and_a_variable_overrides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        let text = "[availability]\nmode = 'quorum'\ncluster_id = 'graphs'\n\
+                    listen = '127.0.0.1:19002'\ntoken_file = '/run/peer-token'\n\
+                    [quorum]\nnode_id = 2\nmax_log = '2GiB'\n\
+                    peers = '1=127.0.0.1:19001,2=127.0.0.1:19002,3=127.0.0.1:19003'\n";
+        std::fs::write(&file, text).unwrap();
+        let set = env(&[("BRAINWIRE_QUORUM_MAX_LOG", "3GiB")]);
+        let quorum = load(Some(&file), &set).unwrap().config.quorum;
+        assert_eq!((quorum.node_id.0, quorum.max_log.0), (2, 3 << 30));
+    }
+
+    #[test]
+    fn a_misspelled_setting_of_a_mode_is_named() {
+        let names = [
+            "BRAINWIRE_QUORUM_ELECTION_TIMEOUT",
+            "BRAINWIRE_QUORUM_CLUSTER_ID",
+            "BRAINWIRE_STANDBY_PEERS",
+            "BRAINWIRE_AVAILABILITY_ROLE",
+            // A Kubernetes service of that name.
+            "BRAINWIRE_QUORUM_SERVICE_HOST",
+            "BRAINWIRE_QUORUM_PORT_7687_TCP",
+        ];
+        let is_not = "is not a setting and is ignored";
+        assert_eq!(
+            unknown_settings(names.into_iter()),
+            [
+                format!("BRAINWIRE_AVAILABILITY_ROLE {is_not}; did you mean BRAINWIRE_STANDBY_ROLE?"),
+                format!("BRAINWIRE_QUORUM_CLUSTER_ID {is_not}; did you mean BRAINWIRE_AVAILABILITY_CLUSTER_ID?"),
+                format!("BRAINWIRE_QUORUM_ELECTION_TIMEOUT {is_not}"),
+                format!("BRAINWIRE_STANDBY_PEERS {is_not}; did you mean BRAINWIRE_QUORUM_PEERS?"),
+            ]
+        );
     }
 
     #[test]

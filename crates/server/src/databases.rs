@@ -191,7 +191,7 @@ impl Databases {
             .exists()
         {
             return Err(
-                "cluster stores require serve --cluster-config; standalone access is refused"
+                "cluster stores require availability.mode = quorum (serve --cluster-config); standalone access is refused"
                     .into(),
             );
         }

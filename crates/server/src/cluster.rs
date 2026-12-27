@@ -22,11 +22,12 @@ use openraft::{BasicNode, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::availability::{self, Mode};
 use crate::config::Config;
 use crate::databases::Databases;
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The settings of `availability.mode = quorum`, checked.
+#[derive(Clone)]
 pub(crate) struct ClusterConfig {
     pub node_id: u64,
     pub cluster_id: String,
@@ -34,12 +35,10 @@ pub(crate) struct ClusterConfig {
     pub peers: Vec<Peer>,
     pub token_file: PathBuf,
     pub tls: Option<TlsConfig>,
-    #[serde(default = "log_capacity")]
     pub max_log_bytes: u64,
-}
-
-fn log_capacity() -> u64 {
-    1 << 30
+    pub heartbeat_ms: u64,
+    pub election_timeout_ms: u64,
+    pub hand_over_ms: u64,
 }
 
 fn running_diagnostic(status: &network::ClusterStatus) -> &'static str {
@@ -86,7 +85,7 @@ fn retained_log_capacity(status: Option<&network::ClusterStatus>) -> serde_json:
     })
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Peer {
     pub id: u64,
@@ -114,39 +113,92 @@ struct Identity {
 }
 
 impl ClusterConfig {
-    pub(crate) fn load(path: &Path) -> Result<Self, String> {
-        let bytes = bounded_read(path, 64 << 10)?;
-        let text =
-            std::str::from_utf8(&bytes).map_err(|_| "cluster configuration must be UTF-8")?;
-        if text.len() > 64 << 10 {
-            return Err("cluster configuration exceeds 64 KiB".into());
+    pub(crate) fn of(config: &Config) -> Result<Self, String> {
+        let (shared, quorum) = (&config.availability, &config.quorum);
+        if shared.mode != Mode::Quorum {
+            return Err(
+                "this server is not one of three voters: set BRAINWIRE_AVAILABILITY_MODE=quorum \
+                 and the BRAINWIRE_QUORUM_* settings, or name a file with --cluster-config"
+                    .into(),
+            );
         }
-        let config: Self = toml::from_str(text).map_err(|_| "invalid cluster configuration")?;
-        config.members()?;
-        if config.cluster_id.is_empty()
-            || config.cluster_id.len() > 128
-            || !config
+        for (key, unset) in [
+            ("availability.cluster_id", shared.cluster_id.is_empty()),
+            ("availability.listen", shared.listen.is_empty()),
+            ("quorum.node_id", quorum.node_id.0 == 0),
+            ("quorum.peers", quorum.peers.0.is_empty()),
+        ] {
+            if unset {
+                return Err(availability::missing(key, shared.mode));
+            }
+        }
+        Self {
+            node_id: quorum.node_id.0,
+            cluster_id: shared.cluster_id.clone(),
+            listen: shared.listen.clone(),
+            peers: quorum.peers.0.clone(),
+            token_file: shared.token_file()?,
+            tls: shared.tls()?,
+            max_log_bytes: quorum.max_log.0,
+            heartbeat_ms: quorum.heartbeat_ms,
+            election_timeout_ms: quorum.election_timeout_ms,
+            hand_over_ms: quorum.hand_over_ms,
+        }
+        .check()
+    }
+
+    fn check(self) -> Result<Self, String> {
+        self.members()?;
+        if self.cluster_id.len() > 128
+            || !self
                 .cluster_id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
         {
             return Err("invalid cluster identity".into());
         }
-        let listener: std::net::SocketAddr = config
+        let listener: std::net::SocketAddr = self
             .listen
             .parse()
             .map_err(|_| "cluster listen must be IP:PORT")?;
         if listener.port() == 0 {
             return Err("cluster listen port must be nonzero".into());
         }
-        if !listener.ip().is_loopback() && config.tls.is_none() {
-            return Err("non-loopback peer listener requires mutual TLS".into());
+        if !listener.ip().is_loopback() && self.tls.is_none() {
+            return Err(
+                "non-loopback peer listener requires mutual TLS: availability.tls_cert_file, \
+                 availability.tls_key_file and availability.tls_ca_file"
+                    .into(),
+            );
         }
-        config.bolt_addresses()?;
-        if !((1 << 20)..=(64_u64 << 30)).contains(&config.max_log_bytes) {
-            return Err("max_log_bytes must be between 1 MiB and 64 GiB".into());
+        self.bolt_addresses()?;
+        if !((1 << 20)..=(64_u64 << 30)).contains(&self.max_log_bytes) {
+            return Err("quorum.max_log (max_log_bytes) must be between 1 MiB and 64 GiB".into());
         }
-        Ok(config)
+        let (heartbeat, election) = (self.heartbeat_ms, self.election_timeout_ms);
+        if !(50..=5000).contains(&heartbeat) || election > 30_000 {
+            return Err(
+                "quorum.heartbeat_ms must be between 50 and 5000, and quorum.election_timeout_ms \
+                 at most 30000"
+                    .into(),
+            );
+        }
+        // One heartbeat that comes late must not start an election.
+        if election < heartbeat * 3 {
+            return Err(format!(
+                "quorum.election_timeout_ms ({election}) must be at least three times \
+                 quorum.heartbeat_ms ({heartbeat}), or a late heartbeat costs the leader its place"
+            ));
+        }
+        // The next leader waits two election timeouts first (`snapshot::take_over`).
+        if self.hand_over_ms < election * 4 || self.hand_over_ms > 120_000 {
+            return Err(format!(
+                "quorum.hand_over_ms ({}) must be at least four times quorum.election_timeout_ms \
+                 ({election}), the time the next leader needs, and at most 120000",
+                self.hand_over_ms
+            ));
+        }
+        Ok(self)
     }
 
     fn bolt_addresses(&self) -> Result<BTreeMap<u64, String>, String> {
@@ -253,8 +305,11 @@ const CONSENSUS_STORE: &str = ".brainwire-raft";
 const REPLACING: &str = ".brainwire-replacing";
 /// Starts a commit error that says that nothing was written.
 pub(crate) const NOT_APPLIED: &str = "not applied: ";
-/// How long a leader that stops waits for the next one.
-const HAND_OVER: Duration = Duration::from_secs(3);
+
+/// Whether `root` is the directory of a voter.
+pub(crate) fn provisioned(root: &Path) -> bool {
+    root.join(IDENTITY).is_file()
+}
 
 /// Ends what a stop left of a snapshot, before any graph is opened.
 fn finish_snapshot(root: &Path) -> Result<(), String> {
@@ -282,6 +337,8 @@ pub(crate) struct Replica {
     settings: Arc<TransportSettings>,
     bolt: BTreeMap<u64, String>,
     leaving: AtomicBool,
+    /// How long a leader that stops waits for the next one.
+    hand_over: Duration,
 }
 
 impl Replica {
@@ -336,9 +393,9 @@ impl Replica {
         }
         let raft_config = openraft::Config {
             cluster_name: cluster.cluster_id.clone(),
-            heartbeat_interval: 100,
-            election_timeout_min: 500,
-            election_timeout_max: 1000,
+            heartbeat_interval: cluster.heartbeat_ms,
+            election_timeout_min: cluster.election_timeout_ms,
+            election_timeout_max: cluster.election_timeout_ms * 2,
             max_payload_entries: 1,
             // `snapshot::compact` decides both, by the size of the log.
             snapshot_policy: SnapshotPolicy::Never,
@@ -365,6 +422,7 @@ impl Replica {
             settings: settings.clone(),
             bolt: cluster.bolt_addresses()?,
             leaving: AtomicBool::new(false),
+            hand_over: Duration::from_millis(cluster.hand_over_ms),
         });
         tokio::spawn(snapshot::compact(raft.clone(), storage.clone()));
         tokio::spawn(async move {
@@ -418,7 +476,7 @@ impl Replica {
             return;
         }
         self.leaving.store(true, Ordering::SeqCst);
-        let handed = tokio::time::timeout(HAND_OVER, async {
+        let handed = tokio::time::timeout(self.hand_over, async {
             let _writer = self.writers.acquire().await;
             let mut metrics = self.raft.metrics();
             self.raft.runtime_config().heartbeat(false);
@@ -455,7 +513,7 @@ impl Replica {
 
     async fn while_leaving(&self) -> Result<(), String> {
         if self.leaving.load(Ordering::SeqCst) {
-            let _ = tokio::time::timeout(HAND_OVER, self.writers.acquire()).await;
+            let _ = tokio::time::timeout(self.hand_over, self.writers.acquire()).await;
             return Err("this server stops; another voter leads".into());
         }
         Ok(())
@@ -679,65 +737,81 @@ pub(crate) fn probe(config: &ClusterConfig, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Independent samples do not establish a quorum or a write/read readiness barrier.
-pub(crate) fn inspect(config: &ClusterConfig) -> Result<(), String> {
+/// What a voter said of itself when asked.
+pub(crate) enum Sample {
+    Unavailable,
+    Invalid,
+    Status(Box<network::ClusterStatus>),
+}
+
+/// Asks the three voters at the same time; each with its number and the milliseconds it took.
+pub(crate) fn sample(config: &ClusterConfig) -> Result<Vec<(u64, f64, Sample)>, String> {
     let settings = config.transport()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "cannot start inspection runtime")?;
     let expected = settings.peers().keys().copied().collect::<Vec<_>>();
-    let mut samples = runtime.block_on(async {
-        // Transport validation guarantees exactly three voters; poll all before waiting.
-        let settings_ref = &settings;
-        let request = |node_id| async move {
+    let ask = |node_id| {
+        let (settings, expected) = (&settings, &expected);
+        async move {
             let started = Instant::now();
-            let response = network::request(settings_ref, node_id, RpcRequest::Status).await;
-            (started.elapsed().as_secs_f64() * 1_000.0, response)
-        };
-        let responses = tokio::join!(
-            request(expected[0]),
-            request(expected[1]),
-            request(expected[2]),
-        );
-        let mut samples = Vec::new();
-        for (&node_id, (response_time_ms, response)) in expected
-            .iter()
-            .zip([responses.0, responses.1, responses.2])
-        {
+            let response = network::request(settings, node_id, RpcRequest::Status).await;
             let sample = match response {
-                Ok(RpcResponse::Status(status)) => {
-                    let initialized = status.membership == expected;
-                    let uninitialized = status.membership.is_empty()
-                        && status.last_applied.is_none()
-                        && status.committed_index.is_none();
-                    let valid = status.cluster_id == config.cluster_id
-                        && status.node_id == node_id
-                        && (initialized || uninitialized)
-                        && status.leader.is_none_or(|id| expected.contains(&id))
-                        && matches!(status.state.as_str(), "Learner" | "Follower" | "Candidate" | "Leader" | "Shutdown")
-                        && valid_running_state(&status)
-                        && ((1 << 20)..=(64_u64 << 30)).contains(&status.max_log_bytes)
-                        && status.log_remaining_bytes == status.max_log_bytes.saturating_sub(status.log_bytes);
-                    if valid {
-                        serde_json::json!({"node_id":node_id,"response_time_ms":response_time_ms,
-                            "initialized":initialized,
-                            "retained_log_capacity":retained_log_capacity(Some(&status)),
-                            "diagnostic":if status.running { "sampled" } else { running_diagnostic(&status) },"status":status})
-                    } else {
-                        serde_json::json!({"node_id":node_id,"response_time_ms":response_time_ms,
-                            "retained_log_capacity":retained_log_capacity(None),
-                            "diagnostic":"invalid_status","status":null})
-                    }
+                Ok(RpcResponse::Status(status)) if credible(config, expected, node_id, &status) => {
+                    Sample::Status(Box::new(status))
                 }
-                _ => serde_json::json!({"node_id":node_id,"response_time_ms":response_time_ms,
-                    "retained_log_capacity":retained_log_capacity(None),
-                    "diagnostic":"unavailable","status":null}),
+                Ok(RpcResponse::Status(_)) => Sample::Invalid,
+                _ => Sample::Unavailable,
             };
-            samples.push(sample);
+            (node_id, started.elapsed().as_secs_f64() * 1_000.0, sample)
         }
-        samples
-    });
+    };
+    // Transport validation guarantees exactly three voters; poll all before waiting.
+    let samples = runtime
+        .block_on(async { tokio::join!(ask(expected[0]), ask(expected[1]), ask(expected[2])) });
+    Ok(vec![samples.0, samples.1, samples.2])
+}
+
+fn credible(
+    config: &ClusterConfig,
+    expected: &[u64],
+    node_id: u64,
+    status: &network::ClusterStatus,
+) -> bool {
+    let uninitialized = status.membership.is_empty()
+        && status.last_applied.is_none()
+        && status.committed_index.is_none();
+    status.cluster_id == config.cluster_id
+        && status.node_id == node_id
+        && (status.membership == expected || uninitialized)
+        && status.leader.is_none_or(|id| expected.contains(&id))
+        && matches!(
+            status.state.as_str(),
+            "Learner" | "Follower" | "Candidate" | "Leader" | "Shutdown"
+        )
+        && valid_running_state(status)
+        && ((1 << 20)..=(64_u64 << 30)).contains(&status.max_log_bytes)
+        && status.log_remaining_bytes == status.max_log_bytes.saturating_sub(status.log_bytes)
+}
+
+/// Independent samples do not establish a quorum or a write/read readiness barrier.
+pub(crate) fn inspect(config: &ClusterConfig) -> Result<(), String> {
+    let mut samples = Vec::new();
+    for (node_id, response_time_ms, sample) in sample(config)? {
+        samples.push(match sample {
+            Sample::Status(status) => {
+                serde_json::json!({"node_id":node_id,"response_time_ms":response_time_ms,
+                    "initialized":!status.membership.is_empty(),
+                    "retained_log_capacity":retained_log_capacity(Some(&status)),
+                    "diagnostic":if status.running { "sampled" } else { running_diagnostic(&status) },"status":status})
+            }
+            other => serde_json::json!({"node_id":node_id,"response_time_ms":response_time_ms,
+                "retained_log_capacity":retained_log_capacity(None),
+                "diagnostic":if matches!(other, Sample::Invalid) { "invalid_status" } else { "unavailable" },
+                "status":null}),
+        });
+    }
     let complete = samples
         .iter()
         .all(|sample| sample["diagnostic"] == "sampled");
@@ -871,16 +945,14 @@ fn check(database: &Database) -> Result<String, String> {
     application::logical_digest(database)
 }
 
-pub(crate) fn audit(cluster: &ClusterConfig, config_path: &Path) -> Result<(), String> {
-    let loaded = crate::config::load(Some(config_path), &std::env::vars().collect())
-        .map_err(|_| "invalid server configuration")?;
-    let root = &loaded.config.server.data_dir;
+pub(crate) fn audit(cluster: &ClusterConfig, config: &Config) -> Result<(), String> {
+    let root = &config.server.data_dir;
     if !root.join(IDENTITY).is_file() {
         return Err("not a cluster data directory".into());
     }
     cluster.bind_identity(root)?;
     let graphs = application::read_registry(&root.join(application::REGISTRY_FILE))?;
-    let resources = offline_resources(&loaded.config)?;
+    let resources = offline_resources(config)?;
     let mut results = BTreeMap::new();
     for name in graphs.keys() {
         let path = root.join(name);
@@ -961,11 +1033,9 @@ fn seed(config: &Config, from: &Path) -> Result<(), String> {
 /// Makes this voter a copy of the leader, in place of the one that lost its disk. The identity
 /// is written last: until then `serve` refuses the directory, so nothing votes before it holds
 /// everything the lost voter could have promised (see `snapshot::refuse`).
-pub(crate) fn replace(cluster: &ClusterConfig, config_path: &Path) -> Result<(), String> {
-    let loaded = crate::config::load(Some(config_path), &std::env::vars().collect())
-        .map_err(|_| "invalid server configuration")?;
+pub(crate) fn replace(cluster: &ClusterConfig, config: &Config) -> Result<(), String> {
     let settings = cluster.transport()?;
-    let root = &loaded.config.server.data_dir;
+    let root = &config.server.data_dir;
     let io = |e: std::io::Error| format!("cannot prepare {}: {e}", root.display());
     std::fs::create_dir_all(root).map_err(io)?;
     let started = root.join(REPLACING);
@@ -1000,7 +1070,7 @@ pub(crate) fn replace(cluster: &ClusterConfig, config_path: &Path) -> Result<(),
     application::move_graphs(&incoming.join(GRAPHS), root)?;
     std::fs::rename(incoming.join(CONSENSUS), root.join(CONSENSUS_STORE)).map_err(io)?;
     application::sync_dir(root)?;
-    let databases = Arc::new(Databases::open_replica(&loaded.config)?);
+    let databases = Arc::new(Databases::open_replica(config)?);
     let app = Arc::new(application::GraphApplication::open(databases, root)?);
     let storage = Storage::open(root.join(CONSENSUS_STORE), cluster.max_log_bytes, app)
         .map_err(|e| format!("the copy does not open: {e}"))?;
@@ -1053,19 +1123,16 @@ async fn copy_leader(settings: &TransportSettings, into: &Path) -> Result<u64, S
 
 pub(crate) fn provision(
     cluster: &ClusterConfig,
-    config_path: &Path,
+    config: &Config,
     from: Option<&Path>,
 ) -> Result<(), String> {
-    let loaded = crate::config::load(Some(config_path), &std::env::vars().collect())
-        .map_err(|_| "invalid server configuration")?;
-    loaded
-        .config
+    config
         .server
         .auth_file
         .as_ref()
         .ok_or("replicated serving requires server.auth_file")?;
     cluster.transport()?;
-    let root = &loaded.config.server.data_dir;
+    let root = &config.server.data_dir;
     if root.exists()
         && std::fs::read_dir(root)
             .map_err(|_| "cannot inspect new member directory")?
@@ -1076,9 +1143,9 @@ pub(crate) fn provision(
     }
     cluster.bind_identity(root)?;
     if let Some(from) = from {
-        seed(&loaded.config, from)?;
+        seed(config, from)?;
     }
-    let databases = Arc::new(Databases::open_replica(&loaded.config)?);
+    let databases = Arc::new(Databases::open_replica(config)?);
     let app = Arc::new(application::GraphApplication::open(databases, root)?);
     let storage = Storage::open(root.join(CONSENSUS_STORE), cluster.max_log_bytes, app)
         .map_err(|_| "cannot provision durable consensus storage")?;
@@ -1192,6 +1259,9 @@ mod config_tests {
                 token_file: "unused".into(),
                 tls: None,
                 max_log_bytes: 1 << 20,
+                heartbeat_ms: 100,
+                election_timeout_ms: 500,
+                hand_over_ms: 3000,
             }
             .bolt_addresses()
         };
@@ -1240,14 +1310,14 @@ address = "127.0.0.1:19003"
                 ),
             )
             .unwrap();
-            let loaded = ClusterConfig::load(&path);
+            let file = Some((super::Mode::Quorum, path.as_path()));
+            let loaded = crate::config::load_here(None, file);
             if valid {
                 assert!(loaded.is_ok(), "valid listener {listen} rejected");
             } else {
-                assert_eq!(
-                    loaded.err().as_deref(),
-                    Some("cluster listen port must be nonzero")
-                );
+                assert!(loaded
+                    .unwrap_err()
+                    .ends_with("cluster listen port must be nonzero"));
             }
         }
     }

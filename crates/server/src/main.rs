@@ -5,6 +5,7 @@ extern crate brainwire_core;
 
 mod admin;
 mod auth_setup;
+mod availability;
 mod bulk_session;
 mod client_auth;
 mod cluster;
@@ -28,11 +29,13 @@ mod remote_memory;
 mod serve;
 mod size;
 mod standby;
+mod status;
 mod temporal_pack;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use availability::Mode;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -67,12 +70,8 @@ enum Commands {
     },
     /// Serve named durable databases over Bolt/Cypher.
     Serve {
-        /// Static three-voter cluster configuration; omitted keeps standalone serving.
-        #[arg(long)]
-        cluster_config: Option<PathBuf>,
-        /// Experimental: keep a copy of every graph on a second server, or be that server.
-        #[arg(long, conflicts_with = "cluster_config")]
-        standby_config: Option<PathBuf>,
+        #[command(flatten)]
+        files: ModeFiles,
         /// Config file; otherwise uses ./brainwire.toml. Environment overrides it.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -84,6 +83,17 @@ enum Commands {
         #[arg(long, conflicts_with = "cluster_config")]
         refuse_empty: bool,
     },
+    /// What this server is, whether it is healthy, who leads, how far behind the others are, and
+    /// what to do when something is wrong. Fails unless all is well.
+    Status {
+        /// Config file of the server; otherwise uses ./brainwire.toml. Environment overrides it.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(flatten)]
+        files: ModeFiles,
+        #[arg(long)]
+        json: bool,
+    },
     /// Look at an experimental standby, or make it the primary.
     Standby {
         #[command(subcommand)]
@@ -91,8 +101,13 @@ enum Commands {
     },
     /// Administer an authenticated private consensus endpoint.
     Cluster {
+        /// Its configuration as a file; otherwise the BRAINWIRE_AVAILABILITY_* and
+        /// BRAINWIRE_QUORUM_* variables, or the config file.
         #[arg(long)]
-        cluster_config: PathBuf,
+        cluster_config: Option<PathBuf>,
+        /// Config file of the server; otherwise uses ./brainwire.toml. Environment overrides it.
+        #[arg(long, global = true)]
+        config: Option<PathBuf>,
         #[command(subcommand)]
         command: ClusterCommands,
     },
@@ -196,6 +211,25 @@ enum Commands {
     },
 }
 
+/// The older way to set `availability.mode`: a file of its own for each mode.
+#[derive(clap::Args)]
+struct ModeFiles {
+    /// Be one of three voters, configured by this file and not by variables.
+    #[arg(long)]
+    cluster_config: Option<PathBuf>,
+    /// Experimental: keep a copy of every graph on a second server, or be that server, configured
+    /// by this file and not by variables.
+    #[arg(long, conflicts_with = "cluster_config")]
+    standby_config: Option<PathBuf>,
+}
+
+impl ModeFiles {
+    fn chosen(&self) -> Option<(Mode, &Path)> {
+        let cluster = self.cluster_config.as_deref().map(|p| (Mode::Quorum, p));
+        cluster.or(self.standby_config.as_deref().map(|p| (Mode::Standby, p)))
+    }
+}
+
 #[derive(Subcommand)]
 enum AuthCommands {
     /// Initialize a new private directory; never overwrites credentials.
@@ -226,9 +260,10 @@ enum StandbyCommands {
         /// Config file of that server; otherwise uses ./brainwire.toml.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Its standby configuration, of either role.
+        /// Its standby configuration as a file, of either role; otherwise the
+        /// BRAINWIRE_AVAILABILITY_* and BRAINWIRE_STANDBY_* variables, or the config file.
         #[arg(long)]
-        standby_config: PathBuf,
+        standby_config: Option<PathBuf>,
         /// Promote in spite of the problems found. The old primary has to be off: what it wrote
         /// after the last copied position is lost.
         #[arg(long)]
@@ -249,8 +284,6 @@ enum ClusterCommands {
     Status,
     /// Provision one new voter once, before cluster initialization; never reuse lost IDs.
     Provision {
-        #[arg(long)]
-        config: PathBuf,
         /// Data directory of a stopped standalone server: the voter starts with its graphs.
         /// Give every voter the same one, then `init` with the schema file this names.
         #[arg(long)]
@@ -258,15 +291,9 @@ enum ClusterCommands {
     },
     /// Rebuild this voter, which lost its disk, from the leader. Its data directory is empty,
     /// it does not run, and both other voters do.
-    Replace {
-        #[arg(long)]
-        config: PathBuf,
-    },
+    Replace,
     /// Audit committed graphs offline after stopping every replica.
-    Audit {
-        #[arg(long)]
-        config: PathBuf,
-    },
+    Audit,
     /// Initialize the configured three voters, then commit initial graph schemas.
     Init {
         #[arg(long)]
@@ -541,23 +568,19 @@ fn raise_open_files() -> u64 {
 }
 
 fn run_standby(command: StandbyCommands) -> Result<(), String> {
-    let load = |file: Option<PathBuf>| {
-        let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
-        let file = file.or_else(|| config::find_file(&cwd));
-        let loaded = config::load(file.as_deref(), &std::env::vars().collect());
-        Ok::<_, String>(loaded.map_err(|e| format!("config: {e}"))?.config)
-    };
     match command {
         StandbyCommands::Status { config, json } => {
-            standby::print_status(&load(config)?.server.data_dir, json)
+            let loaded = config::load_here(config.as_deref(), None)?;
+            standby::print_status(&loaded.config.server.data_dir, json)
         }
         StandbyCommands::Promote {
             config,
             standby_config,
             force,
         } => {
-            let pair = standby::StandbyConfig::load(&standby_config)?;
-            standby::promote(&load(config)?, &pair, force)
+            let file = standby_config.as_deref().map(|path| (Mode::Standby, path));
+            let config = config::load_here(config.as_deref(), file)?.config;
+            standby::promote(&config, &standby::StandbyConfig::ready(&config)?, force)
         }
     }
 }
@@ -588,8 +611,7 @@ fn main() {
         } => probe::run(&address, mode, timeout_ms, proxy_protocol),
         Commands::Serve {
             config,
-            cluster_config,
-            standby_config,
+            files,
             allow_unauthenticated_remote,
             refuse_empty,
         } => {
@@ -598,17 +620,22 @@ fn main() {
             }
             serve::run(
                 config.as_deref(),
-                cluster_config.as_deref(),
-                standby_config.as_deref(),
+                files.chosen(),
                 allow_unauthenticated_remote,
                 refuse_empty,
             )
         }
         Commands::Standby { command } => run_standby(command),
+        Commands::Status {
+            config,
+            files,
+            json,
+        } => status::run(config.as_deref(), files.chosen(), json),
         Commands::Cluster {
             cluster_config,
+            config,
             command,
-        } => run_cluster(&cluster_config, command),
+        } => run_cluster(cluster_config.as_deref(), config.as_deref(), command),
         Commands::Cypher {
             database,
             query,
@@ -868,42 +895,26 @@ fn run_config_show(explicit_path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
+fn run_cluster(
+    file: Option<&Path>,
+    server_config: Option<&Path>,
+    command: ClusterCommands,
+) -> Result<(), String> {
     use brainwire_replication::{
         network::{RpcRequest, RpcResponse},
         Command,
     };
-    let config = cluster::ClusterConfig::load(path)?;
-    if let ClusterCommands::Provision {
-        config: server_config,
-        from,
-    } = &command
-    {
-        return cluster::provision(&config, server_config, from.as_deref());
-    }
-    if let ClusterCommands::Replace {
-        config: server_config,
-    } = &command
-    {
-        return cluster::replace(&config, server_config);
-    }
-    if let ClusterCommands::Audit {
-        config: server_config,
-    } = &command
-    {
-        return cluster::audit(&config, server_config);
-    }
-    if let ClusterCommands::Probe { kind } = &command {
-        return cluster::probe(&config, kind);
-    }
-    if matches!(command, ClusterCommands::Inspect) {
-        return cluster::inspect(&config);
-    }
+    let file = file.map(|path| (Mode::Quorum, path));
+    let server = config::load_here(server_config, file)?.config;
+    let config = cluster::ClusterConfig::of(&server)?;
     let response = match command {
-        ClusterCommands::Inspect | ClusterCommands::Probe { .. } => unreachable!(),
-        ClusterCommands::Audit { .. }
-        | ClusterCommands::Provision { .. }
-        | ClusterCommands::Replace { .. } => unreachable!(),
+        ClusterCommands::Provision { from } => {
+            return cluster::provision(&config, &server, from.as_deref())
+        }
+        ClusterCommands::Replace => return cluster::replace(&config, &server),
+        ClusterCommands::Audit => return cluster::audit(&config, &server),
+        ClusterCommands::Probe { kind } => return cluster::probe(&config, &kind),
+        ClusterCommands::Inspect => return cluster::inspect(&config),
         ClusterCommands::Status => cluster::control(&config, RpcRequest::Status)?,
         ClusterCommands::Request { id } => {
             cluster::control(&config, RpcRequest::Lookup { request_id: id })?
