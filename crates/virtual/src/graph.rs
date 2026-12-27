@@ -865,7 +865,7 @@ impl VirtualTxn {
             return Err(VirtualError::ReadOnly);
         }
         let g = &self.graph;
-        if !explain && discovery::is_discovery(&parsed) {
+        if !explain && discovery::is_discovery(parsed) {
             let host = discovery::host()
                 .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
             let mut catalog = discovery::catalog(&g.mapping, &g.property_types);
@@ -911,7 +911,7 @@ impl VirtualTxn {
             decimal_columns: g.decimal_columns.clone(),
             ..Default::default()
         };
-        let mut t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
+        let mut t = translate(parsed, &g.mapping, params, &options).map_err(translate_error)?;
         if !explain {
             if !t.scans.is_empty() {
                 let cancel = budget.cancellation();
@@ -925,7 +925,7 @@ impl VirtualTxn {
                     .txn
                     .redshift_reduction(&mut t, &stop, |table, col| {
                         options.array_columns.entry(table).or_default().insert(col);
-                        translate(&parsed, &g.mapping, params, &options).map_err(translate_error)
+                        translate(parsed, &g.mapping, params, &options).map_err(translate_error)
                     })
                     .and_then(|_| self.txn.load_scans(&t, &stop, Some(&lease)))
                 {
