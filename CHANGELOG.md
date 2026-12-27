@@ -10,8 +10,9 @@
   process that took it died. `cluster replace` rebuilds a voter that lost its disk, and
   `cluster provision --from` starts the three voters from a loaded standalone server. A request ID
   is now remembered for 1,000,000 log entries, not for ever. Upgrade the three voters together; an
-  earlier version does not open a log that was cut. See
-  [what is not covered](docs/quorum-replication.md#what-is-not-covered).
+  earlier version does not open a log that was cut. `cluster ontology` changes the ontology of a
+  graph on all voters at once, and `deploy/compose.quorum.yaml` starts three voters in containers.
+  See [what is not covered](docs/quorum-replication.md#what-is-not-covered).
 - **Large writes that arrive together wait for each other.** When the memory for queries was full,
   a write was refused and its client had to send it again. The first statement of a transaction now
   gives its memory back, waits for room and runs again before it is answered, as reads already do.

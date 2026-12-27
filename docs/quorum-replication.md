@@ -512,13 +512,49 @@ done
 Audit reports per-graph logical digests and apply revisions. Compare replicas
 once acknowledged writes have caught up.
 
+## Three containers
+
+[`compose.quorum.yaml`](../deploy/compose.quorum.yaml) starts three voters on one host, each
+with its container, volume and certificate. [`quorum_files.sh`](../deploy/quorum_files.sh)
+writes their configuration, a throwaway certificate authority that ends after 30 days, and
+the login tokens. It needs `openssl` and Python. Three voters on one host survive a lost
+process or volume, not a lost host.
+
+```sh
+sh deploy/quorum_files.sh ./quorum-files tickets
+export BRAINWIRE_QUORUM_DIR="$PWD/quorum-files"
+quorum() { docker compose -f deploy/compose.quorum.yaml "$@"; }
+in_voter="--cluster-config /etc/brainwire/cluster.toml"
+quorum build voter1
+for i in 1 2 3; do
+  quorum run --rm --no-deps voter$i cluster $in_voter provision --config /etc/brainwire/server.toml
+done
+quorum up -d
+```
+
+Put the graph-name-to-ontology map in `quorum-files/voter1/schemas.json`, then:
+
+```sh
+quorum exec voter1 brainwire cluster $in_voter init \
+  --schemas /etc/brainwire/schemas.json --request-id init-1
+```
+
+The login is in `quorum-files/auth/writer.json`, and the voters answer on ports 17681 to
+17683 of the host. If you give the Python driver a `resolver` to name all three, let it expand
+only the first address: the driver also asks it for the leader's, and would reach a follower. To change `cluster.toml`, edit one voter's file, run
+`quorum up -d --no-deps --force-recreate voter1`, wait until its `last_applied` in
+`cluster status` reaches the leader's, and go on with the next voter. After a lost volume,
+run `cluster replace` in place of `provision` for that voter while the other two run, then
+start it.
+
 ## What was tested
 
 [`quorum_replication.py`](../crates/server/tests/quorum_replication.py) runs three
 processes on one machine. `--chaos N` adds N rounds of faults under a writer and a
 reader that never stop, with a log limit of 2 MiB: SIGKILL of the leader, a leader
 cut off for 4 seconds, SIGTERM of the leader, a voter away until the log was cut and killed
-three times while it copies, and a voter whose disk is removed. It then checks that
+three times while it copies, and a voter whose disk is removed. An ontology change runs
+alone and during most of these faults. It then checks that
 no acknowledged write is lost, none is applied twice, no read is older than an
 acknowledged write, the three digests are equal, and a principal with node
 permissions gets the same rows and shown IDs whichever voter leads.
@@ -545,11 +581,12 @@ Of the 18 kills of a leader, 14 hit a COMMIT, whose outcome its client could not
   power loss, no slow or full disk, no clock trouble, no test over days.
 - Small data. The time of a copy with a large graph was not measured.
 - Always three fixed voters: no adding, removing or readdressing.
-- No ontology change, graph drop, typed properties, or full-text, vector and
-  relationship indexes on a cluster graph.
+- No graph drop, typed properties, or full-text, vector and relationship indexes on a
+  cluster graph, and no new index above the limits of
+  [an ontology change](#change-an-ontology).
 - One write transaction at a time, each below 1 MiB. All reads go to the leader.
 - An outcome stays unknown when the leader's process dies during a COMMIT.
-- No container or Kubernetes profile with three voters.
+- No profile with three voters on three hosts, and none for Kubernetes or Swarm.
 
 ## Startup validation
 
