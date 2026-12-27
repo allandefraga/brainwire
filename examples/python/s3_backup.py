@@ -1,4 +1,4 @@
-"""Incremental Brainwire backups in S3-compatible storage.
+"""Incremental Brainwire backups in S3, Google Cloud Storage or Azure Blob Storage.
 
     s3_backup.py backup --uri bolt://host:7687 --checkpoint-root DIR s3://bucket/prefix [--keep N]
     s3_backup.py upload CHECKPOINT_DIR s3://bucket/prefix/GRAPH
@@ -7,6 +7,7 @@
     s3_backup.py restore s3://bucket/prefix/GRAPH LOCAL_DIR [--backup ID]
     s3_backup.py prune s3://bucket/prefix/GRAPH --keep N [--dry-run]
 
+The URL picks the store: s3://bucket/prefix, gs://bucket/prefix or az://container/prefix.
 Layout under s3://bucket/prefix/GRAPH/: objects/<sha256> (each distinct file once),
 backups/<time>-<id>.json (a manifest, written last: a backup exists only if its
 manifest does) and lock (one writer at a time). SST files never change, so a later
@@ -16,7 +17,6 @@ import argparse
 import concurrent.futures as futures
 from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 import hashlib
 import itertools
 import json
@@ -30,13 +30,15 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from examples.python import backup_stores
 from examples.python import checkpoint_backup as local
 from examples.python import s3_checkpoint as old
+from examples.python.backup_stores import Missing, scrub
 
 FORMAT = "brainwire-s3-backup/1"
 MAX_MANIFEST = 256 << 20
 STALE_LOCK = timedelta(hours=1)  # a live run renews its lock every RENEW seconds
-RENEW = 300
+RENEW = 30  # whatever --lock-timeout is here: another machine may use the shortest one
 WORKERS = 8
 OBJECTS, BACKUPS, LOCK, RETIRED = "objects/", "backups/", "lock", "retired"
 MAPPING = "mapping.json"  # the only file in a backup of a virtual graph
@@ -45,27 +47,16 @@ MAPPING = "mapping.json"  # the only file in a backup of a virtual graph
 def location(uri, graph=False):
     parsed = urlsplit(uri)
     parts = [part for part in parsed.path.split("/") if part] if parsed.path not in ("", "/") else []
-    if (parsed.scheme != "s3" or not parsed.netloc or parsed.query or parsed.fragment
+    if (parsed.scheme not in backup_stores.SCHEMES or not parsed.netloc or parsed.query or parsed.fragment
             or parsed.path.endswith("//") or not all(old.SAFE_NAME.fullmatch(part) for part in parts)
             or (graph and not parts)):
-        raise ValueError("expected s3://bucket/prefix" + ("/GRAPH" if graph else "") + " with ASCII names")
+        raise ValueError("expected s3://bucket/prefix, gs://bucket/prefix or az://container/prefix"
+                         + ("/GRAPH" if graph else "") + " with ASCII names")
     return parsed.netloc, "".join(part + "/" for part in parts)
 
 
-def status_of(exc):
-    return getattr(exc, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
-
-
-def list_keys(client, bucket, prefix, **extra):
-    pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix, **extra)
-    for page in pages:
-        yield page
-    # no page cap: a billion-item graph has millions of objects
-
-
-def sizes(client, bucket, prefix):
-    return {item["Key"][len(prefix):]: (item["Size"], item["LastModified"])
-            for page in list_keys(client, bucket, prefix) for item in page.get("Contents", [])}
+def sizes(store, prefix):
+    return {key[len(prefix):]: found for key, found in store.list(prefix).items()}
 
 
 def pmap(fn, items):
@@ -80,13 +71,13 @@ def pmap(fn, items):
             yield result
 
 
-def read(client, bucket, key, limit=MAX_MANIFEST):
-    response = client.get_object(Bucket=bucket, Key=key)
-    with closing(response["Body"]) as body:
-        raw = body.read(limit + 1)
-    if len(raw) > limit:
+def read(store, key, limit=MAX_MANIFEST):
+    found = store.get(key, limit)
+    if found is None:
+        raise Missing(f"object not found: {key}")
+    if len(found[0]) > limit:
         raise ValueError(f"{key} is too large")
-    return raw
+    return found[0]
 
 
 # --- lock -----------------------------------------------------------------
@@ -94,64 +85,52 @@ def read(client, bucket, key, limit=MAX_MANIFEST):
 class Lock:
     """One writer per graph. A run that dies stops renewing, and an hour later the next takes over."""
 
-    def __init__(self, client, bucket, prefix):
-        self.client, self.at = client, {"Bucket": bucket, "Key": prefix + LOCK}
+    def __init__(self, store, prefix):
+        self.store, self.key = store, prefix + LOCK
         self.owner, self.done = secrets.token_hex(16).encode(), threading.Event()
 
     def __enter__(self):
-        try:
-            self.client.put_object(**self.at, Body=self.owner, IfNoneMatch="*")
-        except Exception as exc:
-            if status_of(exc) not in (409, 412):
-                raise
+        # Refused and yet ours: the library sent the write again after losing the first answer.
+        if not self.store.create(self.key, self.owner) and self._token() is None:
             self._take_over()
         self.thread = threading.Thread(target=self._renew, daemon=True)
         self.thread.start()
         return self
 
     def _take_over(self):
-        head = self.client.head_object(**self.at)
-        # The store's clock, not ours: its Date header against the object's LastModified.
-        now = parsedate_to_datetime(head["ResponseMetadata"]["HTTPHeaders"]["date"])
-        if now - head["LastModified"] < STALE_LOCK:
+        found = self.store.age(self.key)
+        if found is None:
+            raise RuntimeError("the lock changed while it was being checked: run again")
+        token, age = found
+        if age < STALE_LOCK:
             raise RuntimeError("another backup or prune holds the lock on this graph")
-        try:
-            self.client.put_object(**self.at, Body=self.owner, IfMatch=head["ETag"])
-        except Exception as exc:
-            if status_of(exc) in (404, 409, 412):
-                raise RuntimeError("another backup or prune took the stale lock first") from exc
-            raise
+        if not self.store.replace(self.key, self.owner, token):
+            raise RuntimeError("another backup or prune took the stale lock first")
 
-    def _etag(self):
-        """The lock's ETag while it is ours, else None."""
-        try:
-            response = self.client.get_object(**self.at)
-        except Exception as exc:
-            if status_of(exc) == 404:
-                return None
-            raise
-        with closing(response["Body"]) as body:
-            return response["ETag"] if body.read(256) == self.owner else None
+    def _token(self):
+        """The lock's token while it is ours, else None."""
+        found = self.store.get(self.key, 256)
+        return found[1] if found and found[0] == self.owner else None
 
     def _renew(self):
         while not self.done.wait(RENEW):
             try:
-                etag = self._etag()
-                if etag is None:
+                token = self._token()
+                if token is None:
                     return  # taken: check() stops the run before it writes
-                self.client.put_object(**self.at, Body=self.owner, IfMatch=etag)
+                self.store.replace(self.key, self.owner, token)
             except Exception:  # noqa: BLE001
-                continue  # a passing fault: eleven more tries before the lock goes stale
+                continue  # a passing fault: five more tries before the shortest timeout
 
     def check(self):
-        if self._etag() is None:
+        if self._token() is None:
             raise RuntimeError("lost the lock on this graph: stopping without writing")
 
     def __exit__(self, *_):
         self.done.set()
         self.thread.join()
-        if self._etag() is not None:
-            self.client.delete_object(**self.at)
+        if self._token() is not None:
+            self.store.delete([self.key])
 
 
 # --- manifests ------------------------------------------------------------
@@ -177,34 +156,26 @@ def parse_manifest(raw, graph=None):
     return files
 
 
-def backup_ids(client, bucket, prefix):
-    return sorted(key[:-5] for key in sizes(client, bucket, prefix + BACKUPS) if key.endswith(".json"))
+def backup_ids(store, prefix):
+    return sorted(key[:-5] for key in sizes(store, prefix + BACKUPS) if key.endswith(".json"))
 
 
 # --- upload ---------------------------------------------------------------
 
-def transfer_config():
-    # One thread per file (files run side by side) and 64 MiB parts keep memory bounded.
-    from boto3.s3.transfer import TransferConfig
-
-    return TransferConfig(use_threads=False, multipart_chunksize=64 << 20)
-
-
-def upload(client, source, uri, receipt=None, lock=None):
+def upload(store, source, uri, receipt=None, lock=None):
     """Upload what the bucket lacks, then write the manifest. Return a summary dict."""
     started = time.monotonic()
     source = Path(source)
-    bucket, prefix = location(uri, graph=True)
+    _, prefix = location(uri, graph=True)
     graph = prefix.rstrip("/").rsplit("/", 1)[-1]
     paths = list(local._files(source))
     names = [path.name for path in paths]
     if (source.is_symlink() or any(path.parent != source for path in paths)
             or not ("CURRENT" in names or names == [MAPPING])):
         raise ValueError(f"{source} is not a flat checkpoint directory")
-    with nullcontext(lock) if lock else Lock(client, bucket, prefix) as lock:
-        have = {key: size for key, (size, _) in sizes(client, bucket, prefix + OBJECTS).items()}
+    with nullcontext(lock) if lock else Lock(store, prefix) as lock:
+        have = {key: size for key, (size, _) in sizes(store, prefix + OBJECTS).items()}
         sent, claimed, mutex = [0, 0], set(), threading.Lock()
-        config = transfer_config()
 
         def one(path):
             digest = local._sha256(path)
@@ -213,8 +184,7 @@ def upload(client, source, uri, receipt=None, lock=None):
                 fresh = have.get(digest) != size and digest not in claimed
                 claimed.add(digest)
             if fresh:
-                client.upload_file(str(path), bucket, prefix + OBJECTS + digest,
-                                   ExtraArgs={"ChecksumAlgorithm": "SHA256"}, Config=config)
+                store.upload(path, prefix + OBJECTS + digest)
                 with mutex:
                     sent[0] += 1
                     sent[1] += size
@@ -226,8 +196,9 @@ def upload(client, source, uri, receipt=None, lock=None):
         parse_manifest(json.dumps(manifest))
         backup = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
         lock.check()
-        client.put_object(Bucket=bucket, Key=f"{prefix}{BACKUPS}{backup}.json", IfNoneMatch="*",
-                          Body=json.dumps(manifest, sort_keys=True).encode())
+        key, body = f"{prefix}{BACKUPS}{backup}.json", json.dumps(manifest, sort_keys=True).encode()
+        if not store.create(key, body) and read(store, key) != body:  # as in Lock.__enter__
+            raise RuntimeError("a backup with this id already exists: run again")
     return {"graph": graph, "backup": backup, "files": len(entries),
             "bytes": sum(entry["size"] for entry in entries), "uploaded_files": sent[0],
             "uploaded_bytes": sent[1], "seconds": round(time.monotonic() - started, 2)}
@@ -235,25 +206,46 @@ def upload(client, source, uri, receipt=None, lock=None):
 
 # --- restore --------------------------------------------------------------
 
-def restore(client, uri, destination, backup=None):
-    bucket, prefix = location(uri, graph=True)
+def download(store, key, path, size, digest):
+    """Download one object and check its size and SHA-256, the same on every store."""
+    length, body = store.open(key)
+    with closing(body):
+        if length != size:
+            raise ValueError(f"checkpoint file size mismatch: {path.name}")
+        sha = hashlib.sha256()
+        remaining = size
+        with open(path, "xb", opener=local._open_private) as output:
+            while remaining:
+                data = body.read(min(old.CHUNK, remaining))
+                if not data or len(data) > remaining:
+                    break
+                sha.update(data)
+                output.write(data)
+                remaining -= len(data)
+            if remaining or body.read(1) or sha.hexdigest() != digest:
+                raise ValueError(f"checkpoint file checksum mismatch: {path.name}")
+    local._fsync(path)
+
+
+def restore(store, uri, destination, backup=None):
+    _, prefix = location(uri, graph=True)
     graph = prefix.rstrip("/").rsplit("/", 1)[-1]
     destination = Path(destination)
     partial = destination.with_name(destination.name + ".partial")
     if destination.exists() or destination.is_symlink() or partial.exists() or partial.is_symlink():
         raise FileExistsError(f"{destination} or {partial} already exists")
-    ids = backup_ids(client, bucket, prefix)
+    ids = backup_ids(store, prefix)
     backup = backup or (ids[-1] if ids else None)
     if backup not in ids:
         raise ValueError(f"no such backup: {backup}")
-    files = parse_manifest(read(client, bucket, f"{prefix}{BACKUPS}{backup}.json"), graph)
+    files = parse_manifest(read(store, f"{prefix}{BACKUPS}{backup}.json"), graph)
     if shutil.disk_usage(destination.parent).free < sum(size for size, _ in files.values()):
         raise ValueError("insufficient free space to restore the backup")
     partial.mkdir(mode=0o700)
     try:
         def fetch(item):
             name, (size, digest) = item
-            old.download_file(client, bucket, prefix + OBJECTS + digest, partial / name, size, digest)
+            download(store, prefix + OBJECTS + digest, partial / name, size, digest)
 
         for _ in pmap(fetch, files.items()):
             pass
@@ -268,59 +260,55 @@ def restore(client, uri, destination, backup=None):
 
 # --- prune ----------------------------------------------------------------
 
-def delete_batches(client, bucket, keys, lock):
+def delete_batches(store, keys, lock):
     keys = list(keys)
     for start in range(0, len(keys), 1000):
         lock.check()
-        result = client.delete_objects(Bucket=bucket, Delete={
-            "Objects": [{"Key": key} for key in keys[start:start + 1000]], "Quiet": True})
-        if result.get("Errors"):
-            raise RuntimeError(f"delete failed: {result['Errors'][0]}")
+        store.delete(keys[start:start + 1000])
 
 
-def prune(client, uri, keep, dry_run=False, lock=None):
+def prune(store, uri, keep, dry_run=False, lock=None):
     if keep < 1:
         raise ValueError("keep must be at least 1")
-    bucket, prefix = location(uri, graph=True)
+    _, prefix = location(uri, graph=True)
     graph = prefix.rstrip("/").rsplit("/", 1)[-1]
-    with nullcontext(lock) if lock or dry_run else Lock(client, bucket, prefix) as lock:
-        ids = backup_ids(client, bucket, prefix)
+    with nullcontext(lock) if lock or dry_run else Lock(store, prefix) as lock:
+        ids = backup_ids(store, prefix)
         old_ids, kept = ids[:-keep], ids[-keep:]
         if not kept:
             raise ValueError("no backups found: refusing to delete objects")
         # Every remaining manifest must parse, or nothing is deleted.
         needed = {digest for backup in kept for _, digest in parse_manifest(
-            read(client, bucket, f"{prefix}{BACKUPS}{backup}.json"), graph).values()}
-        stale = [key for key in sizes(client, bucket, prefix + OBJECTS) if key not in needed]
+            read(store, f"{prefix}{BACKUPS}{backup}.json"), graph).values()}
+        stale = [key for key in sizes(store, prefix + OBJECTS) if key not in needed]
         report = {"graph": graph, "kept": kept, "deleted_backups": old_ids, "deleted_objects": len(stale)}
         if not dry_run:
-            delete_batches(client, bucket, [f"{prefix}{BACKUPS}{i}.json" for i in old_ids], lock)
-            delete_batches(client, bucket, [prefix + OBJECTS + key for key in stale], lock)
+            delete_batches(store, [f"{prefix}{BACKUPS}{i}.json" for i in old_ids], lock)
+            delete_batches(store, [prefix + OBJECTS + key for key in stale], lock)
         return report
 
 
 # --- status ---------------------------------------------------------------
 
-def status(client, uri, max_age=None, graphs=()):
-    bucket, prefix = location(uri)
-    found = {part["Prefix"][len(prefix):-1] for page in list_keys(client, bucket, prefix, Delimiter="/")
-             for part in page.get("CommonPrefixes", [])} | set(graphs)
+def status(store, uri, max_age=None, graphs=()):
+    _, prefix = location(uri)
+    found = {part[len(prefix):-1] for part in store.dirs(prefix)} | set(graphs)
     now, rows, failed = datetime.now(timezone.utc), [], False
     for graph in sorted(found):
         gprefix = f"{prefix}{graph}/"
-        listing = {key: info for key, info in sizes(client, bucket, gprefix + BACKUPS).items()
+        listing = {key: info for key, info in sizes(store, gprefix + BACKUPS).items()
                    if key.endswith(".json")}
         row = {"graph": graph, "backups": len(listing), "backup": None}
         for key in sorted(listing, reverse=True):  # newest manifest that parses
             try:
-                files = parse_manifest(read(client, bucket, gprefix + BACKUPS + key), graph)
+                files = parse_manifest(read(store, gprefix + BACKUPS + key), graph)
             except Exception:  # noqa: BLE001
                 row["skipped_unreadable"] = key[:-5]
                 continue
             age = (now - listing[key][1]).total_seconds() / 3600
             row.update(backup=key[:-5], age_hours=round(age, 2), bytes=sum(s for s, _ in files.values()))
             break
-        ended = [when for _, when in sizes(client, bucket, gprefix + RETIRED).values()]
+        ended = [when for _, when in sizes(store, gprefix + RETIRED).values()]
         if ended and listing and graph not in graphs and max(ended) >= max(w for _, w in listing.values()):
             rows.append({**row, "retired": True})
             continue
@@ -333,13 +321,13 @@ def status(client, uri, max_age=None, graphs=()):
     return rows, failed
 
 
-def retire(client, uri):
+def retire(store, uri):
     """Say that a graph was dropped on purpose: `status` stops asking for new backups of it."""
-    bucket, prefix = location(uri, graph=True)
-    ids = backup_ids(client, bucket, prefix)
+    _, prefix = location(uri, graph=True)
+    ids = backup_ids(store, prefix)
     if not ids:
         raise ValueError("no backups found: nothing to retire")
-    client.put_object(Bucket=bucket, Key=prefix + RETIRED, Body=b"{}")
+    store.put(prefix + RETIRED, b"{}")
     return {"graph": prefix.rstrip("/").rsplit("/", 1)[-1], "retired": True, "backups": len(ids)}
 
 
@@ -353,7 +341,7 @@ def bolt_auth():
     return auth_from_env()
 
 
-def backup_mapping(client, graph, target, keep, lock):
+def backup_mapping(store, graph, target, keep, lock):
     """A virtual graph has no store: its definition, which the default graph gives, is the backup."""
     try:
         with graph.driver.session() as session:
@@ -363,13 +351,13 @@ def backup_mapping(client, graph, target, keep, lock):
                            f"instance admin): {exc}") from exc
     with tempfile.TemporaryDirectory(prefix="brainwire-mapping-") as directory:
         (Path(directory) / MAPPING).write_text(found["mapping"])
-        row = upload(client, directory, target, {"virtual": True}, lock)
+        row = upload(store, directory, target, {"virtual": True}, lock)
     if keep is not None:
-        prune(client, target, keep, lock=lock)
+        prune(store, target, keep, lock=lock)
     return {**row, "virtual": True}
 
 
-def backup_one(client, graph, target, root, keep, lock):
+def backup_one(store, graph, target, root, keep, lock):
     # Named after the target, and made under its lock: one found here is of a run that died, and
     # it keeps the disk space of files the graph has since replaced.
     prefix = f"s3b-{hashlib.sha256(target.encode()).hexdigest()[:16]}-"
@@ -380,18 +368,18 @@ def backup_one(client, graph, target, root, keep, lock):
         receipt = graph.checkpoint(checkpoint.name)
     except Exception as exc:  # noqa: BLE001
         if "only catalog procedures run on a virtual graph" in str(exc):
-            return backup_mapping(client, graph, target, keep, lock)
+            return backup_mapping(store, graph, target, keep, lock)
         raise
     try:
-        row = upload(client, checkpoint, target, receipt, lock)
+        row = upload(store, checkpoint, target, receipt, lock)
         if keep is not None:
-            prune(client, target, keep, lock=lock)
+            prune(store, target, keep, lock=lock)
     finally:
         shutil.rmtree(checkpoint)
     return row
 
 
-def backup_all(client, uri, destination, checkpoint_root, graphs=(), keep=None, tls_ca=None):
+def backup_all(store, uri, destination, checkpoint_root, graphs=(), keep=None, tls_ca=None):
     """Back up every graph (or GRAPHS); one JSON-able row each. Failures do not stop the rest."""
     from brainwire.client import GraphClient
     from examples.python.connection import bolt_connection_options
@@ -405,21 +393,24 @@ def backup_all(client, uri, destination, checkpoint_root, graphs=(), keep=None, 
             with driver.session() as session:
                 graphs = [row["name"] for row in session.run("SHOW DATABASES")]
         for graph in graphs:
-            target = f"s3://{bucket}/{prefix}{graph}"
+            target = f"{store.scheme}://{bucket}/{prefix}{graph}"
             try:
                 location(target, graph=True)
-                with Lock(client, bucket, f"{prefix}{graph}/") as lock:
-                    row = backup_one(client, GraphClient(driver, graph), target, Path(checkpoint_root), keep, lock)
+                with Lock(store, f"{prefix}{graph}/") as lock:
+                    row = backup_one(store, GraphClient(driver, graph), target, Path(checkpoint_root), keep, lock)
             except Exception as exc:  # noqa: BLE001
-                row = {"error": f"{type(exc).__name__}: {exc}"}
+                row = {"error": scrub(f"{type(exc).__name__}: {exc}")}
             rows.append({"graph": graph, **row})
     return rows
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--endpoint", help="custom S3 endpoint, such as an HTTPS MinIO address")
-    parser.add_argument("--ca-bundle", help="PEM CA bundle for verification")
+    parser.add_argument("--endpoint", help="custom endpoint: an HTTPS MinIO address for s3://, the "
+                        "account URL for az:// (default: AZURE_STORAGE_ACCOUNT), an emulator for gs://")
+    parser.add_argument("--ca-bundle", help="PEM CA bundle for verification (s3:// and az://)")
+    parser.add_argument("--lock-timeout", type=float, default=60, metavar="MINUTES",
+                        help="a lock not renewed for this long is taken over (default 60, at least 3)")
     commands = parser.add_subparsers(dest="command", required=True)
     cmd = commands.add_parser("backup", help="checkpoint and upload every graph")
     cmd.add_argument("destination")
@@ -446,28 +437,32 @@ def main(argv=None):
     cmd.add_argument("--keep", type=int, required=True)
     cmd.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.lock_timeout < 3:
+        parser.error("--lock-timeout must be at least 3 minutes")
+    global STALE_LOCK
+    STALE_LOCK = timedelta(minutes=args.lock_timeout)
+    url = args.destination if args.command in ("backup", "status") else args.graph_uri
+    known, store = (ValueError, RuntimeError, OSError), None
     try:
-        import boto3
-        from botocore.exceptions import BotoCoreError, ClientError
-    except ImportError:
-        parser.exit(1, "S3 backups require boto3 (python -m pip install 'boto3>=1.36,<2')\n")
-    try:
-        options = old.client_options(args.endpoint, args.ca_bundle)
-        with closing(boto3.client("s3", config=old.client_config(args.endpoint), **options)) as client:
+        store = backup_stores.open_store(url, args.endpoint, args.ca_bundle)
+        with closing(store):
             if args.command == "backup":
-                rows = backup_all(client, args.uri, args.destination, args.checkpoint_root,
+                rows = backup_all(store, args.uri, args.destination, args.checkpoint_root,
                                   args.graph, args.keep, args.tls_ca)
                 failed = any("error" in row for row in rows)
             elif args.command == "status":
-                rows, failed = status(client, args.destination, args.max_age, args.graph)
+                rows, failed = status(store, args.destination, args.max_age, args.graph)
             else:
                 failed = False
-                rows = [{"upload": lambda: upload(client, args.source, args.graph_uri),
-                         "retire": lambda: retire(client, args.graph_uri),
-                         "restore": lambda: restore(client, args.graph_uri, args.destination, args.backup),
-                         "prune": lambda: prune(client, args.graph_uri, args.keep, args.dry_run)}[args.command]()]
-    except (ValueError, RuntimeError, OSError, BotoCoreError, ClientError) as exc:
-        parser.exit(1, f"{exc}\n")
+                rows = [{"upload": lambda: upload(store, args.source, args.graph_uri),
+                         "retire": lambda: retire(store, args.graph_uri),
+                         "restore": lambda: restore(store, args.graph_uri, args.destination, args.backup),
+                         "prune": lambda: prune(store, args.graph_uri, args.keep, args.dry_run)}[args.command]()]
+    except Exception as exc:  # noqa: BLE001
+        if not isinstance(exc, known + (store.errors if store else ())):
+            raise
+        # A vendor message can carry a signed URL or part of a credential: print neither.
+        parser.exit(1, scrub(str(exc) if isinstance(exc, known) else f"{type(exc).__name__}: {exc}") + "\n")
     for row in rows:
         print(json.dumps(row))
     return 1 if failed else 0
