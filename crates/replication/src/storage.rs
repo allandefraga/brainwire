@@ -246,6 +246,10 @@ impl Storage {
             .read::<Cached>(&dedupe_key(request_id))?
             .map(|c| c.reply))
     }
+    /// No entry that this voter proposed is of a later term.
+    pub fn vote(&self) -> Result<Option<Vote<u64>>, Error> {
+        self.read(VOTE)
+    }
     pub fn last_applied(&self) -> Result<Option<LogId<u64>>, Error> {
         self.read(APPLIED)
     }
@@ -746,7 +750,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
     async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, Error> {
         let s = self.0.clone();
-        blocking(move || s.read(VOTE)).await
+        blocking(move || s.vote()).await
     }
     async fn save_committed(&mut self, committed: Option<LogId<u64>>) -> Result<(), Error> {
         let s = self.0.clone();

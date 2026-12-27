@@ -1,17 +1,21 @@
 """Synthetic three-process quorum/partition/restart acceptance on owned loopback ports.
 
 No host orchestration, shared store, external application data or remote deployment is touched.
-Consensus snapshots remain unsupported; the final check is offline audit/digest equality.
+The final check is offline audit/digest equality. `--chaos N` adds N rounds of faults under a
+writer that never stops, with a log so small that voters fall behind it.
 """
 import argparse
 from contextlib import ExitStack
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import socketserver
+import statistics
 import struct
 import sys
 import subprocess
@@ -22,6 +26,7 @@ import uuid
 
 MAX_FRAME = 8 << 20
 MAX_LOG_BYTES = 1 << 30
+CHAOS_LOG_BYTES = 2 << 20
 SCHEMA = {"version": "1", "nodes": [
     {"label": "Page", "properties": ["title"], "indexed_fields": ["title"]},
     {"label": "ImportCheckpoint", "properties": ["next_offset", "sha256"]}],
@@ -104,12 +109,19 @@ class Proxy:
                             return
                         if upstream is None:
                             upstream = socket.create_connection(backend, timeout=2)
-                            upstream.settimeout(6)
+                            upstream.settimeout(25)
                         write_frame(upstream, body)
                         reply = read_frame(upstream)
                         if faults.blocked(envelope.get("sender"), member, method):
                             return
                         write_frame(handler.request, reply)
+                        if reply == b'"SnapshotFollows"' or b'"payload":"SnapshotFollows"' in reply:
+                            # From here on the backend sends files, not frames.
+                            while part := upstream.recv(1 << 16):
+                                if faults.blocked(envelope.get("sender"), member, method):
+                                    return
+                                handler.request.sendall(part)
+                            return
                 except (OSError, EOFError, ValueError, TypeError, AttributeError):
                     pass  # Never print envelopes: they contain the private peer token.
                 finally:
@@ -147,9 +159,10 @@ def port():
 
 def check_capacity(status, max_log_bytes=MAX_LOG_BYTES):
     assert status["max_log_bytes"] == max_log_bytes
-    assert type(status["log_bytes"]) is int and 0 <= status["log_bytes"] <= max_log_bytes
+    # One entry may pass the limit; writes wait there and the log is cut.
+    assert type(status["log_bytes"]) is int and 0 <= status["log_bytes"] <= max_log_bytes + (4 << 20)
     assert type(status["log_remaining_bytes"]) is int
-    assert status["log_remaining_bytes"] == max_log_bytes - status["log_bytes"]
+    assert status["log_remaining_bytes"] == max(0, max_log_bytes - status["log_bytes"])
 
 
 def check_inspection(sample, unavailable=None, max_log_bytes=MAX_LOG_BYTES):
@@ -280,18 +293,17 @@ def self_check():
         "checks": ["bounded peer proxy forwards one frame", "isolation blocks sender and recipient", "status-only fault passes diagnostics but blocks consensus traffic", "oversized header refused before body allocation", "capacity sample rejects mismatched limit/remaining and invalid counters", "replication lag is derived only when all initialized voter indexes are present", "incomplete inspect cannot claim completeness or capacity agreement"]}
 
 
-def run(binary, rows, log_cap_recovery=False):
+def run(binary, rows, chaos_rounds=0):
     from neo4j import GraphDatabase, READ_ACCESS, __version__ as driver_version
     from neo4j.exceptions import Neo4jError, ServiceUnavailable, SessionExpired
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     from examples.python.client import GraphClient, request_key as build_request_key
-    from brainwire import CommitOutcomeUnknownError
     if not 4 <= rows <= 500 or rows % 2:
         raise ValueError("rows must be even and between 4 and 500")
-    max_log_bytes = (1 << 20) if log_cap_recovery else MAX_LOG_BYTES
+    max_log_bytes = CHAOS_LOG_BYTES if chaos_rounds else MAX_LOG_BYTES
     binary = binary.resolve(strict=True)
     report = {"binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "driver": driver_version,
-              "rows": rows, "synthetic": True, "checks": [], "scope": "three independent native processes on loopback; not a machine-loss, TLS or snapshot qualification"}
+              "rows": rows, "synthetic": True, "checks": [], "scope": "three independent native processes on loopback; not a machine-loss or TLS qualification"}
     faults = Faults()
     processes = {}
     logs = {}
@@ -308,7 +320,7 @@ def run(binary, rows, log_cap_recovery=False):
         policy = root / "policy.json"
         policy.write_text(json.dumps({"principals": [
             {"id": "writer", "token_sha256": hashlib.sha256(tokens["writer"].encode()).hexdigest(),
-             "graphs": {"pages": "write", "aux": "write"}, "instance_admin": True},
+             "graphs": {"pages": "write", "aux": "write", "seeded": "write"}, "instance_admin": True},
             {"id": "plain-writer", "token_sha256": hashlib.sha256(tokens["plain-writer"].encode()).hexdigest(),
              "graphs": {"pages": "write", "aux": "write"}, "instance_admin": False},
             {"id": "alice", "token_sha256": hashlib.sha256(tokens["alice"].encode()).hexdigest(),
@@ -455,11 +467,245 @@ def run(binary, rows, log_cap_recovery=False):
                 time.sleep(0.2)
             raise RuntimeError(f"all owned replicas did not catch up: {snapshots}")
 
+        def alice_sees(member):
+            """Reads of a restricted principal; hidden nodes must not show in any of them."""
+            return [query(member, text, graph=graph, principal="alice") for graph, text in (
+                ("pages", "MATCH (p:Page) RETURN count(*) AS n"),
+                ("pages", "MATCH (p:Page) RETURN p.entity_id AS id, p.title AS title, elementId(p) AS shown ORDER BY id"),
+                ("pages", "MATCH (a:Page)-[r:LINK]->(b:Page) RETURN a.entity_id AS a, b.entity_id AS b, elementId(r) AS shown ORDER BY a, b"),
+                ("pages", "MATCH (:Page {entity_id:'page-0'})-[r:EVENT]->(b:Page) RETURN r.event_key AS key, b.entity_id AS b ORDER BY key"),
+                ("pages", "MATCH (p:Page {entity_id:'page-1'}) RETURN p.title AS title"),
+                ("aux", "MATCH (p:Page) RETURN p.entity_id AS id"))]
+
+        def make_leader(wanted):
+            for _ in range(6):
+                now = leader()
+                if now == wanted:
+                    return
+                third = 6 - now - wanted
+                stop(third)
+                stop(now, kill=False)
+                start(third)
+                start(now)
+                caught_up()
+            raise RuntimeError("the wanted voter never led")
+
+        def chaos(rounds):
+            for member in list(processes):
+                stop(member, kill=False)
+            for member in (1, 2, 3):
+                text = configs[member].read_text()
+                for index, proxy in enumerate(proxies, 1):
+                    text = text.replace(f'address="{proxy.address}"\n',
+                        f'address="{proxy.address}"\nbolt_address="127.0.0.1:{bolt_ports[index]}"\n')
+                configs[member].write_text(text)
+                start(member)
+            current = leader()
+            caught_up()
+            follower = next(member for member in (1, 2, 3) if member != current)
+            assert routed(follower) == [{"n": 1}], "a follower did not route to the leader"
+            assert query(current, "MATCH (p:Page) RETURN count(*) AS n", graph="seeded") == [{"n": 5000}]
+            query(current, "CREATE (:Page {entity_id:'after-load', title:'new'})", graph="seeded")
+            report["checks"].append("three voters start from copies of one standalone graph with 5,000 nodes and write to it; with bolt_address a follower routes to the leader")
+            query(current, "CREATE (:ImportCheckpoint {entity_id:'counter', next_offset:0})")
+
+            stopping = threading.Event()
+            title = "x" * (4 << 10)
+            acked, acks, uncertain, failed, stale = [], [], [], [], []
+            reads = [0]
+            latest = [0]
+
+            def anywhere():
+                # What an application has: one address and managed transactions.
+                return GraphDatabase.driver(f"neo4j://127.0.0.1:{bolt_ports[follower]}", auth=("writer", tokens["writer"]),
+                    connection_timeout=2, connection_acquisition_timeout=10, max_transaction_retry_time=60)
+
+            def write(tx, name):
+                tx.run("MERGE (p:Page {entity_id:$id}) SET p.title=$title", id=name, title=title).consume()
+                tx.run("MATCH (a:Page {entity_id:'page-0'}) MATCH (b:Page {entity_id:$id}) MERGE (a)-[:LINK]->(b)", id=name).consume()
+                # A transaction that is applied twice counts twice.
+                return tx.run("MATCH (c:ImportCheckpoint {entity_id:'counter'}) SET c.next_offset = c.next_offset + 1 "
+                    "RETURN c.next_offset AS n").single()["n"]
+
+            def writer():
+                with anywhere() as client, client.session(database="pages") as session:
+                    number = 0
+                    while not stopping.is_set():
+                        number += 1
+                        name = f"w-{number}"
+                        try:
+                            value = session.execute_write(write, name)
+                        except (Neo4jError, ServiceUnavailable, SessionExpired, OSError) as error:
+                            code = getattr(error, "code", None) or type(error).__name__
+                            known = code in ("IncompleteCommit", "Neo.ClientError.Transaction.CommitOutcomeUnknown")
+                            (uncertain if known else failed).append((name, code))
+                        else:
+                            latest[0] = value
+                            acked.append(name)
+                            acks.append(time.monotonic())
+
+            def reader():
+                with anywhere() as client, client.session(database="pages") as session:
+                    while not stopping.is_set():
+                        floor = latest[0]
+                        try:
+                            value = session.execute_read(lambda tx: tx.run(
+                                "MATCH (c:ImportCheckpoint {entity_id:'counter'}) RETURN c.next_offset AS n").single()["n"])
+                        except (Neo4jError, ServiceUnavailable, SessionExpired, OSError) as error:
+                            failed.append(("read", getattr(error, "code", None) or type(error).__name__))
+                            continue
+                        reads[0] += 1
+                        if value < floor:
+                            stale.append((floor, value))
+                        time.sleep(0.005)
+
+            def flowing(count=25):
+                goal, deadline = len(acked) + count, time.monotonic() + 90
+                while len(acked) < goal:
+                    assert time.monotonic() < deadline, "writes did not go on"
+                    time.sleep(0.05)
+
+            def rejoined(member):
+                goal, deadline = status(leader())["last_applied"], time.monotonic() + 90
+                while (status(member)["last_applied"] or 0) < goal:
+                    assert time.monotonic() < deadline, f"voter {member} did not catch up"
+                    time.sleep(0.1)
+
+            def snapshots_begun(member):
+                return (root / str(member) / "server.log").read_text(errors="replace").count("too far behind for the log")
+
+            faults_seen = []
+
+            def fault(kind, action):
+                flowing()
+                current = leader()
+                began = time.monotonic()
+                action(current)
+                flowing()
+                faults_seen.append((kind, began, time.monotonic()))
+                return current
+
+            def cut_off(current):
+                faults.set({current})
+                time.sleep(4)
+                faults.set(set())
+
+            threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+            for thread in threads:
+                thread.start()
+            installed = 0
+            try:
+                for turn in range(rounds):
+                    killed = fault("leader killed with SIGKILL", stop)
+                    start(killed)
+                    rejoined(killed)
+                    fault("leader cut off for 4 s", cut_off)
+                    caught_leader = leader()
+                    rejoined(next(member for member in (1, 2, 3) if member != caught_leader))
+                    left = fault("leader stopped with SIGTERM", lambda current: stop(current, kill=False))
+                    start(left)
+                    rejoined(left)
+
+                    # A voter that is away until the log no longer holds what it misses.
+                    away = next(member for member in (1, 2, 3) if member != leader())
+                    known, before = status(away)["last_log_index"], snapshots_begun(away)
+                    stop(away)
+                    deadline = time.monotonic() + 120
+                    while (status(leader())["purged_index"] or 0) <= known:
+                        assert time.monotonic() < deadline, "the log was not cut"
+                        time.sleep(0.1)
+                    began = time.monotonic()
+                    for _ in range(3):
+                        # Killed at some point of the copy or of the installation.
+                        start(away)
+                        time.sleep(random.uniform(0, 0.4))
+                        stop(away)
+                    start(away)
+                    rejoined(away)
+                    faults_seen.append(("voter behind the log copies the leader", began, time.monotonic()))
+                    installed += snapshots_begun(away) - before
+                    assert snapshots_begun(away) > before, "the voter came back without a snapshot"
+
+                    # A disk is lost, a leader's in every second round.
+                    lost = fault("leader lost with its disk", stop) if turn % 2 == 0 else \
+                        next(member for member in (1, 2, 3) if member != leader())
+                    stop(lost)
+                    data = root / str(lost) / "data"
+                    shutil.rmtree(data)
+                    refused_start = subprocess.run([str(binary), "serve", "--config", str(servers[lost]),
+                        "--cluster-config", str(configs[lost])], env=environment, capture_output=True, timeout=15)
+                    assert refused_start.returncode, "a voter without its disk started"
+                    began = time.monotonic()
+                    replaced = json.loads(command(lost, "replace", "--config", str(servers[lost]), timeout=60).stdout)
+                    assert replaced["status"] == "replaced" and replaced["node_id"] == lost
+                    report.setdefault("replace_seconds", []).append(round(time.monotonic() - began, 3))
+                    assert command(lost, "replace", "--config", str(servers[lost]), check=False).returncode, \
+                        "a voter with its data was replaced"
+                    start(lost)
+                    rejoined(lost)
+                    faults_seen.append(("voter without its disk copies the leader", began, time.monotonic()))
+                flowing()
+            finally:
+                stopping.set()
+                faults.set(set())
+                for thread in threads:
+                    thread.join(timeout=90)
+            assert not any(thread.is_alive() for thread in threads)
+            samples = caught_up(timeout=60)
+            current = leader()
+            present = {row["id"] for row in query(current, "MATCH (p:Page) RETURN p.entity_id AS id") if row["id"].startswith("w-")}
+            counted = query(current, "MATCH (c:ImportCheckpoint {entity_id:'counter'}) RETURN c.next_offset AS n")[0]["n"]
+            pauses = {}
+            for kind, began, ended in faults_seen:
+                near = [at for at in acks if at <= ended]
+                pauses.setdefault(kind, []).append(max(after - before for before, after in zip(near, near[1:]) if after >= began))
+            every = [pause for values in pauses.values() for pause in values]
+            report["chaos"] = {"rounds": rounds, "acknowledged_writes": len(acked), "reads": reads[0],
+                "unknown_outcomes": uncertain, "failed": failed, "stale_reads": stale,
+                "lost": sorted(set(acked) - present), "counted_minus_present": counted - len(present),
+                # A batch is written as a JSON list of numbers: four bytes for each one of the title.
+                "written_log_bytes_at_least": 4 * len(present) * len(title), "log_cap_bytes": max_log_bytes,
+                "final_log": [{key: item[key] for key in ("node_id", "log_bytes", "purged_index")} for item in samples],
+                "snapshots_begun": installed,
+                "write_pause_seconds": {kind: {"runs": len(values), "median": round(statistics.median(values), 3),
+                    "worst": round(max(values), 3)} for kind, values in {**pauses, "all": every}.items()}}
+            assert not stale and not report["chaos"]["lost"], report["chaos"]
+            assert counted == len(present), "a transaction was applied twice or in part"
+            assert present <= set(acked) | {name for name, _ in uncertain + failed}
+            assert not failed, failed
+            assert report["chaos"]["written_log_bytes_at_least"] > 3 * max_log_bytes
+            for item in samples:
+                check_capacity(item, max_log_bytes)
+                assert item["purged_index"]
+            report["checks"].append("under a writer that never stops: leaders killed, cut off, stopped and wiped, voters behind the log; no acknowledged write lost, none applied twice, no stale read, the log stays at its limit")
+            answers = {}
+            for member in (1, 2, 3):
+                make_leader(member)
+                answers[member] = alice_sees(member)
+                kept = json.loads(command(member, "request", "--id", report["request_key"]).stdout)
+                assert kept == report["request_outcome"], "a copied voter forgot a request"
+            assert answers[1] == answers[2] == answers[3], "a restricted reader's answers depend on the leader"
+            assert answers[1][0][0]["n"] == len(answers[1][1]) and answers[1][0][0]["n"] > 0
+            assert not any(row["id"].startswith("w-") for row in answers[1][1]) and answers[1][4] == []
+            report["checks"].append("a restricted reader gets the same rows and shown ids with each voter as the leader; hidden nodes in none")
+
         pending_resources = []
         try:
+            seeded = []
+            if chaos_rounds:
+                # A standalone load that every voter starts from.
+                loaded = root / "standalone" / "seeded"
+                loaded.parent.mkdir()
+                subprocess.run([str(binary), "cypher", "--database", str(loaded), "--ontology", str(schema_path),
+                    "--query", "UNWIND range(1, 5000) AS i CREATE (:Page {entity_id:'seed-' + toString(i), title:'loaded'})"],
+                    env=environment, check=True, capture_output=True, timeout=60)
+                seeded = ["--from", str(loaded.parent)]
             for member in (1, 2, 3):
-                command(member, "provision", "--config", str(servers[member]))
+                command(member, "provision", "--config", str(servers[member]), *seeded, timeout=60)
                 start(member)
+            if chaos_rounds:
+                seeds = json.loads((root / "1" / "data" / ".brainwire-seeds.json").read_text())
+                graphs.write_text(json.dumps({"pages": SCHEMA, **seeds}))
             report["checks"].append("each fresh owned voter explicitly provisioned once; restarts never provision or replace voter persistence")
             typed = {"version": "1", "nodes": [{"label": "Page", "properties": ["title"],
                      "property_types": {"title": "string"}}]}
@@ -647,6 +893,7 @@ def run(binary, rows, log_cap_recovery=False):
             outcome = json.loads(command(current, "request", "--id", request_key).stdout)
             assert "Applied" in outcome["Lookup"]
             report["request_outcome"] = outcome
+            report["request_key"] = request_key
             report["checks"].append("public GraphClient explicit COMMIT acknowledgement intentionally ignored; stable seed retry propagates RequestAlreadyCommitted without rerunning callback; request_key resolves durable outcome without duplicate mutation")
             caught_up()
             acknowledged_leader = current
@@ -711,7 +958,6 @@ def run(binary, rows, log_cap_recovery=False):
             report["checks"].append("missing initialized committed registry refuses startup; restoring original registry preserves voter history and catches up")
             report["restored_identity_catchup"] = missing_storage_refused(".brainwire-cluster.json")
             report["checks"].append("missing persisted voter identity refuses startup without provisioning; restoring original identity permits restart")
-            report["voter_replacement"] = "unsupported: fully wiped voters require new identity and joint membership, not same-ID automatic recreation"
             report["before_full_restart"] = caught_up()
             for member in list(processes):
                 stop(member)
@@ -764,112 +1010,8 @@ def run(binary, rows, log_cap_recovery=False):
             assert query(current, "MATCH (p:Page) RETURN count(*) AS n") == [{"n": rows + 4}]
             report["checks"].append("public atomic node+ACL helper exposes privileged acknowledged write to Alice; non-admin ACL rejection rolls back earlier MERGE with exact Forbidden error")
             report["post_atomic_status"] = caught_up()
-            if log_cap_recovery:
-                acknowledged = []
-                uncertain = None
-                capacity_callbacks = []
-                payloads = {}
-                capacity_samples = []
-                final_payload = "synthetic-log-cap-" + "x" * (16 << 10)
-
-                def capacity_write(seed):
-                    def operation(tx):
-                        capacity_callbacks.append(seed)
-                        tx.run("CREATE (p:Page {entity_id:$id,title:$title})",
-                               id=seed, title=payloads[seed]).consume()
-                    with driver(current) as client:
-                        return GraphClient(client, "pages").write_transaction(operation, request_id=seed)
-
-                for index in range(256):
-                    snapshots = [status(member) for member in (1, 2, 3)]
-                    for sample in snapshots:
-                        check_capacity(sample, max_log_bytes)
-                    capacity_samples.append(snapshots)
-                    remaining = sorted(item["log_remaining_bytes"] for item in snapshots)
-                    cannot_fit_quorum = remaining[1] < len(final_payload.encode())
-                    if cannot_fit_quorum:
-                        report["log_cap_bound_readiness"] = probe(current, "readiness", True)
-                        # A read barrier cannot establish space for a future proposal.
-                        after_probe = [status(member) for member in (1, 2, 3)]
-                        for sample in after_probe:
-                            check_capacity(sample, max_log_bytes)
-                        assert sorted(item["log_remaining_bytes"] for item in after_probe)[1] < len(final_payload.encode())
-                        report["log_cap_bound_status_after_readiness"] = after_probe
-                    seed = f"log-cap-{index}"
-                    payloads[seed] = final_payload if cannot_fit_quorum else "x" * min(16 << 10, max(128, remaining[0] // 32))
-                    try:
-                        capacity_write(seed)
-                        acknowledged.append(seed)
-                        assert not cannot_fit_quorum, "proposal acknowledged despite insufficient retained-log quorum capacity"
-                    except (CommitOutcomeUnknownError, Neo4jError, ServiceUnavailable, SessionExpired, OSError) as error:
-                        # A failed response never establishes whether COMMIT became durable.
-                        assert cannot_fit_quorum, "write failed before the objective raw-payload capacity bound"
-                        uncertain = seed
-                        report["log_cap_write_error"] = {"type": type(error).__name__,
-                            "code": getattr(error, "code", None), "diagnostic": redact(str(error))[-4096:]}
-                        post_error_probe = command(current, "probe", "--kind", "readiness", check=False)
-                        report["log_cap_post_error_readiness_observation_only"] = {
-                            "exit_code": post_error_probe.returncode,
-                            "sample": json.loads(post_error_probe.stdout)}
-                        break
-                assert acknowledged and uncertain is not None, "bounded synthetic writes did not reach the cap"
-                report["log_cap_acknowledged_request_ids"] = acknowledged
-                report["log_cap_uncertain_request_id"] = uncertain
-                for member in list(processes):
-                    stop(member)
-                report["log_cap_capacity_samples_before_writes"] = capacity_samples
-                report["log_cap_uncertain_raw_payload_bytes"] = len(payloads[uncertain].encode())
-                report["log_cap_exhaustion_basis"] = "before the failed proposal, a majority retained fewer free log bytes than its raw UTF-8 property alone; the serialized entry necessarily exceeds that lower bound"
-                for member in (1, 2, 3):
-                    original = configs[member].read_text()
-                    assert original.count(f"max_log_bytes={max_log_bytes}\n") == 1
-                    configs[member].write_text(original.replace(
-                        f"max_log_bytes={max_log_bytes}\n", f"max_log_bytes={MAX_LOG_BYTES}\n"))
-                report["log_cap_recovery_limits"] = {"initial": max_log_bytes, "restarted": MAX_LOG_BYTES}
-                for member in (1, 2, 3):
-                    start(member)
-                current = leader()
-                caught_up(timeout=60)
-                report["log_cap_recovery_readiness"] = probe(current, "readiness", True)
-                outcomes = {}
-                for seed in acknowledged + [uncertain]:
-                    key = build_request_key(cluster_id, "pages", "writer", seed)
-                    outcome = json.loads(command(current, "request", "--id", key).stdout)
-                    assert "Lookup" in outcome, "quorum-authoritative request lookup failed"
-                    outcomes[seed] = outcome
-                    if seed in acknowledged:
-                        assert "Applied" in outcome["Lookup"], "acknowledged request was lost"
-                # None is authoritative only because the request CLI performed its quorum barrier.
-                unresolved = outcomes[uncertain]["Lookup"]
-                if unresolved is None:
-                    try:
-                        capacity_write(uncertain)
-                    except Neo4jError as error:
-                        assert error.code == "Neo.ClientError.Transaction.RequestAlreadyCommitted", error.code
-                else:
-                    assert "Applied" in unresolved
-                key = build_request_key(cluster_id, "pages", "writer", uncertain)
-                resolved = json.loads(command(current, "request", "--id", key).stdout)
-                assert "Applied" in resolved["Lookup"]
-                report["log_cap_request_outcomes_before_retry"] = outcomes
-                report["log_cap_uncertain_resolved"] = resolved
-                callbacks_before_retry = len(capacity_callbacks)
-                try:
-                    capacity_write(acknowledged[0])
-                except Neo4jError as error:
-                    assert error.code == "Neo.ClientError.Transaction.RequestAlreadyCommitted", error.code
-                else:
-                    raise AssertionError("committed request replay unexpectedly acknowledged")
-                assert len(capacity_callbacks) == callbacks_before_retry
-                report["log_cap_committed_replay"] = {"request_id": acknowledged[0],
-                    "code": "Neo.ClientError.Transaction.RequestAlreadyCommitted", "callback_rerun": False}
-                for seed in acknowledged + [uncertain]:
-                    assert query(current, "MATCH (p:Page {entity_id:$id}) RETURN p.title AS title", id=seed) == [{"title": payloads[seed]}]
-                assert query(current, "MATCH (p:Page) RETURN count(*) AS n") == [{"n": rows + 5 + len(acknowledged)}]
-                report["log_cap_recovery_status"] = caught_up(timeout=60)
-                for sample in report["log_cap_recovery_status"]:
-                    check_capacity(sample)
-                report["checks"].append("opt-in 1 MiB retained-log cap exhausts on bounded explicit writes; same voters and volumes restart with 1 GiB cap; quorum lookup resolves every ACK and uncertain COMMIT; stable request replay preserves each exact payload once and all commit/apply indexes converge")
+            if chaos_rounds:
+                chaos(chaos_rounds)
             report["graceful_stop"] = []
             for member in list(processes):
                 process, began = processes[member], time.monotonic()
@@ -887,7 +1029,7 @@ def run(binary, rows, log_cap_recovery=False):
             digests = []
             for audit in audits.values():
                 assert audit["result"] == "PASS"
-                assert set(audit["graphs"]) == {"pages", "aux"}
+                assert set(audit["graphs"]) == {"pages", "aux", *(["seeded"] if chaos_rounds else [])}
                 per_graph = {}
                 for graph, proof in audit["graphs"].items():
                     assert proof["status"] == "ok"
@@ -898,10 +1040,9 @@ def run(binary, rows, log_cap_recovery=False):
             assert digests[0] == digests[1] == digests[2]
             report["logical_graph_digests"] = digests[0]
             report["checks"].append("full process restart retains exactly acknowledged data; quiescent offline audits and all-11-CF logical graph digests agree across all voters")
-            report["snapshots"] = "unsupported: no snapshot transfer or compaction acceptance claimed"
             report["result"] = "PASS"
         except Exception:
-            print(json.dumps({"partial_checks": report["checks"], "binary_sha256": report["binary_sha256"]}), file=sys.stderr)
+            print(json.dumps({"partial_checks": report["checks"], "chaos": report.get("chaos"), "binary_sha256": report["binary_sha256"]}), file=sys.stderr)
             for member in (1, 2, 3):
                 log_path = root / str(member) / "server.log"
                 if log_path.exists():
@@ -935,9 +1076,9 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--rows", type=int, default=200)
     parser.add_argument("--self-check", action="store_true")
-    parser.add_argument("--log-cap-recovery", action="store_true",
-        help="opt in to 1 MiB log exhaustion/recovery after a four-row acceptance fixture")
+    parser.add_argument("--chaos", type=int, default=0, metavar="ROUNDS",
+        help="after the acceptance, rounds of faults under a writer that never stops")
     args = parser.parse_args()
     if not args.self_check and not args.binary:
         parser.error("--binary must identify the parent-provided candidate")
-    print(json.dumps(self_check() if args.self_check else run(args.binary, 4 if args.log_cap_recovery else args.rows, args.log_cap_recovery), indent=2))
+    print(json.dumps(self_check() if args.self_check else run(args.binary, args.rows, args.chaos), indent=2))

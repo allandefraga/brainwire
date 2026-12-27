@@ -254,7 +254,7 @@ const REPLACING: &str = ".brainwire-replacing";
 /// Starts a commit error that says that nothing was written.
 pub(crate) const NOT_APPLIED: &str = "not applied: ";
 /// How long a leader that stops waits for the next one.
-const HAND_OVER: Duration = Duration::from_secs(5);
+const HAND_OVER: Duration = Duration::from_secs(3);
 
 /// Ends what a stop left of a snapshot, before any graph is opened.
 fn finish_snapshot(root: &Path) -> Result<(), String> {
@@ -414,26 +414,23 @@ impl Replica {
         let handed = tokio::time::timeout(HAND_OVER, async {
             let _writer = self.writers.acquire().await;
             let mut metrics = self.raft.metrics();
-            let next = loop {
-                {
+            self.raft.runtime_config().heartbeat(false);
+            'asking: loop {
+                let whole: Vec<u64> = {
                     let metrics = metrics.borrow_and_update();
+                    let last = metrics.last_log_index;
                     let peers = metrics.replication.iter().flatten();
-                    let whole = |at: &Option<openraft::LogId<u64>>| {
-                        at.map(|id| id.index) == metrics.last_log_index
-                    };
-                    let mut whole = peers.filter(|(id, at)| **id != own && whole(at));
-                    if let Some((id, _)) = whole.next() {
-                        break *id;
+                    let whole = peers.filter(|(id, at)| **id != own && at.map(|a| a.index) == last);
+                    whole.map(|(id, _)| *id).collect()
+                };
+                // One that is down has the whole log too, while nothing is written.
+                for next in whole {
+                    let asked = network::request(&self.settings, next, RpcRequest::TakeOver).await;
+                    if matches!(asked, Ok(RpcResponse::Accepted)) {
+                        break 'asking;
                     }
                 }
-                if metrics.changed().await.is_err() {
-                    return;
-                }
-            };
-            self.raft.runtime_config().heartbeat(false);
-            let asked = network::request(&self.settings, next, RpcRequest::TakeOver).await;
-            if !matches!(asked, Ok(RpcResponse::Accepted)) {
-                return;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             while self.leader().is_none_or(|leader| leader == own) {
                 if metrics.changed().await.is_err() {
@@ -478,9 +475,11 @@ impl Replica {
         Ok(())
     }
 
-    /// The end of a write this voter proposed in `term` and lost sight of. A leader of a later
-    /// term either has the entry, and then committed it with its own first one, or never will.
-    async fn settle(&self, request_id: &str, term: u64) -> Option<Result<(), String>> {
+    /// The end of a write this voter proposed and lost sight of. A leader of a later term either
+    /// has the entry, and then committed it with its own first one, or never will.
+    async fn settle(&self, request_id: &str) -> Option<Result<(), String>> {
+        let vote = self.storage.vote().ok().flatten()?;
+        let (own, term) = (self.settings.node_id(), vote.leader_id.term);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             for voter in self.settings.peers().keys() {
@@ -489,7 +488,10 @@ impl Replica {
                     Ok(RpcResponse::Status(status)) => status,
                     _ => continue,
                 };
-                if status.leader != Some(*voter) || status.current_term <= term {
+                // Another leader in the same term means that this voter led in an earlier one.
+                let later =
+                    status.current_term > term || (status.current_term == term && *voter != own);
+                if status.leader != Some(*voter) || !later {
                     continue;
                 }
                 let request_id = request_id.to_owned();
@@ -553,18 +555,15 @@ impl Replica {
                 .map_err(|_| "replicated command exceeds validation limits")?;
             let bytes = serde_json::to_vec(&command).map_or(0, |bytes| bytes.len() as u64);
             self.admit(bytes).await?;
-            // This voter led in this term when the transaction began, or in an earlier one.
-            let term = self.raft.metrics().borrow().current_term;
             let written =
-                tokio::time::timeout(Duration::from_secs(10), self.raft.client_write(command))
-                    .await;
+                tokio::time::timeout(Duration::from_secs(5), self.raft.client_write(command)).await;
             let bookmark = |index| format!("brainwire:{}:{index}", self.cluster_id);
             match written {
                 Ok(Ok(response)) => match response.data {
                     Reply::Applied { .. } => Ok(bookmark(response.log_id.index)),
                     _ => Err("replicated transaction revision conflict".into()),
                 },
-                _ => match self.settle(&request_id, term).await {
+                _ => match self.settle(&request_id).await {
                     // Its index is not told here; the log of this voter holds it.
                     Some(settled) => settled.map(|()| {
                         bookmark(self.raft.metrics().borrow().last_log_index.unwrap_or(0))

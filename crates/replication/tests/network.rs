@@ -671,9 +671,14 @@ fn token_permissions_allow_private_owner_and_read_only_secret_groups() {
 /// its disk gets it only once nothing answers under its identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_voter_behind_the_log_and_a_lost_one_copy_the_leader() {
+    for tls in [false, true] {
+        copies_the_leader(tls).await;
+    }
+}
+async fn copies_the_leader(tls: bool) {
     use brainwire_replication::snapshot::{fetch, FetchError};
     use brainwire_replication::storage::{CONSENSUS, GRAPHS};
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new(tls).await;
     let members = fixture.peers.clone();
     request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
         .await
@@ -747,4 +752,44 @@ async fn a_voter_behind_the_log_and_a_lost_one_copy_the_leader() {
         "{refused:?}"
     );
     fixture.shutdown().await;
+}
+
+/// Also when only the two of them are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voter_a_leader_names_takes_over() {
+    let fixture = Fixture::new(false).await;
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let old = fixture.write("first", 3).await;
+    let next = (1..=3).rev().find(|id| *id != old).unwrap();
+    let third = 6 - old - next;
+    let refused = request(
+        &fixture.settings[third as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(refused, Ok(RpcResponse::Rejected { .. })));
+    fixture.tasks[third as usize - 1].abort();
+    fixture.rafts[third as usize - 1].shutdown().await.unwrap();
+    let raft = &fixture.rafts[old as usize - 1];
+    raft.runtime_config().heartbeat(false);
+    let asked = request(
+        &fixture.settings[old as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(asked, Ok(RpcResponse::Accepted)), "{asked:?}");
+    let began = std::time::Instant::now();
+    raft.wait(Some(Duration::from_secs(4)))
+        .metrics(
+            |metrics| metrics.current_leader == Some(next),
+            "the next leader",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    println!("took over in {:?}", began.elapsed());
 }
