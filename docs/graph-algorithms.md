@@ -40,8 +40,8 @@ order and ties keep the first candidate.
 `communityId` is the id of the lowest-id node of the group; `modularity` is the same on every row,
 recomputed from scratch for the answer returned. It is never below the modularity of leaving
 every node alone. Finding the best partition is NP-hard: this is the usual greedy search, not a
-proof of the best one. Limit: the graph is held in memory, about 130 bytes per relationship and
-100 per node while it runs.
+proof of the best one. Limit: the graph is held in memory; the query budget is charged about 250 bytes per
+relationship and 300 per node.
 
 ## Node similarity
 
@@ -172,8 +172,8 @@ stored with `SET` on a property under a [vector index](vectors.md) and searched 
 Each vector has unit length, rounded to single precision as the vector index stores it; a node
 without relationships gets all zeros. A node's random start depends on the seed and on its
 position among the visible nodes, so it changes when nodes are added or hidden: compute the
-vectors again after the graph changes, and keep one seed for vectors you compare. Memory is
-about 100 bytes per node per 3 dimensions.
+vectors again after the graph changes, and keep one seed for vectors you compare. The query budget is
+charged about 56 bytes per node per dimension, plus the graph.
 
 ## Eigenvector centrality
 
@@ -208,3 +208,28 @@ the part with the largest eigenvalue and the others tend to 0.
 
 Parallel relationships add up and a self loop counts for its node. It does not report whether it
 converged: use a larger `maxIterations` and a smaller `tolerance` and compare. Memory is linear.
+
+## Timings
+
+Release build, one machine (Apple silicon, 32 GB), RocksDB on local disk, `algo_timings` example
+(`cargo run --release -p brainwire-cypher --example algo_timings -- 1000000`). Graph: every node has 10
+outgoing relationships, 8 to nodes of its block of 1,000 and 2 to random nodes; the
+relationship count is a little under 10 per node because repeats merge. Each call ran 3 times,
+each run loading the projection again and returning `count(*)`; median, with the lowest and
+highest run, in milliseconds. This is one run of three on one machine, not a comparison with any
+other system.
+
+| Call | 1M relationships (100,000 nodes) | 10M relationships (1,000,000 nodes) |
+| --- | --- | --- |
+| `algo.WCC` (loading alone, for reference) | 129 (122-565) | 8,476 (8,010-10,170) |
+| `algo.louvain` | 372 (367-382) | 12,226 (11,771-13,250) |
+| `algo.nodeSimilarity` (`topK: 3`) | 346 (320-401) | 11,750 (10,853-11,771) |
+| `algo.triangleCount` | 198 (177-218) | 10,072 (9,095-10,340) |
+| `algo.kCore` | 188 (184-191) | 10,100 (9,711-10,369) |
+| `algo.eigenvectorCentrality` (up to 100 iterations) | 230 (208-248) | 9,192 (9,102-9,993) |
+| `algo.fastRP` (`embeddingDimension: 32`) | 350 (337-367) | 11,557 (10,027-12,808) |
+
+Most of the time at 10M is loading the visible graph, which every `algo.*` call does. 10M
+ran with a 24 GiB query budget. `algo.closeness` is exact, one search per node, so it is
+refused above 400 million steps; on 5,000 nodes and 49,845 relationships of the same shape it
+took 815 ms (810-889).
