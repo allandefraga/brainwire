@@ -283,11 +283,15 @@ impl ProcessMemory {
     /// refuses RUNs, it calls `relieve(Some(excess))` and purges again, at most once per
     /// `RELIEVE_EVERY`, so reclaimable memory (the block cache) goes back and admission
     /// reopens without a restart; `relieve(None)` once both are clear.
+    /// `short` says that somebody was refused for process memory since the last sample. Then the
+    /// allocator gives back what it keeps, at any level: it would by itself, in some ten seconds,
+    /// and every query of a line would wait for them.
     pub(crate) fn start(
         self: &Arc<Self>,
         describe: impl Fn() -> String + Send + 'static,
         cgroup_excess: impl Fn(bool) -> Option<u64> + Send + 'static,
         mut relieve: impl FnMut(Option<u64>) + Send + 'static,
+        short: impl Fn() -> bool + Send + 'static,
     ) {
         let memory = Arc::clone(self);
         std::thread::Builder::new()
@@ -295,6 +299,9 @@ impl ProcessMemory {
             .spawn(move || {
                 let mut relief = Relief::default();
                 loop {
+                if short() {
+                    let _ = purge();
+                }
                 let sampled_at = Instant::now();
                 let before_sample = memory.sample_generation();
                 if let Some(rss) = resident_bytes() {

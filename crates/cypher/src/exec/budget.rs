@@ -66,6 +66,8 @@ struct Line {
     /// Waits by what was short, in the order of [`Short`].
     short: [AtomicUsize; 3],
     logged: Mutex<Option<Instant>>,
+    /// Process memory refused somebody since [`QueryMemoryPool::take_process_shortage`].
+    short_of_process: AtomicBool,
     heavy: Mutex<Heavy>,
     turned: Condvar,
 }
@@ -563,6 +565,11 @@ impl QueryMemoryPool {
     ) {
         let _ = self.headroom.set(Box::new(headroom));
     }
+    /// Whether process memory refused a reservation since the last call. Pages that queries freed
+    /// and the allocator still keeps count as used: whoever gives them back asks here first.
+    pub fn take_process_shortage(&self) -> bool {
+        self.line.short_of_process.swap(false, Ordering::Relaxed)
+    }
     /// Install process telemetry once. RSS is sampled on demand; None means unavailable.
     /// This observation does not change admission or establish an RSS guarantee.
     pub fn set_process_memory(
@@ -942,10 +949,7 @@ impl Reservation {
             Some(
                 ledger
                     .reserve(extra)
-                    .ok_or_else(|| ExecError::ProcessMemoryLimit {
-                        requested: extra,
-                        available: ledger.available(),
-                    })?,
+                    .ok_or_else(|| self.short_of_process(extra, ledger.available()))?,
             )
         } else {
             None
@@ -978,10 +982,7 @@ impl Reservation {
                 if let Some(headroom) = process_headroom {
                     let available = headroom.saturating_sub(reserved);
                     if extra > available {
-                        return Err(ExecError::ProcessMemoryLimit {
-                            requested: extra,
-                            available,
-                        });
+                        return Err(self.short_of_process(extra, available));
                     }
                 }
                 Err(ExecError::MemoryPoolExhausted {
@@ -990,6 +991,16 @@ impl Reservation {
                     requested: extra,
                 })
             }
+        }
+    }
+    fn short_of_process(&self, requested: usize, available: usize) -> ExecError {
+        self.pool
+            .line
+            .short_of_process
+            .store(true, Ordering::Relaxed);
+        ExecError::ProcessMemoryLimit {
+            requested,
+            available,
         }
     }
     fn absorb(&self, other: Reservation) {
@@ -2947,6 +2958,7 @@ mod tests {
         let first = Reservation::new(Arc::clone(&pool));
         let second = Reservation::new(Arc::clone(&pool));
         first.grow_to(60).unwrap();
+        assert!(!pool.take_process_shortage());
         assert!(matches!(
             first.grow_to(120),
             Err(ExecError::ProcessMemoryLimit {
@@ -2961,6 +2973,8 @@ mod tests {
                 available: 40
             })
         ));
+        assert!(pool.take_process_shortage());
+        assert!(!pool.take_process_shortage(), "said once");
         assert_eq!(pool.usage().reserved_bytes, 60);
         drop(first);
         second.grow_to(60).unwrap();

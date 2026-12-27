@@ -174,6 +174,7 @@ pub fn run(
                 usize::try_from(loaded.config.memory.limit.0).unwrap_or(usize::MAX),
                 || crate::process_memory::resident_bytes().and_then(|rss| usize::try_from(rss).ok()),
             );
+            let pool = databases.query_pool();
             // The sampler must not keep databases open during graceful shutdown.
             let observed = Arc::downgrade(&databases);
             let relieved = Arc::downgrade(&databases);
@@ -207,7 +208,7 @@ pub fn run(
                         }
                     }
                 }
-            });
+            }, move || pool.take_process_shortage());
             Some(admission)
         } else {
             if let Some(cgroup) = cgroup {
