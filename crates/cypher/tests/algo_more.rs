@@ -460,3 +460,62 @@ fn triangles_on_a_small_example() {
         (got[0].1 - 1.0).abs() < 1e-12 && (got[2].1 - 1.0 / 3.0).abs() < 1e-12 && got[3].1 == 0.0
     );
 }
+
+// ---- K-core ----
+
+#[test]
+fn k_core_matches_repeated_peeling() {
+    for seed in 0..60 {
+        let g = random(seed + 3000);
+        let (_d, db) = load(&g);
+        let adj = neighbours(&g);
+        // The k-core is what is left after removing nodes of fewer than k neighbours until none is.
+        let mut want = vec![0usize; g.n];
+        for k in 1..=g.n {
+            let mut alive = vec![true; g.n];
+            loop {
+                let weak = (0..g.n)
+                    .find(|&v| alive[v] && adj[v].iter().filter(|&&u| alive[u]).count() < k);
+                match weak {
+                    Some(v) => alive[v] = false,
+                    None => break,
+                }
+            }
+            for v in 0..g.n {
+                if alive[v] {
+                    want[v] = k;
+                }
+            }
+        }
+        let mut got: Vec<_> = rows(
+            &db,
+            "CALL algo.kCore() YIELD node, coreValue RETURN node.entity_id, coreValue",
+        )
+        .into_iter()
+        .map(|r| (index(&r[0]), r[1].parse::<usize>().unwrap()))
+        .collect();
+        got.sort();
+        assert_eq!(
+            got.into_iter().map(|r| r.1).collect::<Vec<_>>(),
+            want,
+            "seed {seed} {g:?}"
+        );
+    }
+}
+
+#[test]
+fn k_core_on_a_small_example() {
+    // A square with one diagonal (2-core) and a tail of two nodes (1-core), one isolated node.
+    let g = G {
+        n: 7,
+        edges: [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (3, 4), (4, 5)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let got = rows(&db, "CALL algo.kCore() YIELD node, coreValue RETURN node.entity_id, coreValue ORDER BY node.entity_id");
+    assert_eq!(
+        got.iter().map(|r| r[1].as_str()).collect::<Vec<_>>(),
+        ["2", "2", "2", "2", "1", "1", "0"]
+    );
+}

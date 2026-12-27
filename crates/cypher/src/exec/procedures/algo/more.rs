@@ -441,3 +441,56 @@ pub(super) fn triangles_call(
         })
         .collect()
 }
+
+pub(super) fn k_core_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config("algo.kCore", args, &["nodeLabels", "relationshipTypes"])?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.kCore", &map, labels, types)?;
+    let n = net.ids.len();
+    let ones = weights(ctx, &net, None)?;
+    let g = undirected(ctx, &net, &ones)?;
+    drop(ones);
+    ctx.budget.charge(n * 32)?;
+    // Batagelj and Zaversnik: nodes sorted by remaining degree in buckets, the lowest one
+    // removed first and its neighbours moved one bucket down.
+    let mut degree: Vec<usize> = (0..n).map(|v| g.off[v + 1] - g.off[v]).collect();
+    let top = degree.iter().copied().max().unwrap_or(0);
+    let mut bin = vec![0usize; top + 2];
+    for &d in &degree {
+        bin[d + 1] += 1;
+    }
+    for d in 0..=top {
+        bin[d + 1] += bin[d];
+    }
+    let (mut order, mut at) = (vec![0usize; n], vec![0usize; n]);
+    let mut fill = bin.clone();
+    for v in 0..n {
+        at[v] = fill[degree[v]];
+        order[at[v]] = v;
+        fill[degree[v]] += 1;
+    }
+    for i in 0..n {
+        ctx.budget.tick()?;
+        let v = order[i];
+        for e in g.row(v) {
+            let w = g.adj[e] as usize;
+            if degree[w] > degree[v] {
+                let first = bin[degree[w]];
+                let (x, y) = (order[first], w);
+                order.swap(first, at[w]);
+                (at[x], at[y]) = (at[y], at[x]);
+                bin[degree[w]] += 1;
+                degree[w] -= 1;
+            }
+        }
+    }
+    net.ids
+        .iter()
+        .zip(degree)
+        .map(|(id, core)| bind(vec![Val::Node(*id), Val::Int(core as i64)]))
+        .collect()
+}

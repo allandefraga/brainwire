@@ -40,6 +40,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.louvain" => &["node", "communityId", "modularity"],
         "algo.nodeSimilarity" => &["node1", "node2", "similarity"],
         "algo.triangleCount" => &["node", "triangles", "coefficient"],
+        "algo.kCore" => &["node", "coreValue"],
         _ => return None,
     })
 }
@@ -347,6 +348,7 @@ pub(super) fn run(
         "algo.louvain" => more::louvain_call(ctx, args, bind),
         "algo.nodeSimilarity" => more::similarity_call(ctx, args, bind),
         "algo.triangleCount" => more::triangles_call(ctx, args, bind),
+        "algo.kCore" => more::k_core_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -1240,6 +1242,7 @@ mod tests {
             "algo.HarmonicCentrality()",
             "algo.louvain()",
             "algo.triangleCount()",
+            "algo.kCore()",
         ] {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");

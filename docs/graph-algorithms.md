@@ -94,3 +94,26 @@ pairs that are themselves connected: `triangles / (d * (d - 1) / 2)` for `d` nei
 relationships are ignored. Options: `nodeLabels`, `relationshipTypes`. Each triangle is found
 once, from its node of lowest degree, so the time is about the relationships times the square
 root of the relationships. Memory is linear.
+
+## K-core decomposition
+
+```cypher
+CALL algo.kCore()
+YIELD node, coreValue
+RETURN coreValue, count(*) AS nodes ORDER BY coreValue DESC
+```
+
+```mermaid
+flowchart LR
+  subgraph core2[coreValue 2]
+    a --- b --- c --- a
+  end
+  c --- d[d: coreValue 1]
+  e[e: coreValue 0]
+```
+
+The k-core is what remains after removing, again and again, every node with fewer than k
+neighbours. `coreValue` is the largest k whose k-core holds the node: dense centres get high
+values, tails and isolated nodes get 1 and 0. Direction, self loops and parallel relationships are
+ignored. Options: `nodeLabels`, `relationshipTypes`. Time and memory are linear in nodes plus
+relationships.
