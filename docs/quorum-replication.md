@@ -273,8 +273,9 @@ leaders reject new transactions rather than serve stale reads.
 A COMMIT whose leader was lost can have either end. The voter that took it asks
 the next leader and tells the client: committed, or not applied, which the driver
 retries. Two cases stay unknown and are never retried by a driver: the process that
-took the COMMIT died (the driver raises an incomplete commit), or no leader was found
-within 15 seconds (`CommitOutcomeUnknown`). For those, use a request ID.
+took the COMMIT died (the driver raises an incomplete commit, also for a read), or
+no leader was found within 15 seconds (`CommitOutcomeUnknown`). For those, use a
+request ID.
 
 Use explicit transaction metadata for a stable write identity. The Python driver
 encodes `metadata` as Bolt `tx_metadata`. Generate the seed once per logical
@@ -458,8 +459,8 @@ back with its old disk:** one that is cut off, not dead, looks the same from her
 
 ### Upgrade
 
-Stop all three voters, then start all three with the new version. Voters of
-different versions together were not tested: an earlier one cannot copy a leader and
+Stop all three voters, then start all three with the new version; this was tested
+once from 0.45.0. Voters of different versions together were not tested: an earlier one cannot copy a leader and
 does not forget request outcomes at the same entry. Do not go back afterwards: earlier
 versions do not open a log that was cut.
 

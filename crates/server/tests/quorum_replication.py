@@ -512,7 +512,7 @@ def run(binary, rows, chaos_rounds=0):
             stopping = threading.Event()
             title = "x" * (4 << 10)
             acked, acks, uncertain, failed, stale = [], [], [], [], []
-            reads = [0]
+            reads, reads_cut = [0], [0]
             latest = [0]
 
             def anywhere():
@@ -552,7 +552,11 @@ def run(binary, rows, chaos_rounds=0):
                             value = session.execute_read(lambda tx: tx.run(
                                 "MATCH (c:ImportCheckpoint {entity_id:'counter'}) RETURN c.next_offset AS n").single()["n"])
                         except (Neo4jError, ServiceUnavailable, SessionExpired, OSError) as error:
-                            failed.append(("read", getattr(error, "code", None) or type(error).__name__))
+                            # A driver does not repeat a COMMIT it got no answer to, not even of a read.
+                            if type(error).__name__ == "IncompleteCommit":
+                                reads_cut[0] += 1
+                            else:
+                                failed.append(("read", getattr(error, "code", None) or type(error).__name__))
                             continue
                         reads[0] += 1
                         if value < floor:
@@ -661,6 +665,7 @@ def run(binary, rows, chaos_rounds=0):
                 pauses.setdefault(kind, []).append(max(after - before for before, after in zip(near, near[1:]) if after >= began))
             every = [pause for values in pauses.values() for pause in values]
             report["chaos"] = {"rounds": rounds, "acknowledged_writes": len(acked), "reads": reads[0],
+                "reads_cut_at_commit": reads_cut[0],
                 "unknown_outcomes": uncertain, "failed": failed, "stale_reads": stale,
                 "lost": sorted(set(acked) - present), "counted_minus_present": counted - len(present),
                 # A batch is written as a JSON list of numbers: four bytes for each one of the title.
