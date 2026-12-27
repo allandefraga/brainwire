@@ -117,3 +117,26 @@ neighbours. `coreValue` is the largest k whose k-core holds the node: dense cent
 values, tails and isolated nodes get 1 and 0. Direction, self loops and parallel relationships are
 ignored. Options: `nodeLabels`, `relationshipTypes`. Time and memory are linear in nodes plus
 relationships.
+
+## Closeness centrality
+
+```cypher
+CALL algo.closeness({wassermanFaust: true})
+YIELD node, score, reachable
+RETURN node.name, score ORDER BY score DESC LIMIT 10
+```
+
+```mermaid
+flowchart LR
+  a --> b --> c
+  d((d))
+```
+
+How near a node is to the nodes it can reach, following relationships forward: with `r` nodes
+reachable at distances adding up to `s` hops, `score = r / s`. A node that reaches nothing scores
+0. In a graph with separate parts that favours nodes of a small part, so
+`wassermanFaust: true` multiplies by `r / (n - 1)`, the share of the graph reached (above, `a`
+scores 2/3 by default and 4/9 with it). Distances count hops; weights are not used. Options:
+`nodeLabels`, `relationshipTypes`, `wassermanFaust` (default false). `reachable` is `r`.
+It is exact: one search per node, so a call is refused above 400 million steps (nodes times
+nodes plus relationships), like `algo.HarmonicCentrality`.

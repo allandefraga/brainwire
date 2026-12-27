@@ -519,3 +519,75 @@ fn k_core_on_a_small_example() {
         ["2", "2", "2", "2", "1", "1", "0"]
     );
 }
+
+// ---- Closeness ----
+
+fn closeness(db: &Database, faust: bool) -> Vec<(f64, usize)> {
+    let mut r: Vec<_> = rows(db, &format!("CALL algo.closeness({{wassermanFaust:{faust}}}) YIELD node, score, reachable RETURN node.entity_id, score, reachable"))
+        .into_iter()
+        .map(|r| (index(&r[0]), r[1].parse().unwrap(), r[2].parse().unwrap()))
+        .collect();
+    r.sort_by_key(|r| r.0);
+    r.into_iter().map(|r| (r.1, r.2)).collect()
+}
+
+#[test]
+fn closeness_matches_floyd_warshall() {
+    for seed in 0..60 {
+        let g = random(seed + 4000);
+        let (_d, db) = load(&g);
+        let n = g.n;
+        let inf = usize::MAX / 4;
+        let mut d = vec![vec![inf; n]; n];
+        for i in 0..n {
+            d[i][i] = 0;
+        }
+        for &(a, b, ..) in &g.edges {
+            d[a][b] = d[a][b].min(1);
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    d[i][j] = d[i][j].min(d[i][k] + d[k][j]);
+                }
+            }
+        }
+        for faust in [false, true] {
+            let got = closeness(&db, faust);
+            assert_eq!(got.len(), n);
+            for u in 0..n {
+                let reach: Vec<usize> = (0..n)
+                    .filter(|&v| v != u && d[u][v] < inf)
+                    .map(|v| d[u][v])
+                    .collect();
+                let (r, s) = (reach.len() as f64, reach.iter().sum::<usize>() as f64);
+                let want = match (reach.is_empty(), faust) {
+                    (true, _) => 0.0,
+                    (_, false) => r / s,
+                    (_, true) => (r / (n - 1) as f64) * (r / s),
+                };
+                assert!(
+                    (got[u].0 - want).abs() < 1e-9,
+                    "seed {seed} node {u} {faust}: {} vs {want} {g:?}",
+                    got[u].0
+                );
+                assert_eq!(got[u].1, reach.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn closeness_on_a_path_with_an_isolated_node() {
+    // a -> b -> c, and d alone. From a: distances 1 and 2, so 2/3 by default and
+    // (2/3) * (2/3) = 4/9 with the Wasserman-Faust factor for the 3 other nodes.
+    let g = G {
+        n: 4,
+        edges: [(0, 1), (1, 2)].map(|(a, b)| (a, b, 1, 0)).to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let (plain, faust) = (closeness(&db, false), closeness(&db, true));
+    assert!((plain[0].0 - 2.0 / 3.0).abs() < 1e-12 && (faust[0].0 - 4.0 / 9.0).abs() < 1e-12);
+    assert_eq!((plain[2].0, plain[3].0), (0.0, 0.0));
+    assert!((plain[1].0 - 1.0).abs() < 1e-12);
+}

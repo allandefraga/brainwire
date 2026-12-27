@@ -20,6 +20,7 @@ pub const ALGO: &[&str] = &[
     "algo.nodeSimilarity",
     "algo.triangleCount",
     "algo.kCore",
+    "algo.closeness",
 ];
 
 /// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,

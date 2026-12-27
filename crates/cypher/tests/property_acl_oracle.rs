@@ -814,6 +814,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "CALL algo.nodeSimilarity({topK: 3}) YIELD node1, node2, similarity RETURN node1.entity_id, node2.entity_id, similarity",
         "CALL algo.triangleCount() YIELD node, triangles, coefficient RETURN node.entity_id, triangles, coefficient",
         "CALL algo.kCore() YIELD node, coreValue RETURN node.entity_id, coreValue",
+        "CALL algo.closeness({wassermanFaust: true}) YIELD node, score, reachable RETURN node.entity_id, score, reachable",
         "CALL algo.pageRank(null, 'R') YIELD node, score RETURN node, score",
         "CALL graph.scc() YIELD node, component RETURN node.entity_id, component",
         // Scopes of their own.
@@ -1012,6 +1013,7 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
         "(b:A {x: a.x})",
         "(a), (b) WHERE",
         "HarmonicCentrality",
+        "algo.closeness",
         "UNION MATCH (c:B)",
     ];
     // Where several rows fail, the thread that is first says which: any quoted value will do.

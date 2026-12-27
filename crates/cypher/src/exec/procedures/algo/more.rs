@@ -494,3 +494,51 @@ pub(super) fn k_core_call(
         .map(|(id, core)| bind(vec![Val::Node(*id), Val::Int(core as i64)]))
         .collect()
 }
+
+pub(super) fn closeness_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.closeness",
+        args,
+        &["nodeLabels", "relationshipTypes", "wassermanFaust"],
+    )?;
+    let faust = match map.get("wassermanFaust") {
+        None | Some(Val::Null) => false,
+        Some(Val::Bool(b)) => *b,
+        Some(_) => return Err(semantic("wassermanFaust must be a boolean")),
+    };
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.closeness", &map, labels, types)?;
+    let n = net.ids.len();
+    // Exact: one search per node, as for the harmonic centrality.
+    if n.saturating_mul(n + net.edges.len()) > 400_000_000 {
+        return Err(semantic(format!(
+            "algo.closeness: {n} nodes is too many for the exact computation; restrict it with nodeLabels/relationshipTypes"
+        )));
+    }
+    ctx.budget.charge(n * 24)?;
+    let (mut dist, mut queue) = (vec![-1i64; n], Vec::new());
+    let mut rows = Vec::with_capacity(n);
+    for u in 0..n {
+        distances(ctx, &net, u, &mut queue, &mut dist)?;
+        let (reached, sum) = dist
+            .iter()
+            .filter(|d| **d > 0)
+            .fold((0usize, 0i64), |(r, s), d| (r + 1, s + d));
+        let r = reached as f64;
+        let score = match (reached, faust) {
+            (0, _) => 0.0,
+            (_, false) => r / sum as f64,
+            (_, true) => r * r / ((n - 1) as f64 * sum as f64),
+        };
+        rows.push(bind(vec![
+            Val::Node(net.ids[u]),
+            Val::Float(score),
+            Val::Int(reached as i64),
+        ])?);
+    }
+    Ok(rows)
+}
