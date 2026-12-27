@@ -15,8 +15,8 @@ not graph sharding or distributed query execution. It is still experimental: see
 | A voter lost its disk | `cluster replace` on an empty volume |
 | Two voters are away | No reads and no writes until one is back |
 
-The native operations below are a local three-process pilot. The current
-container/Swarm/Kubernetes single-instance manifests do not provision this group.
+The native operations below are a local three-process pilot; [three
+containers](#three-containers) run on one host. There is no Swarm or Kubernetes profile.
 Use independent persistent volumes when packaging these processes yourself.
 Each private peer listener needs a fixed nonzero port matching the intended
 network routing. Port `0` is rejected because an ephemeral port cannot be
@@ -129,8 +129,35 @@ PY
 
 `init` initializes the exact configured voters, then proposes Bootstrap. Keep
 its request ID if the reply is lost. Graph creation happens only through committed
-commands. The registry and each graph's original ontology are immutable identities;
-there is no graph drop and no ontology change yet.
+commands. There is no graph drop.
+
+### Change an ontology
+
+```sh
+./target/release/brainwire cluster --cluster-config "$bw_demo_root/node1/cluster.toml" \
+  ontology --graph tickets --ontology new-ontology.json --request-id tickets-2
+```
+
+It follows the rules of `db apply-ontology` on a standalone server: labels, properties and
+relationship types are added, and an index that the file does not name goes, unless
+`CREATE INDEX` made it before a first load. All voters apply it as one log entry, together with the next
+revision of the graph. A write that began before it is refused once as a conflict, which
+drivers retry, so no row misses a new index. If the reply is lost, repeat the command with
+the same request ID: it is applied once.
+
+The leader tries the change first and says why it refuses one:
+
+- an index with more than 100,000 entries, or one that takes it over 2 seconds to build. A
+  standalone server builds these in the background; here reads and writes wait meanwhile;
+- typed properties and full-text indexes.
+
+An index made here has the form of every index of a cluster graph: infinite numbers and list
+elements have no entries in it, unlike one of a standalone server.
+
+Over Bolt, `CALL db.createLabel` and `CALL db.createRelationshipType` work as on a
+standalone server. `CREATE INDEX`, `DROP INDEX` and `db.dropProperty` are refused.
+After a change, `cluster init` or `cluster create` with the first ontology and a new
+request ID answers with a conflict.
 
 ### Start with a large first load
 
@@ -485,13 +512,49 @@ done
 Audit reports per-graph logical digests and apply revisions. Compare replicas
 once acknowledged writes have caught up.
 
+## Three containers
+
+[`compose.quorum.yaml`](../deploy/compose.quorum.yaml) starts three voters on one host, each
+with its container, volume and certificate. [`quorum_files.sh`](../deploy/quorum_files.sh)
+writes their configuration, a throwaway certificate authority that ends after 30 days, and
+the login tokens. It needs `openssl` and Python. Three voters on one host survive a lost
+process or volume, not a lost host.
+
+```sh
+sh deploy/quorum_files.sh ./quorum-files tickets
+export BRAINWIRE_QUORUM_DIR="$PWD/quorum-files"
+quorum() { docker compose -f deploy/compose.quorum.yaml "$@"; }
+in_voter="--cluster-config /etc/brainwire/cluster.toml"
+quorum build voter1
+for i in 1 2 3; do
+  quorum run --rm --no-deps voter$i cluster $in_voter provision --config /etc/brainwire/server.toml
+done
+quorum up -d
+```
+
+Put the graph-name-to-ontology map in `quorum-files/voter1/schemas.json`, then:
+
+```sh
+quorum exec voter1 brainwire cluster $in_voter init \
+  --schemas /etc/brainwire/schemas.json --request-id init-1
+```
+
+The login is in `quorum-files/auth/writer.json`, and the voters answer on ports 17681 to
+17683 of the host. If you give the Python driver a `resolver` to name all three, let it expand
+only the first address: the driver also asks it for the leader's, and would reach a follower. To change `cluster.toml`, edit one voter's file, run
+`quorum up -d --no-deps --force-recreate voter1`, wait until its `last_applied` in
+`cluster status` reaches the leader's, and go on with the next voter. After a lost volume,
+run `cluster replace` in place of `provision` for that voter while the other two run, then
+start it.
+
 ## What was tested
 
 [`quorum_replication.py`](../crates/server/tests/quorum_replication.py) runs three
 processes on one machine. `--chaos N` adds N rounds of faults under a writer and a
 reader that never stop, with a log limit of 2 MiB: SIGKILL of the leader, a leader
 cut off for 4 seconds, SIGTERM of the leader, a voter away until the log was cut and killed
-three times while it copies, and a voter whose disk is removed. It then checks that
+three times while it copies, and a voter whose disk is removed. An ontology change runs
+alone and during most of these faults. It then checks that
 no acknowledged write is lost, none is applied twice, no read is older than an
 acknowledged write, the three digests are equal, and a principal with node
 permissions gets the same rows and shown IDs whichever voter leads.
@@ -512,17 +575,31 @@ about a second before it tries again.
 
 Of the 18 kills of a leader, 14 hit a COMMIT, whose outcome its client could not know.
 
+Ontology changes joined the faults later that day: two runs of two rounds, 3,542
+acknowledged writes and 20 changes, some asked for again after a lost answer. Each
+change was applied once, and a change that hit no other fault paused writes for up to
+1.3 s, mostly the driver's wait after the conflict.
+
+[`quorum_containers.py`](../crates/server/tests/quorum_containers.py) does the same with
+[three containers](#three-containers) of 1 GiB: under a writer it changes the ontology,
+kills the leader's container twice, removes the volume of a leader and replaces the voter,
+and recreates all three with a new configuration. In two runs no acknowledged write of
+1,435 was lost or applied twice, and the longest pause was 4.7 s.
+
 ## What is not covered
 
-- Everything above ran on one machine with loopback networking: no real network, no
-  power loss, no slow or full disk, no clock trouble, no test over days.
-- Small data. The time of a copy with a large graph was not measured.
+- Everything above ran on one machine, over loopback or a container network: no real
+  network, no power loss, no slow or full disk, no clock trouble, no test over days.
+- Graphs of up to 3 GB per voter, and copies only over the network of one machine. With
+  three voters on one disk, writes paused for up to 4 s while a voter copied 2.7 GB and
+  caught up; the cause was not found.
 - Always three fixed voters: no adding, removing or readdressing.
-- No ontology change, graph drop, typed properties, or full-text, vector and
-  relationship indexes on a cluster graph.
+- No graph drop, typed properties, or full-text, vector and relationship indexes on a
+  cluster graph, and no new index above the limits of
+  [an ontology change](#change-an-ontology).
 - One write transaction at a time, each below 1 MiB. All reads go to the leader.
 - An outcome stays unknown when the leader's process dies during a COMMIT.
-- No container or Kubernetes profile with three voters.
+- No profile with three voters on three hosts, and none for Kubernetes or Swarm.
 
 ## Startup validation
 

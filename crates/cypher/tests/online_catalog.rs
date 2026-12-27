@@ -312,8 +312,16 @@ fn catalog_changes_need_instance_admin_and_a_standalone_transaction() {
         let denied = tx.run_with_access(query, &BTreeMap::new(), writer);
         assert!(matches!(denied, Err(ExecError::Forbidden(_))), "{query}");
         let mut tx = QueryTransaction::begin(&db).unwrap().with_replicated_ids();
-        let refused = tx.run(query, &BTreeMap::new());
-        assert!(matches!(refused, Err(ExecError::Forbidden(_))), "{query}");
+        let denied = tx.run_with_access(query, &BTreeMap::new(), writer);
+        assert!(matches!(denied, Err(ExecError::Forbidden(_))), "{query}");
+        let mut tx = QueryTransaction::begin(&db).unwrap().with_replicated_ids();
+        let answer = tx.run(query, &BTreeMap::new());
+        // A batch carries the one catalog write of these two.
+        if query.contains("createLabel") || query.contains("createRelationshipType") {
+            assert!(answer.is_ok(), "{query}: {answer:?}");
+        } else {
+            assert!(matches!(answer, Err(ExecError::Forbidden(_))), "{query}");
+        }
     }
     assert!(db.catalog().unwrap().unwrap().node_type("X").is_none());
 }

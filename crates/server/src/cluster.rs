@@ -205,7 +205,7 @@ impl ClusterConfig {
             tls,
         )
         .map(Arc::new)
-        .map_err(|_| "invalid private peer transport configuration".into())
+        .map_err(|error| error.to_string())
     }
 
     fn identity(&self) -> Identity {
@@ -834,6 +834,9 @@ pub(crate) fn propose_control(
                     leader: Some(leader),
                     ..
                 } if settings.peers().contains_key(&leader) => target = leader,
+                RpcResponse::Rejected { code, .. } if code.starts_with(network::REFUSED) => {
+                    return Err(code.replacen(network::REFUSED, "the leader refused: ", 1))
+                }
                 RpcResponse::Rejected { leader: None, .. } => {
                     tokio::time::sleep(Duration::from_millis(200)).await
                 }
@@ -876,13 +879,7 @@ pub(crate) fn audit(cluster: &ClusterConfig, config_path: &Path) -> Result<(), S
         return Err("not a cluster data directory".into());
     }
     cluster.bind_identity(root)?;
-    let bytes = bounded_read(&root.join(application::REGISTRY_FILE), 8 << 20)?;
-    if bytes.len() > 8 << 20 {
-        return Err("committed registry exceeds bounds".into());
-    }
-    let graphs: BTreeMap<String, Vec<u8>> =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid committed registry")?;
-    validate_graphs(&graphs)?;
+    let graphs = application::read_registry(&root.join(application::REGISTRY_FILE))?;
     let resources = offline_resources(&loaded.config)?;
     let mut results = BTreeMap::new();
     for name in graphs.keys() {

@@ -1,6 +1,6 @@
 use brainwire_replication::network::{
     request, serve, NetworkFactory, RpcRequest, RpcResponse, TlsFiles, TransportSettings,
-    MAX_BODY_BYTES,
+    MAX_BODY_BYTES, REFUSED,
 };
 use brainwire_replication::{Application, BasicNode, Command, Raft, Reply, Storage};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -19,7 +19,15 @@ impl Application for App {
     fn apply(&self, _: &Command) -> Result<Reply, String> {
         Ok(Reply::Applied { revision: 1 })
     }
+    fn accepts(&self, command: &Command) -> Result<(), String> {
+        match command {
+            Command::Write { graph, .. } if graph == "unknown" => Err("no such graph".into()),
+            _ => Ok(()),
+        }
+    }
     fn checkpoint(&self, to: &std::path::Path) -> Result<(), String> {
+        // Longer than an election timeout, as the copy of a large graph is.
+        std::thread::sleep(Duration::from_secs(1));
         std::fs::create_dir(to)
             .and_then(|()| std::fs::write(to.join("state"), "graphs"))
             .map_err(|e| e.to_string())
@@ -309,6 +317,25 @@ async fn real_three_peer_quorum_proposal_lookup_and_status() {
             fixture.diagnostics()
         );
     }
+    // A follower may not have what the command needs yet: only the leader judges it.
+    let judged = |id| {
+        let command = Command::Write {
+            request_id: "test-2".into(),
+            graph: "unknown".into(),
+            expected_revision: 0,
+            batch: vec![1],
+        };
+        request(&fixture.settings[0], id, RpcRequest::Propose { command })
+    };
+    let (sent_on, refused) = (judged(follower).await, judged(leader).await);
+    assert!(
+        matches!(sent_on, Ok(RpcResponse::Rejected { leader: Some(id), .. }) if id == leader),
+        "{sent_on:?}"
+    );
+    assert!(
+        matches!(refused, Ok(RpcResponse::Rejected { ref code, leader: None }) if *code == format!("{REFUSED}no such graph")),
+        "{refused:?}"
+    );
     // Without quorum, even an absent ID must never become an authoritative None.
     for id in 1..=3 {
         if id != leader {
@@ -679,35 +706,8 @@ async fn copies_the_leader(tls: bool) {
     use brainwire_replication::snapshot::{fetch, FetchError};
     use brainwire_replication::storage::{CONSENSUS, GRAPHS};
     let fixture = Fixture::new(tls).await;
-    let members = fixture.peers.clone();
-    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
-        .await
-        .unwrap();
-    let leader = fixture.write("before", 5).await;
-    let away = (1..=3).find(|id| *id != leader).unwrap();
-    let other = 6 - leader - away;
+    let (leader, other, away) = one_left_behind(&fixture).await;
     let at = away as usize - 1;
-    fixture.rafts[at].runtime_config().elect(false);
-    fixture.tasks[at].abort();
-    fixture.write("meanwhile", 40).await;
-    for id in [leader, other] {
-        let raft = &fixture.rafts[id as usize - 1];
-        raft.trigger().snapshot().await.unwrap();
-        let covered = |metrics: &openraft::RaftMetrics<_, _>| metrics.snapshot.is_some();
-        raft.wait(Some(Duration::from_secs(5)))
-            .metrics(covered, "the snapshot")
-            .await
-            .unwrap();
-        raft.trigger().purge_log(30).await.unwrap();
-        let purged =
-            |metrics: &openraft::RaftMetrics<_, _>| metrics.purged.is_some_and(|id| id.index == 30);
-        raft.wait(Some(Duration::from_secs(5)))
-            .metrics(purged, "the cut")
-            .await
-            .unwrap();
-    }
-    let known = fixture.stores[at].last_applied().unwrap().unwrap().index;
-    assert!(known < 30);
 
     let settings = fixture.settings[at].clone();
     let address = &fixture.peers[&away].addr;
@@ -751,6 +751,62 @@ async fn copies_the_leader(tls: bool) {
         matches!(&refused, Err(FetchError::Refused { code, .. }) if code == "not_a_confirmed_leader"),
         "{refused:?}"
     );
+    fixture.shutdown().await;
+}
+
+/// Three voters, of which the last one is away and needs entries that the others removed.
+async fn one_left_behind(fixture: &Fixture) -> (u64, u64, u64) {
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let leader = fixture.write("before", 5).await;
+    let away = (1..=3).find(|id| *id != leader).unwrap();
+    let other = 6 - leader - away;
+    let at = away as usize - 1;
+    fixture.rafts[at].runtime_config().elect(false);
+    fixture.tasks[at].abort();
+    fixture.write("meanwhile", 40).await;
+    for id in [leader, other] {
+        let raft = &fixture.rafts[id as usize - 1];
+        raft.trigger().snapshot().await.unwrap();
+        let covered = |metrics: &openraft::RaftMetrics<_, _>| metrics.snapshot.is_some();
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(covered, "the snapshot")
+            .await
+            .unwrap();
+        raft.trigger().purge_log(30).await.unwrap();
+        let purged =
+            |metrics: &openraft::RaftMetrics<_, _>| metrics.purged.is_some_and(|id| id.index == 30);
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(purged, "the cut")
+            .await
+            .unwrap();
+    }
+    let known = fixture.stores[at].last_applied().unwrap().unwrap().index;
+    assert!(known < 30);
+    (leader, other, away)
+}
+
+/// Its own elections, which nobody grants while its log is behind, must not end the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_copies_a_leader_that_nobody_writes_to() {
+    let fixture = Fixture::new(false).await;
+    let (_, _, away) = one_left_behind(&fixture).await;
+    let at = away as usize - 1;
+    fixture.rafts[at].runtime_config().elect(true);
+    let task = tokio::spawn(serve(
+        TcpListener::bind(&fixture.peers[&away].addr).await.unwrap(),
+        fixture.settings[at].clone(),
+        fixture.rafts[at].clone(),
+        fixture.stores[at].clone(),
+    ));
+    fixture.rafts[at]
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(44), "the snapshot")
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    task.abort();
     fixture.shutdown().await;
 }
 

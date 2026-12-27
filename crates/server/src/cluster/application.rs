@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use brainwire_core::schema::{Catalog, GraphMapping};
 use brainwire_replication::{Application, Command, Reply};
 use brainwire_store::db::Database;
-use brainwire_store::replicated_apply::{self, ApplyLimits, Batch, Mutation};
+use brainwire_store::replicated_apply::{self, ApplyError, ApplyLimits, Batch, Mutation};
 
 use crate::databases::{valid_name, Databases, DROPPED};
 
@@ -62,6 +63,37 @@ pub(super) struct Seed {
     pub catalog: Catalog,
 }
 
+/// In place of an ontology in the registry, once a command changed the catalog of the graph: the
+/// SHA-256 of what the store holds. Two while the change is written, which one commit does.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Changed {
+    catalog_sha256: Vec<String>,
+}
+
+fn changed(bytes: &[u8]) -> Option<Changed> {
+    serde_json::from_slice(bytes).ok()
+}
+
+const CATALOG: &[u8] = b"catalog";
+
+fn catalog_digest(database: &Database) -> Result<String, String> {
+    let catalog = database
+        .begin()
+        .get(brainwire_store::txn::Cf::Meta, CATALOG)
+        .map_err(|_| "cannot read graph catalog")?;
+    Ok(sha256(&catalog.ok_or("committed graph catalog missing")?))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// All voters wait while an index is built. The leader refuses an ontology that takes it longer.
+const LONGEST_CHANGE: Duration = Duration::from_secs(2);
+
+const NO_TYPES: &str = "typed properties require standalone storage";
 const NO_FULLTEXT: &str = "full-text indexes are not supported on cluster graphs yet";
 
 /// The catalog that a graph of the registry starts with, and the seed if it had rows.
@@ -69,8 +101,16 @@ fn initial(bytes: &[u8]) -> Result<(Catalog, Option<Seed>), String> {
     if let Ok(seed) = serde_json::from_slice::<Seed>(bytes) {
         return Ok((seed.catalog.clone(), Some(seed)));
     }
+    let catalog = Catalog::apply(&parse(bytes)?, None).map_err(|_| "invalid initial ontology")?;
+    Ok((catalog, None))
+}
+
+fn parse(bytes: &[u8]) -> Result<GraphMapping, String> {
     let mapping: GraphMapping =
         serde_json::from_slice(bytes).map_err(|_| "invalid ontology JSON")?;
+    if mapping.has_property_types() {
+        return Err(NO_TYPES.into());
+    }
     // The catalog does not show these.
     if mapping
         .nodes
@@ -79,8 +119,7 @@ fn initial(bytes: &[u8]) -> Result<(Catalog, Option<Seed>), String> {
     {
         return Err(NO_FULLTEXT.into());
     }
-    let catalog = Catalog::apply(&mapping, None).map_err(|_| "invalid initial ontology")?;
-    Ok((catalog, None))
+    Ok(mapping)
 }
 
 /// SHA-256 of every row of a graph, whatever files hold them.
@@ -125,11 +164,17 @@ pub(super) fn sync_dir(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot sync {}: {e}", path.display()))
 }
 
-fn read_registry(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+pub(super) fn read_registry(path: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let graphs = serde_json::from_slice(&bounded_read(path, 8 << 20)?)
         .map_err(|_| "invalid committed graph registry")?;
-    validate_graphs(&graphs)?;
+    validate_registry(&graphs)?;
     Ok(graphs)
+}
+
+fn validate_registry(graphs: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    validate_names(graphs)?;
+    let mut schemas = graphs.values().filter(|bytes| changed(bytes).is_none());
+    schemas.try_for_each(|bytes| validate_schema(bytes))
 }
 
 /// Moves the graphs of a snapshot in `from` to the data directory `root`, in place of the ones
@@ -166,26 +211,33 @@ pub(super) fn move_graphs(
 }
 
 pub(crate) fn validate_graphs(graphs: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+    validate_names(graphs)?;
+    graphs.values().try_for_each(|bytes| validate_schema(bytes))
+}
+
+fn validate_names(graphs: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
     if graphs.is_empty()
         || graphs.len() > 64
         || graphs.values().map(Vec::len).sum::<usize>() > (1 << 20)
     {
         return Err("registry requires 1..64 graphs and at most 1 MiB of schemas".into());
     }
-    for (name, bytes) in graphs {
-        if !valid_name(name) {
-            return Err("invalid graph name".into());
-        }
-        let (catalog, _) = initial(bytes)?;
-        if catalog.has_property_types() {
-            return Err("typed properties require standalone storage".into());
-        }
-        if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
-            return Err(NO_FULLTEXT.into());
-        }
-        if catalog.node_types.iter().any(|ty| !ty.vector.is_empty()) {
-            return Err("vector indexes are not supported on cluster graphs yet".into());
-        }
+    if !graphs.keys().all(|name| valid_name(name)) {
+        return Err("invalid graph name".into());
+    }
+    Ok(())
+}
+
+fn validate_schema(bytes: &[u8]) -> Result<(), String> {
+    let (catalog, _) = initial(bytes)?;
+    if catalog.has_property_types() {
+        return Err(NO_TYPES.into());
+    }
+    if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
+        return Err(NO_FULLTEXT.into());
+    }
+    if catalog.node_types.iter().any(|ty| !ty.vector.is_empty()) {
+        return Err("vector indexes are not supported on cluster graphs yet".into());
     }
     Ok(())
 }
@@ -225,17 +277,33 @@ impl GraphApplication {
                 return Err("committed graph store missing; restore the volume, or replace this voter with `cluster replace` on an empty one".into());
             }
             let database = self.databases.create(name)?;
-            let (expected, _) = initial(bytes)?;
-            if database
-                .catalog()
-                .map_err(|_| "cannot recover graph catalog")?
-                .as_ref()
-                != Some(&expected)
-            {
+            let expected = match changed(bytes) {
+                Some(changed) => changed.catalog_sha256.contains(&catalog_digest(&database)?),
+                None => {
+                    let catalog = database
+                        .catalog()
+                        .map_err(|_| "cannot recover graph catalog")?;
+                    catalog == Some(initial(bytes)?.0)
+                }
+            };
+            if !expected {
                 return Err("committed graph catalog missing or changed; refusing recovery".into());
             }
         }
         Ok(())
+    }
+
+    /// Records which catalogs the store of `name` may hold from now on.
+    fn expect(
+        &self,
+        graphs: &mut BTreeMap<String, Vec<u8>>,
+        name: &str,
+        catalog_sha256: Vec<String>,
+    ) -> Result<(), String> {
+        let entry = serde_json::to_vec(&Changed { catalog_sha256 })
+            .map_err(|_| "cannot encode cluster metadata")?;
+        graphs.insert(name.to_owned(), entry);
+        durable_json(&self.registry_path, graphs)
     }
 
     /// The graph that `provision --from` put here is the one the command means.
@@ -303,6 +371,25 @@ impl Application for GraphApplication {
                 BTreeMap::from([(graph.clone(), schema.clone())])
             }
             Command::Write { .. } => return Ok(()),
+            Command::ChangeOntology { graph, schema, .. } => {
+                let mapping = parse(schema)?;
+                let graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
+                let known = graphs.contains_key(graph);
+                drop(graphs);
+                let database = self.databases.get(graph).filter(|_| known);
+                let database = database.ok_or_else(|| format!("no graph {graph:?}"))?;
+                let (answer, answered) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = answer.send(replicated_apply::check_ontology(&database, &mapping));
+                });
+                return match answered.recv_timeout(LONGEST_CHANGE) {
+                    Ok(checked) => checked.map_err(|e| e.to_string()),
+                    Err(_) => Err(format!(
+                        "the new indexes take longer than {LONGEST_CHANGE:?} to build, and all \
+                         voters would wait"
+                    )),
+                };
+            }
         };
         let graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
         for (name, schema) in schemas {
@@ -377,7 +464,7 @@ impl Application for GraphApplication {
                 let mut next = graphs.clone();
                 next.insert(graph.clone(), schema.clone());
                 // Only the first command can find a graph with rows in place.
-                if validate_graphs(&next).is_err() || !matches!(initial(schema), Ok((_, None))) {
+                if validate_registry(&next).is_err() || !matches!(initial(schema), Ok((_, None))) {
                     return Ok(Reply::Conflict);
                 }
                 self.materialize(&BTreeMap::from([(graph.clone(), schema.clone())]))?;
@@ -422,12 +509,22 @@ impl Application for GraphApplication {
                 if batch.digest(limits).is_err() {
                     return Ok(Reply::Conflict);
                 }
+                let catalog = batch
+                    .mutations
+                    .iter()
+                    .find(|mutation| mutation.cf == "meta" && mutation.key == CATALOG)
+                    .and_then(|mutation| mutation.value.as_deref())
+                    .map(sha256);
+                let mut graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
                 let current = replicated_apply::applied_state(&database)
                     .map_err(|_| "invalid graph ledger")?;
                 let revision = current.map_or(0, |state| state.index);
                 if revision == batch.index {
                     if current.is_some_and(|state| batch.digest(limits).ok() == Some(state.digest))
                     {
+                        if let Some(catalog) = catalog {
+                            self.expect(&mut graphs, graph, vec![catalog])?;
+                        }
                         return Ok(Reply::Applied { revision });
                     }
                     return Ok(Reply::Conflict);
@@ -435,10 +532,42 @@ impl Application for GraphApplication {
                 if revision != *expected_revision {
                     return Ok(Reply::Conflict);
                 }
+                if let Some(next) = &catalog {
+                    let either = vec![catalog_digest(&database)?, next.clone()];
+                    self.expect(&mut graphs, graph, either)?;
+                }
                 replicated_apply::apply(&database, &batch, limits)
                     .map_err(|_| "committed graph application failed")?;
+                if let Some(catalog) = catalog {
+                    self.expect(&mut graphs, graph, vec![catalog])?;
+                }
                 Ok(Reply::Applied {
                     revision: batch.index,
+                })
+            }
+            Command::ChangeOntology { graph, schema, .. } => {
+                let mut graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
+                let database = self.databases.get(graph);
+                let Some(database) = database.filter(|_| graphs.contains_key(graph)) else {
+                    return Ok(Reply::Conflict);
+                };
+                let Ok(mapping) = parse(schema) else {
+                    return Ok(Reply::Conflict);
+                };
+                let digest = command.digest().map_err(|_| "cannot encode a command")?;
+                let now = catalog_digest(&database)?;
+                let applied =
+                    replicated_apply::apply_ontology(&database, &mapping, digest, |next| {
+                        self.expect(&mut graphs, graph, vec![now, sha256(next)])
+                    });
+                let state = match applied {
+                    Ok(state) => state,
+                    Err(ApplyError::Refused(_)) => return Ok(Reply::Conflict),
+                    Err(error) => return Err(format!("cannot change an ontology: {error}")),
+                };
+                self.expect(&mut graphs, graph, vec![catalog_digest(&database)?])?;
+                Ok(Reply::Applied {
+                    revision: state.index,
                 })
             }
         }
@@ -680,6 +809,234 @@ mod tests {
         }
         let (behind, _following) = voter(&root);
         assert_eq!(digest(&leader), digest(&behind));
+    }
+
+    fn ontology(request: &str, schema: &str) -> Command {
+        Command::ChangeOntology {
+            request_id: request.into(),
+            graph: "pages".into(),
+            schema: schema.into(),
+        }
+    }
+    const WIDER: &str = r#"{"version":"2","nodes":[
+        {"label":"Page","properties":["title","kind"],"indexed_fields":["kind"]},
+        {"label":"Person","properties":["name"],"indexed_fields":["name"]}],
+        "edges":[{"type":"WROTE","from":{"label":"Person"},"to":{"label":"Page"}}]}"#;
+    fn entries(databases: &Databases) -> usize {
+        let mut entries = 0;
+        let database = databases.get("pages").unwrap();
+        let count = |_: &[u8], _: &[u8]| {
+            entries += 1;
+            Ok(())
+        };
+        database
+            .begin()
+            .visit_prefix::<brainwire_store::db::StoreError>(
+                brainwire_store::txn::Cf::Idx,
+                &[],
+                count,
+            )
+            .unwrap();
+        entries
+    }
+    fn two_voters(root: &Path) -> [(Arc<Databases>, GraphApplication); 2] {
+        ["one", "two"].map(|name| {
+            let (databases, app) = voter(&root.join(name));
+            let graphs = BTreeMap::from([("pages".into(), schema())]);
+            app.apply(&Command::Bootstrap {
+                request_id: "initial".into(),
+                graphs,
+            })
+            .unwrap();
+            (databases, app)
+        })
+    }
+
+    #[test]
+    fn an_ontology_change_is_the_same_on_every_voter_and_outlives_a_restart_and_a_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let [(one, first), (two, second)] = two_voters(temp.path());
+        let before = write(&one, "pages", "before");
+        for command in [&before, &ontology("wider", WIDER)] {
+            for app in [&first, &second] {
+                app.accepts(command).unwrap();
+                assert!(matches!(app.apply(command), Ok(Reply::Applied { .. })));
+            }
+        }
+        assert_eq!(digest(&one), digest(&two));
+        let catalog = one.get("pages").unwrap().catalog().unwrap().unwrap();
+        assert_eq!(catalog.version, 2);
+        assert!(catalog.edge_type("WROTE").is_some());
+        // `title` is not declared any more, and no row has a `kind`.
+        assert_eq!((entries(&one), entries(&two)), (0, 0));
+
+        // Prepared against the old catalog, and committed after the change.
+        let old = write(&one, "pages", "old catalog");
+        let back = ontology("back", &String::from_utf8(schema()).unwrap());
+        for app in [&first, &second] {
+            assert_eq!(app.apply(&back).unwrap(), Reply::Applied { revision: 3 });
+            // Again under the same request: replayed after a stop.
+            assert_eq!(app.apply(&back).unwrap(), Reply::Applied { revision: 3 });
+            assert_eq!(app.apply(&old).unwrap(), Reply::Conflict);
+        }
+        assert_eq!((entries(&one), entries(&two)), (1, 1));
+        let retried = write(&one, "pages", "retried");
+        for app in [&first, &second] {
+            assert_eq!(app.apply(&retried).unwrap(), Reply::Applied { revision: 4 });
+        }
+
+        let copy = temp.path().join("copy");
+        first.checkpoint(&copy).unwrap();
+        second.install(&copy).unwrap();
+        drop((two, second));
+        let (two, second) = voter(&temp.path().join("two"));
+        assert_eq!(digest(&one), digest(&two));
+        let next = ontology("wider again", WIDER);
+        for app in [&first, &second] {
+            assert_eq!(app.apply(&next).unwrap(), Reply::Applied { revision: 5 });
+        }
+        assert_eq!(digest(&one), digest(&two));
+        for databases in [&one, &two] {
+            brainwire_store::graph::check_invariants(&databases.get("pages").unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_ontology_change_stopped_at_any_point_is_applied_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let [(one, first), (two, second)] = two_voters(temp.path());
+        let before = write(&one, "pages", "before");
+        for app in [&first, &second] {
+            app.apply(&before).unwrap();
+        }
+        let command = ontology("wider", WIDER);
+        assert_eq!(
+            first.apply(&command).unwrap(),
+            Reply::Applied { revision: 2 }
+        );
+        drop((two, second));
+        let root = temp.path().join("two");
+        let mapping = parse(WIDER.as_bytes()).unwrap();
+        // After the registry names both catalogs, and after the store holds the second.
+        for committed in [false, true] {
+            let (databases, app) = voter(&root);
+            let database = databases.get("pages").unwrap();
+            let now = catalog_digest(&database).unwrap();
+            let stopped = replicated_apply::apply_ontology(
+                &database,
+                &mapping,
+                command.digest().unwrap(),
+                |next| {
+                    let mut graphs = app.graphs.lock().unwrap();
+                    app.expect(&mut graphs, "pages", vec![now, sha256(next)])?;
+                    committed.then_some(()).ok_or_else(|| "stopped".into())
+                },
+            );
+            assert_eq!(stopped.is_ok(), committed);
+        }
+        let (two, second) = voter(&root);
+        for _ in 0..2 {
+            assert_eq!(
+                second.apply(&command).unwrap(),
+                Reply::Applied { revision: 2 }
+            );
+        }
+        assert_eq!(digest(&one), digest(&two));
+        assert_eq!(
+            fs::read(&first.registry_path).unwrap(),
+            fs::read(&second.registry_path).unwrap()
+        );
+        // The registry names one catalog again: another one is refused.
+        let database = two.get("pages").unwrap();
+        database.apply_replica_ontology(&mapping).unwrap();
+        drop((database, two, second));
+        let databases = Arc::new(Databases::open_replica(&config(&root)).unwrap());
+        assert!(GraphApplication::open(databases, &root).is_err());
+    }
+
+    #[test]
+    fn an_ontology_that_a_cluster_graph_cannot_take_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let [(one, first), _] = two_voters(temp.path());
+        let before = (digest(&one), fs::read(&first.registry_path).unwrap());
+        for (schema, why) in [
+            (r#"{"nodes":3}"#, "invalid ontology JSON"),
+            (r#"{"catalog_sha256":[]}"#, "invalid ontology JSON"),
+            (
+                r#"{"version":"1","nodes":[{"label":"Page","properties":["title"],"fulltext_fields":["title"]}]}"#,
+                "full-text",
+            ),
+            (&String::from_utf8(typed_schema()).unwrap(), "typed"),
+            (
+                r#"{"version":"1","nodes":[],"edges":[{"type":"T","from":{"label":"Page"},"to":{"label":"Nobody"}}]}"#,
+                "Nobody",
+            ),
+        ] {
+            let command = ontology("refused", schema);
+            let refused = first.accepts(&command).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(first.apply(&command).unwrap(), Reply::Conflict);
+        }
+        let other = Command::ChangeOntology {
+            request_id: "absent".into(),
+            graph: "absent".into(),
+            schema: schema(),
+        };
+        assert!(first.accepts(&other).is_err());
+        assert_eq!(first.apply(&other).unwrap(), Reply::Conflict);
+        // What the registry holds after a change is not an ontology.
+        let forged = BTreeMap::from([("x".into(), br#"{"catalog_sha256":[]}"#.to_vec())]);
+        assert!(validate_graphs(&forged).is_err());
+        assert_eq!(
+            (digest(&one), fs::read(&first.registry_path).unwrap()),
+            before
+        );
+    }
+
+    #[test]
+    fn a_label_declared_in_a_write_changes_the_registry_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let [(one, first), (two, second)] = two_voters(temp.path());
+        let database = one.get("pages").unwrap();
+        let run = |statement: &str| {
+            let mut tx = QueryTransaction::begin(&database)
+                .unwrap()
+                .with_replicated_ids();
+            tx.run(statement, &BTreeMap::new())
+                .map(|_| tx.prepare_replication().unwrap().unwrap())
+        };
+        for refused in [
+            "CALL db.createIndex('Page', 'title')",
+            "CALL db.dropIndex('Page', 'title')",
+            "CALL db.dropProperty('Page', 'title')",
+        ] {
+            let error = run(refused).err().unwrap().to_string();
+            assert!(error.contains("cluster ontology"), "{error}");
+        }
+        for (index, statement) in [
+            "CALL db.createLabel('Person')",
+            "CALL db.createRelationshipType('WROTE', 'Person', 'Page')",
+            "CREATE (:Person {entity_id:'p', name:'n'})-[:WROTE]->(:Page {entity_id:'q'})",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prepared = run(statement).unwrap();
+            let command = Command::Write {
+                request_id: format!("declare-{index}"),
+                graph: "pages".into(),
+                expected_revision: prepared.expected_revision,
+                batch: prepared.batch,
+            };
+            let revision = index as u64 + 1;
+            for app in [&first, &second, &second] {
+                assert_eq!(app.apply(&command).unwrap(), Reply::Applied { revision });
+            }
+        }
+        assert_eq!(digest(&one), digest(&two));
+        drop((two, second));
+        let (two, _second) = voter(&temp.path().join("two"));
+        assert_eq!(two.get("pages").unwrap().stats().unwrap().edges, 1);
     }
 
     #[test]

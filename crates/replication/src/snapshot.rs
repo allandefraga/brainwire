@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use openraft::raft::{AppendEntriesRequest, AppendEntriesResponse};
 use openraft::{LogId, Snapshot, Vote};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -104,6 +105,20 @@ impl Pull {
         storage: &Storage,
         (leader, vote, upto): (u64, Vote<u64>, LogId<u64>),
     ) -> RpcResponse {
+        // The leader sends no heartbeats meanwhile. Without them this voter would seek votes that
+        // nobody gives it, and refuse the snapshot for the higher term it reached that way.
+        let heartbeat = AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        };
+        match raft.append_entries(heartbeat).await {
+            // The leader gives way, and the next one starts from this vote.
+            Ok(AppendEntriesResponse::HigherVote(vote)) => return RpcResponse::Installed { vote },
+            Ok(_) => {}
+            Err(_) => return rejected("storage_unavailable", None),
+        }
         let mut running = self.0.lock().await;
         let store = storage.clone();
         // Judged by what is applied here, never by which transfer ended: an earlier leader may
@@ -159,9 +174,13 @@ async fn install(
         meta,
         snapshot: Box::default(),
     };
-    raft.install_full_snapshot(vote, snapshot)
+    let answer = raft
+        .install_full_snapshot(vote, snapshot)
         .await
         .map_err(|e| e.to_string())?;
+    if answer.vote > vote {
+        return Err(format!("this voter is at {} now", answer.vote));
+    }
     eprintln!("cluster: this voter took over the snapshot at {at}");
     Ok(())
 }

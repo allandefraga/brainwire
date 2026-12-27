@@ -5,7 +5,9 @@ The final check is offline audit/digest equality. `--chaos N` adds N rounds of f
 writer that never stops, with a log so small that voters fall behind it.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import copy
 import hashlib
 import json
 import os
@@ -578,6 +580,36 @@ def run(binary, rows, chaos_rounds=0):
             def snapshots_begun(member):
                 return (root / str(member) / "server.log").read_text(errors="replace").count("too far behind for the log")
 
+            def change_ontology():
+                """Drops the index on titles or builds it again; asks until it is known that it was done."""
+                changes.append(f"change-{len(changes) + 1}")
+                ontology = copy.deepcopy(SCHEMA)
+                ontology["nodes"][0]["indexed_fields"] = ["title"] if len(changes) % 2 == 0 else []
+                ontology["nodes"].append({"label": f"Extra{len(changes)}", "properties": ["name"]})
+                path = root / f"{changes[-1]}.json"
+                path.write_text(json.dumps(ontology))
+                deadline = time.monotonic() + 60
+                while True:
+                    asked = command(random.choice((1, 2, 3)), "ontology", "--graph", "pages", "--ontology", str(path),
+                        "--request-id", changes[-1], check=False)
+                    if asked.returncode == 0:
+                        return
+                    assert time.monotonic() < deadline, asked.stderr
+                    changes_repeated[0] += 1
+                    time.sleep(0.1)
+
+            changes, changes_repeated = [], [0]
+            version = query(current, "CALL db.schema() YIELD version RETURN version")[0]["version"]
+            changer = resources.enter_context(ThreadPoolExecutor(1))
+
+            def during_a_change(action):
+                def both(current):
+                    changing = changer.submit(change_ontology)
+                    time.sleep(random.uniform(0, 0.15))
+                    action(current)
+                    changing.result()
+                return both
+
             faults_seen = []
 
             def fault(kind, action):
@@ -600,10 +632,11 @@ def run(binary, rows, chaos_rounds=0):
             installed = 0
             try:
                 for turn in range(rounds):
-                    killed = fault("leader killed with SIGKILL", stop)
+                    fault("ontology changed", lambda current: change_ontology())
+                    killed = fault("leader killed with SIGKILL", during_a_change(stop))
                     start(killed)
                     rejoined(killed)
-                    fault("leader cut off for 4 s", cut_off)
+                    fault("leader cut off for 4 s", during_a_change(cut_off))
                     caught_leader = leader()
                     rejoined(next(member for member in (1, 2, 3) if member != caught_leader))
                     left = fault("leader stopped with SIGTERM", lambda current: stop(current, kill=False))
@@ -614,6 +647,7 @@ def run(binary, rows, chaos_rounds=0):
                     away = next(member for member in (1, 2, 3) if member != leader())
                     known, before = status(away)["last_log_index"], snapshots_begun(away)
                     stop(away)
+                    change_ontology()
                     deadline = time.monotonic() + 120
                     while (status(leader())["purged_index"] or 0) <= known:
                         assert time.monotonic() < deadline, "the log was not cut"
@@ -640,7 +674,9 @@ def run(binary, rows, chaos_rounds=0):
                         "--cluster-config", str(configs[lost])], env=environment, capture_output=True, timeout=15)
                     assert refused_start.returncode, "a voter without its disk started"
                     began = time.monotonic()
+                    changing = changer.submit(change_ontology)
                     replaced = json.loads(command(lost, "replace", "--config", str(servers[lost]), timeout=60).stdout)
+                    changing.result()
                     assert replaced["status"] == "replaced" and replaced["node_id"] == lost
                     report.setdefault("replace_seconds", []).append(round(time.monotonic() - began, 3))
                     assert command(lost, "replace", "--config", str(servers[lost]), check=False).returncode, \
@@ -659,6 +695,7 @@ def run(binary, rows, chaos_rounds=0):
             current = leader()
             present = {row["id"] for row in query(current, "MATCH (p:Page) RETURN p.entity_id AS id") if row["id"].startswith("w-")}
             counted = query(current, "MATCH (c:ImportCheckpoint {entity_id:'counter'}) RETURN c.next_offset AS n")[0]["n"]
+            changed = query(current, "CALL db.schema() YIELD version, nodes RETURN version, nodes")[0]
             pauses = {}
             for kind, began, ended in faults_seen:
                 near = [at for at in acks if at <= ended]
@@ -672,16 +709,21 @@ def run(binary, rows, chaos_rounds=0):
                 "written_log_bytes_at_least": 4 * len(present) * len(title), "log_cap_bytes": max_log_bytes,
                 "final_log": [{key: item[key] for key in ("node_id", "log_bytes", "purged_index")} for item in samples],
                 "snapshots_begun": installed,
+                "ontology_changes": len(changes), "asked_again": changes_repeated[0],
+                "catalog_versions": changed["version"] - version,
                 "write_pause_seconds": {kind: {"runs": len(values), "median": round(statistics.median(values), 3),
                     "worst": round(max(values), 3)} for kind, values in {**pauses, "all": every}.items()}}
             assert not stale and not report["chaos"]["lost"], report["chaos"]
             assert counted == len(present), "a transaction was applied twice or in part"
             assert present <= set(acked) | {name for name, _ in uncertain + failed}
             assert not failed, failed
+            assert changed["version"] - version == len(changes), "an ontology change was lost or applied twice"
+            assert {f"Extra{n + 1}" for n in range(len(changes))} <= {node["label"] for node in changed["nodes"]}
             assert report["chaos"]["written_log_bytes_at_least"] > 3 * max_log_bytes
             for item in samples:
                 check_capacity(item, max_log_bytes)
                 assert item["purged_index"]
+            report["checks"].append("the ontology changes through the group during each fault, each change once")
             report["checks"].append("under a writer that never stops: leaders killed, cut off, stopped and wiped, voters behind the log; no acknowledged write lost, none applied twice, no stale read, the log stays at its limit")
             answers = {}
             for member in (1, 2, 3):
@@ -845,6 +887,19 @@ def run(binary, rows, chaos_rounds=0):
             updated_events = events(current)
             assert [item["id"] for item in updated_events] == [item["id"] for item in initial_events]
             assert [(item["key"], item["summary"]) for item in updated_events] == [("closed", "second"), ("opened", "updated-after-promotion")]
+            wider = copy.deepcopy(SCHEMA)
+            wider["nodes"].append({"label": "Note", "properties": ["text"], "indexed_fields": ["text"]})
+            schema_path.write_text(json.dumps(wider))
+            follower = next(member for member in (1, 2, 3) if member not in (current, killed))
+            changed = [json.loads(command(follower, "ontology", "--graph", "pages", "--ontology", str(schema_path),
+                "--request-id", "wider").stdout) for _ in range(2)]
+            assert changed[0]["Proposed"]["reply"] == changed[1]["Proposed"]["reply"] and "Applied" in changed[0]["Proposed"]["reply"]
+            query(current, "CALL db.createRelationshipType('ABOUT', 'Note', 'Page')")
+            query(current, "MATCH (p:Page {entity_id:'page-0'}) CREATE (:Note {entity_id:'n', text:'indexed'})-[:ABOUT]->(p)")
+            assert query(current, "MATCH (n:Note {text:'indexed'})-[:ABOUT]->(p:Page) RETURN p.entity_id AS id") == [{"id": "page-0"}]
+            typed_change = command(current, "ontology", "--graph", "pages", "--ontology", str(typed_ontology), check=False)
+            assert typed_change.returncode and "typed properties require" in typed_change.stderr, typed_change.stderr
+            report["checks"].append("cluster ontology and db.createRelationshipType change a graph through the group with one voter down; a repeated request changes nothing; the leader says why it refuses one")
             event(current, "promoted", "third")
             promoted_events = events(current)
             assert len(promoted_events) == 3 and len({item["id"] for item in promoted_events}) == 3, "promoted leader reused a relationship ID"
