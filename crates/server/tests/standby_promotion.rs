@@ -328,15 +328,26 @@ fn killed_at_any_moment_a_promotion_is_whole_and_the_next_one_finishes_it() {
         assert!(ok, "{text}");
         assert_eq!(b.marker()["epoch"], 2);
         // The server is killed while it opens the graphs, too.
-        for _ in 0..3 {
-            let mut child = command_of(b.dir, "serve", &["--standby-config", "pair.toml"]);
-            let mut child = child.stderr(std::process::Stdio::null()).spawn().unwrap();
-            pause(Duration::from_millis(600));
-            let _ = child.kill();
-            child.wait().unwrap();
+        let left = || {
             let all = graphs();
             let left = all.iter().filter(|g| g.join("standby.following").exists());
-            mixed += usize::from((1..all.len()).contains(&left.count()));
+            left.count()
+        };
+        for attempt in 0..3 {
+            let mut child = command_of(b.dir, "serve", &["--standby-config", "pair.toml"]);
+            let mut child = child.stderr(std::process::Stdio::null()).spawn().unwrap();
+            if round % 2 == 0 && attempt == 0 {
+                // As the first graph is opened: how long that takes depends on the machine.
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while left() == 10 && child.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "no graph was opened");
+                }
+            } else {
+                pause(Duration::from_millis(600));
+            }
+            let _ = child.kill();
+            child.wait().unwrap();
+            mixed += usize::from((1..10).contains(&left()));
         }
         let server = b.start();
         assert_eq!(answers(&server), before);

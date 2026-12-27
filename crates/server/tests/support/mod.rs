@@ -50,6 +50,8 @@ pub fn command_of(dir: &Path, name: &str, args: &[&str]) -> Command {
     c.env("BRAINWIRE_SERVER_DATA_DIR", dir.join("data"))
         .env("BRAINWIRE_SERVER_DEFAULT_DATABASE", "tickets")
         .env("BRAINWIRE_SERVER_AUTH_FILE", dir.join("policy.json"))
+        // Never the default one: tests run at the same time, and a server may be up already.
+        .env("BRAINWIRE_SERVER_LISTEN", free_address())
         .env("BRAINWIRE_MEMORY_CACHE", "64MiB")
         .env("BRAINWIRE_MEMORY_MEMTABLES", "16MiB")
         .env("BRAINWIRE_MEMORY_QUERY", "16MiB")
