@@ -125,6 +125,19 @@ class BackupSuite:
         self.assertEqual(self.backup()["files"], 3)
         self.assertEqual(self.remote.keys("lock"), [])
 
+    def test_a_write_that_landed_and_was_sent_again_counts_as_done(self):
+        create = self.store.create
+        with patch.object(self.store, "create", lambda key, data: create(key, data) and False):
+            self.assertEqual(self.backup()["files"], 3)
+        self.assertEqual(len(self.remote.keys("backups/")), 1)
+        self.assertEqual(self.remote.keys("lock"), [])
+
+    def test_a_live_lock_outlasts_the_shortest_timeout_of_another_machine(self):
+        with patch("sys.stderr"), patch.object(s3_backup.backup_stores, "open_store", side_effect=ValueError), \
+                patch.object(s3_backup, "STALE_LOCK", s3_backup.STALE_LOCK), self.assertRaises(SystemExit):
+            s3_backup.main(["--lock-timeout", "600", "prune", self.uri, "--keep", "1"])
+        self.assertLessEqual(s3_backup.RENEW * 5, 3 * 60)
+
     def test_a_live_run_renews_its_lock_and_never_one_that_was_taken(self):
         key = self.prefix + "lock"
         with patch.object(s3_backup, "RENEW", 0.01), s3_backup.Lock(self.store, self.prefix) as lock:

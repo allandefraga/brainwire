@@ -38,7 +38,7 @@ from examples.python.backup_stores import Missing, scrub
 FORMAT = "brainwire-s3-backup/1"
 MAX_MANIFEST = 256 << 20
 STALE_LOCK = timedelta(hours=1)  # a live run renews its lock every RENEW seconds
-RENEW = 300
+RENEW = 30  # whatever --lock-timeout is here: another machine may use the shortest one
 WORKERS = 8
 OBJECTS, BACKUPS, LOCK, RETIRED = "objects/", "backups/", "lock", "retired"
 MAPPING = "mapping.json"  # the only file in a backup of a virtual graph
@@ -90,7 +90,8 @@ class Lock:
         self.owner, self.done = secrets.token_hex(16).encode(), threading.Event()
 
     def __enter__(self):
-        if not self.store.create(self.key, self.owner):
+        # Refused and yet ours: the library sent the write again after losing the first answer.
+        if not self.store.create(self.key, self.owner) and self._token() is None:
             self._take_over()
         self.thread = threading.Thread(target=self._renew, daemon=True)
         self.thread.start()
@@ -119,7 +120,7 @@ class Lock:
                     return  # taken: check() stops the run before it writes
                 self.store.replace(self.key, self.owner, token)
             except Exception:  # noqa: BLE001
-                continue  # a passing fault: eleven more tries before the lock goes stale
+                continue  # a passing fault: five more tries before the shortest timeout
 
     def check(self):
         if self._token() is None:
@@ -195,7 +196,8 @@ def upload(store, source, uri, receipt=None, lock=None):
         parse_manifest(json.dumps(manifest))
         backup = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
         lock.check()
-        if not store.create(f"{prefix}{BACKUPS}{backup}.json", json.dumps(manifest, sort_keys=True).encode()):
+        key, body = f"{prefix}{BACKUPS}{backup}.json", json.dumps(manifest, sort_keys=True).encode()
+        if not store.create(key, body) and read(store, key) != body:  # as in Lock.__enter__
             raise RuntimeError("a backup with this id already exists: run again")
     return {"graph": graph, "backup": backup, "files": len(entries),
             "bytes": sum(entry["size"] for entry in entries), "uploaded_files": sent[0],
@@ -437,8 +439,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.lock_timeout < 3:
         parser.error("--lock-timeout must be at least 3 minutes")
-    global STALE_LOCK, RENEW
-    STALE_LOCK, RENEW = timedelta(minutes=args.lock_timeout), args.lock_timeout * 5  # twelve renewals
+    global STALE_LOCK
+    STALE_LOCK = timedelta(minutes=args.lock_timeout)
     url = args.destination if args.command in ("backup", "status") else args.graph_uri
     known, store = (ValueError, RuntimeError, OSError), None
     try:

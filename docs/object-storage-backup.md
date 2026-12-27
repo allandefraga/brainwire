@@ -167,8 +167,8 @@ remaining manifest cannot be read, it deletes nothing. `--keep` is at least 1.
 Backup and prune of a graph take a `lock` object in turn, so a prune never removes a file that a
 running backup counts on. The helper checks that the lock is still its own before writing a
 manifest and before each batch of deletes, and stops otherwise. A running helper renews the lock
-every five minutes. A run that is killed does not, so the next run takes the lock over once it is
-an hour old, by the store's clock, and removes the local `s3b-*` checkpoint the dead run left. To
+every 30 seconds. A run that is killed does not, so the next run takes the lock over once it is
+an hour old (`--lock-timeout`), by the store's clock, and removes the local `s3b-*` checkpoint the dead run left. To
 go on sooner, delete the `lock` object.
 
 ## What the bucket needs
