@@ -140,3 +140,37 @@ scores 2/3 by default and 4/9 with it). Distances count hops; weights are not us
 `nodeLabels`, `relationshipTypes`, `wassermanFaust` (default false). `reachable` is `r`.
 It is exact: one search per node, so a call is refused above 400 million steps (nodes times
 nodes plus relationships), like `algo.HarmonicCentrality`.
+
+## FastRP node embeddings
+
+```cypher
+CALL algo.fastRP({embeddingDimension: 64, randomSeed: 7})
+YIELD node, embedding
+SET node.embedding = embedding
+```
+
+```mermaid
+flowchart LR
+  a --- b --- c
+  a & b & c --> v["random start, then<br/>neighbour averages"]
+  v --> e["one unit vector per node"]
+```
+
+Gives every node a vector of floats so that nodes with similar surroundings get similar
+vectors. Each node starts from a sparse random vector; each step replaces it by the mean of its
+neighbours' vectors; the steps are normalised, weighted and added. The result is a list that can be
+stored with `SET` on a property under a [vector index](vectors.md) and searched with
+`db.index.vector.queryNodes`. Direction and weights are ignored.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `embeddingDimension` | 128 (1-4096) | length of each vector |
+| `iterationWeights` | `[0.0, 1.0, 1.0]` | one weight per step (1-10 steps), the first for neighbours' mean |
+| `normalizationStrength` | 0 | start vectors are multiplied by degree to this power |
+| `randomSeed` | 42 | same seed and graph give the same vectors |
+
+Each vector has unit length, rounded to single precision as the vector index stores it; a node
+without relationships gets all zeros. A node's random start depends on the seed and on its
+position among the visible nodes, so it changes when nodes are added or hidden: compute the
+vectors again after the graph changes, and keep one seed for vectors you compare. Memory is
+about 100 bytes per node per 3 dimensions.

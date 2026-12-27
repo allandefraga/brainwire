@@ -815,6 +815,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "CALL algo.triangleCount() YIELD node, triangles, coefficient RETURN node.entity_id, triangles, coefficient",
         "CALL algo.kCore() YIELD node, coreValue RETURN node.entity_id, coreValue",
         "CALL algo.closeness({wassermanFaust: true}) YIELD node, score, reachable RETURN node.entity_id, score, reachable",
+        "CALL algo.fastRP({embeddingDimension: 8, randomSeed: 3}) YIELD node, embedding RETURN node.entity_id, embedding",
         "CALL algo.pageRank(null, 'R') YIELD node, score RETURN node, score",
         "CALL graph.scc() YIELD node, component RETURN node.entity_id, component",
         // Scopes of their own.

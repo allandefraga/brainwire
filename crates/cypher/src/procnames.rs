@@ -21,6 +21,7 @@ pub const ALGO: &[&str] = &[
     "algo.triangleCount",
     "algo.kCore",
     "algo.closeness",
+    "algo.fastRP",
 ];
 
 /// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,

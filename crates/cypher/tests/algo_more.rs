@@ -591,3 +591,138 @@ fn closeness_on_a_path_with_an_isolated_node() {
     assert_eq!((plain[2].0, plain[3].0), (0.0, 0.0));
     assert!((plain[1].0 - 1.0).abs() < 1e-12);
 }
+
+// ---- FastRP ----
+
+fn fast_rp(db: &Database, options: &str) -> Vec<Vec<f64>> {
+    let mut r: Vec<_> = rows(
+        db,
+        &format!(
+            "CALL algo.fastRP({options}) YIELD node, embedding RETURN node.entity_id, embedding"
+        ),
+    )
+    .into_iter()
+    .map(|r| {
+        let v = r[1].trim_matches(|c| c == '[' || c == ']');
+        (
+            index(&r[0]),
+            v.split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().unwrap())
+                .collect::<Vec<f64>>(),
+        )
+    })
+    .collect();
+    r.sort_by_key(|r| r.0);
+    r.into_iter().map(|r| r.1).collect()
+}
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+#[test]
+fn fast_rp_is_seeded_unit_length_and_the_size_asked() {
+    for seed in 0..30 {
+        let g = random(seed + 5000);
+        let (_d, db) = load(&g);
+        let adj = neighbours(&g);
+        let a = fast_rp(&db, "{embeddingDimension:24, randomSeed:7}");
+        assert_eq!(a.len(), g.n);
+        for (v, e) in a.iter().enumerate() {
+            assert_eq!(e.len(), 24);
+            // Nothing within reach: nothing to embed.
+            if adj[v].is_empty() {
+                assert_eq!(norm(e), 0.0, "seed {seed} node {v}");
+            } else {
+                assert!(
+                    (norm(e) - 1.0).abs() < 1e-6 || norm(e) == 0.0,
+                    "{seed} {v} {}",
+                    norm(e)
+                );
+            }
+        }
+        assert_eq!(a, fast_rp(&db, "{embeddingDimension:24, randomSeed:7}"));
+        let (_e, again) = load(&g);
+        assert_eq!(a, fast_rp(&again, "{embeddingDimension:24, randomSeed:7}"));
+        if adj.iter().any(|s| !s.is_empty()) {
+            assert_ne!(a, fast_rp(&db, "{embeddingDimension:24, randomSeed:8}"));
+        }
+    }
+}
+
+#[test]
+fn fast_rp_on_a_path_follows_the_neighbour_averages() {
+    // a - b - c. One step gives a and c the start of b, and b the mean of the starts of a and c;
+    // two steps give b its own start back. So with weights [1] a and c agree, and the second step
+    // of b is the first of a.
+    let g = G {
+        n: 3,
+        edges: [(0, 1), (1, 2)].map(|(a, b)| (a, b, 1, 0)).to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let one = fast_rp(&db, "{embeddingDimension:64, iterationWeights:[1]}");
+    let two = fast_rp(&db, "{embeddingDimension:64, iterationWeights:[0, 1]}");
+    assert_eq!(one[0], one[2]);
+    assert_ne!(one[0], one[1]);
+    for (x, y) in one[0].iter().zip(&two[1]) {
+        assert!((x - y).abs() < 1e-6);
+    }
+    // The weights add the steps up: [3, 4] is the unit vector along 3 * first + 4 * second.
+    let (first, second) = (one, two);
+    let mixed = fast_rp(&db, "{embeddingDimension:64, iterationWeights:[3, 4]}");
+    for v in 0..3 {
+        let mut want: Vec<f64> = (0..64)
+            .map(|j| 3.0 * first[v][j] + 4.0 * second[v][j])
+            .collect();
+        let n = norm(&want);
+        want.iter_mut().for_each(|x| *x /= n);
+        for j in 0..64 {
+            assert!((mixed[v][j] - want[j]).abs() < 1e-5, "node {v}");
+        }
+    }
+}
+
+#[test]
+fn fast_rp_embeddings_can_be_stored_and_searched() {
+    let g = G {
+        n: 6,
+        edges: [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (2, 4)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    rows(&db, "CREATE VECTOR INDEX emb IF NOT EXISTS FOR (p:P) ON (p.emb) OPTIONS {indexConfig: {`vector.dimensions`: 32, `vector.similarity_function`: 'cosine'}}");
+    db.build_pending_indexes().unwrap();
+    rows(
+        &db,
+        "CALL algo.fastRP({embeddingDimension:32}) YIELD node, embedding SET node.emb = embedding",
+    );
+    for v in 0..6 {
+        let found = rows(&db, &format!("MATCH (p:P {{entity_id:'n{v}'}}) CALL db.index.vector.queryNodes('emb', 1, p.emb) YIELD node RETURN node.entity_id"));
+        assert_eq!(found, [[format!("n{v}")]]);
+    }
+}
+
+#[test]
+fn fast_rp_refuses_bad_options() {
+    let (_d, db) = load(&random(5));
+    for bad in [
+        "{embeddingDimension:0}",
+        "{embeddingDimension:5000}",
+        "{iterationWeights:[]}",
+        "{iterationWeights:[-1]}",
+        "{iterationWeights:'a'}",
+        "{randomSeed:'x'}",
+        "{nope:1}",
+    ] {
+        assert!(
+            query(
+                &db,
+                &format!("CALL algo.fastRP({bad}) YIELD node RETURN node")
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+}

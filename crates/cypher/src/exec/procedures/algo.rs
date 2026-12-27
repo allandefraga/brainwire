@@ -42,6 +42,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.triangleCount" => &["node", "triangles", "coefficient"],
         "algo.kCore" => &["node", "coreValue"],
         "algo.closeness" => &["node", "score", "reachable"],
+        "algo.fastRP" => &["node", "embedding"],
         _ => return None,
     })
 }
@@ -351,6 +352,7 @@ pub(super) fn run(
         "algo.triangleCount" => more::triangles_call(ctx, args, bind),
         "algo.kCore" => more::k_core_call(ctx, args, bind),
         "algo.closeness" => more::closeness_call(ctx, args, bind),
+        "algo.fastRP" => more::fast_rp_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -1246,6 +1248,7 @@ mod tests {
             "algo.triangleCount()",
             "algo.kCore()",
             "algo.closeness()",
+            "algo.fastRP({embeddingDimension: 8})",
         ] {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");

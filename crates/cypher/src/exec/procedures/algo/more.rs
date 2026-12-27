@@ -542,3 +542,124 @@ pub(super) fn closeness_call(
     }
     Ok(rows)
 }
+
+/// SplitMix64: a fixed, portable hash, so a seed gives the same numbers on every machine.
+fn mix(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn unit(row: &mut [f64]) -> bool {
+    let norm = row.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm > 0.0 {
+        row.iter_mut().for_each(|x| *x /= norm);
+    }
+    norm > 0.0
+}
+
+pub(super) fn fast_rp_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.fastRP",
+        args,
+        &[
+            "nodeLabels",
+            "relationshipTypes",
+            "embeddingDimension",
+            "iterationWeights",
+            "normalizationStrength",
+            "randomSeed",
+        ],
+    )?;
+    let dim = positive(&map, "embeddingDimension", 128, 4096)?;
+    let weight = match map.get("iterationWeights") {
+        None | Some(Val::Null) => vec![0.0, 1.0, 1.0],
+        Some(Val::List(items)) if (1..=10).contains(&items.len()) => items
+            .iter()
+            .map(|v| match v {
+                Val::Int(n) if *n >= 0 => Ok(*n as f64),
+                Val::Float(f) if f.is_finite() && *f >= 0.0 => Ok(*f),
+                _ => Err(semantic("iterationWeights must be non-negative numbers")),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(semantic(
+                "iterationWeights must be a list of 1 to 10 non-negative numbers",
+            ))
+        }
+    };
+    let strength = number(&map, "normalizationStrength")?.unwrap_or(0.0);
+    let seed = match map.get("randomSeed") {
+        None | Some(Val::Null) => 42,
+        Some(Val::Int(n)) => *n as u64,
+        Some(_) => return Err(semantic("randomSeed must be an integer")),
+    };
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.fastRP", &map, labels, types)?;
+    let n = net.ids.len();
+    let ones = weights(ctx, &net, None)?;
+    let g = undirected(ctx, &net, &ones)?;
+    drop(ones);
+    // Three n x dim tables of floats, and the lists the rows are made of.
+    let cells = n.saturating_mul(dim);
+    ctx.budget
+        .charge(cells.saturating_mul(24 + size_of::<Val>()))?;
+    // A very sparse random projection: +-sqrt(3) with probability 1/6 each, else 0. The start
+    // of a node is drawn from its place among the visible nodes and the seed, so what a reader
+    // cannot see changes neither the numbers nor leaves a gap in them.
+    let mut now = vec![0.0f64; cells];
+    for v in 0..n {
+        ctx.budget.tick()?;
+        let scale = match g.row(v).len() {
+            0 => 1.0,
+            d => (d as f64).powf(strength),
+        };
+        for j in 0..dim {
+            let h = mix(seed ^ mix((v as u64) << 20 ^ j as u64 ^ 0x5851_F42D_4C95_7F2D));
+            now[v * dim + j] = match h % 6 {
+                0 => 3f64.sqrt() * scale,
+                1 => -(3f64.sqrt()) * scale,
+                _ => 0.0,
+            };
+        }
+    }
+    let (mut next, mut sum) = (vec![0.0f64; cells], vec![0.0f64; cells]);
+    for w in weight {
+        next.fill(0.0);
+        for v in 0..n {
+            ctx.budget.tick()?;
+            let row = g.row(v);
+            let k = row.len() as f64;
+            for e in row {
+                let u = g.adj[e] as usize;
+                for j in 0..dim {
+                    next[v * dim + j] += now[u * dim + j] / k;
+                }
+            }
+            if w > 0.0 {
+                let mut copy = next[v * dim..(v + 1) * dim].to_vec();
+                unit(&mut copy);
+                for j in 0..dim {
+                    sum[v * dim + j] += w * copy[j];
+                }
+            }
+        }
+        std::mem::swap(&mut now, &mut next);
+    }
+    net.ids
+        .iter()
+        .enumerate()
+        .map(|(v, id)| {
+            let row = &mut sum[v * dim..(v + 1) * dim];
+            unit(row);
+            // As the vector index keeps it: single precision.
+            let list = row.iter().map(|x| Val::Float(*x as f32 as f64)).collect();
+            bind(vec![Val::Node(*id), Val::List(list)])
+        })
+        .collect()
+}
