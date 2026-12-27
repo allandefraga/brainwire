@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 
 use brainwire_core::{schema::GraphMapping, value::Value};
-use brainwire_cypher::{execute, Out};
+use brainwire_cypher::{
+    execute, ExecError, ExecutionLimits, Out, QueryMemoryPool, QueryTransaction,
+    QueryTransactionState,
+};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 
 struct Rng(u64);
@@ -824,5 +827,79 @@ fn eigenvector_refuses_bad_options() {
             .is_err(),
             "{bad}"
         );
+    }
+}
+
+const CALLS: [(&str, &str); 7] = [
+    ("algo.louvain()", "node"),
+    ("algo.nodeSimilarity()", "node1"),
+    ("algo.triangleCount()", "node"),
+    ("algo.kCore()", "node"),
+    ("algo.closeness()", "node"),
+    ("algo.fastRP({embeddingDimension: 8})", "node"),
+    ("algo.eigenvectorCentrality()", "node"),
+];
+
+#[test]
+fn every_call_ends_at_its_deadline_and_gives_its_memory_back() {
+    use std::{sync::Arc, time::Duration};
+    let (_dir, db) = load(&random(5));
+    for (call, field) in CALLS {
+        let query = format!("CALL {call} YIELD {field} RETURN {field}.entity_id");
+        let pool = Arc::new(QueryMemoryPool::new(1 << 20));
+        let limits = ExecutionLimits {
+            memory_bytes: 1 << 20,
+            timeout: Some(Duration::ZERO),
+        };
+        let mut tx = QueryTransaction::begin_with_pool(&db, limits, Arc::clone(&pool)).unwrap();
+        let out = tx.run(&query, &BTreeMap::new());
+        assert!(matches!(out, Err(ExecError::TimedOut)), "{call}");
+        assert_eq!(tx.state(), QueryTransactionState::Failed);
+        assert_eq!(pool.usage().reserved_bytes, 0, "{call}");
+    }
+}
+
+#[test]
+fn a_transaction_sees_its_own_writes_and_nobody_else_does() {
+    let none = BTreeMap::new();
+    let (_dir, db) = open();
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    // A triangle with a tail: every call has a row for each of its nodes.
+    tx.run(
+        "UNWIND range(0, 3) AS i CREATE (:P {entity_id: toString(i)})",
+        &none,
+    )
+    .unwrap();
+    tx.run(
+        "UNWIND [['0','1'],['1','2'],['2','0'],['3','0']] AS e \
+         MATCH (a:P {entity_id: e[0]}), (b:P {entity_id: e[1]}) CREATE (a)-[:T]->(b)",
+        &none,
+    )
+    .unwrap();
+    for (call, field) in CALLS {
+        let query = format!("CALL {call} YIELD {field} RETURN count({field}) AS n");
+        // Only 2 and 3 have a neighbour in common (0).
+        let own = if field == "node1" { 2 } else { 4 };
+        let rows = tx.run(&query, &none).unwrap().rows;
+        assert_eq!(rows, vec![vec![Out::Value(Value::Int(own))]], "{call}");
+        let rows = execute(&db, &query, &none).unwrap().rows;
+        assert_eq!(rows, vec![vec![Out::Value(Value::Int(0))]], "{call}");
+    }
+}
+
+#[test]
+fn a_weight_too_big_to_add_up_is_refused() {
+    let none = BTreeMap::new();
+    let (_dir, db) = open();
+    let make = "CREATE (:P {entity_id: 'a'})-[:T {w: 1e308}]->(:P {entity_id: 'b'})";
+    execute(&db, make, &none).unwrap();
+    for name in ["louvain", "eigenvectorCentrality"] {
+        let call = |options: &str| {
+            let query = format!("CALL algo.{name}({options}) YIELD node RETURN count(node)");
+            execute(&db, &query, &none)
+        };
+        let error = call("{weightAttribute: 'w'}").unwrap_err().to_string();
+        assert!(error.contains("at most 1e100"), "{error}");
+        call("").unwrap();
     }
 }

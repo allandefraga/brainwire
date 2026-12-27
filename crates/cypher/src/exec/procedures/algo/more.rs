@@ -13,7 +13,10 @@ fn positive(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, E
     }
 }
 
-/// The weight of every relationship: 1, or the property, which must be finite and not negative.
+/// Above this a sum of squares over a big graph would no longer be a finite number.
+const MAX_WEIGHT: f64 = 1e100;
+
+/// The weight of every relationship: 1, or the property, from 0 to [`MAX_WEIGHT`].
 fn weights(
     ctx: &Context<'_, '_>,
     net: &Net,
@@ -29,6 +32,7 @@ fn weights(
             ctx.budget.tick()?;
             match rel_weight(ctx, &e.rel, property)? {
                 w if w < 0.0 => Err(semantic("weights must be non-negative")),
+                w if w > MAX_WEIGHT => Err(semantic("weights must be at most 1e100")),
                 w => Ok(w),
             }
         })
@@ -334,7 +338,8 @@ pub(super) fn similarity_call(
     let (out_off, out) = successors(ctx, &net, false)?;
     let (in_off, inn) = successors(ctx, &net, true)?;
     // One counter per node, reused for every start node: the memory is linear, never n squared.
-    ctx.budget.charge(n * 16 + 1024)?;
+    // The two lists grow by doubling, up to every node when all share one neighbour.
+    ctx.budget.charge(n * 60 + 1024)?;
     let degree = |v: usize| out_off[v + 1] - out_off[v];
     let (mut shared, mut touched) = (vec![0u32; n], Vec::<u32>::new());
     let mut best: Vec<(f64, u32)> = Vec::new();
@@ -636,6 +641,7 @@ pub(super) fn fast_rp_call(
             let row = g.row(v);
             let k = row.len() as f64;
             for e in row {
+                ctx.budget.tick()?;
                 let u = g.adj[e] as usize;
                 for j in 0..dim {
                     next[v * dim + j] += now[u * dim + j] / k;

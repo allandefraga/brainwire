@@ -33,7 +33,7 @@ order and ties keep the first candidate.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `weightAttribute` | none (every weight 1) | relationship property, finite and not negative |
+| `weightAttribute` | none (every weight 1) | relationship property, from 0 to 1e100 |
 | `maxLevels` | 10 (1-100) | times the groups are merged into a coarser graph |
 | `maxIterations` | 10 (1-1000) | passes over the nodes at each level |
 
@@ -202,7 +202,7 @@ the part with the largest eigenvalue and the others tend to 0.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `weightAttribute` | none (every weight 1) | relationship property, finite and not negative |
+| `weightAttribute` | none (every weight 1) | relationship property, from 0 to 1e100 |
 | `maxIterations` | 100 (1-10,000) | iterations at most |
 | `tolerance` | 1e-7 | stop when no score changes by more than this; 0 runs all iterations |
 
