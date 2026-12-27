@@ -239,11 +239,24 @@ impl GraphApplication {
     }
 
     /// The graph that `provision --from` put here is the one the command means.
-    fn check_seed(&self, name: &str, seed: &Seed) -> Result<(), String> {
-        let here = bounded_read(&self.root.join(SEEDS), 8 << 20)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, Seed>>(&bytes).ok())
-            .and_then(|mut seeds| seeds.remove(name));
+    /// Without a seed in the command, no rows may be here: another voter could hold others.
+    fn check_seed(&self, name: &str, seed: Option<&Seed>) -> Result<(), String> {
+        let path = self.root.join(SEEDS);
+        let mut seeds = BTreeMap::<String, Seed>::new();
+        if path.exists() {
+            seeds = serde_json::from_slice(&bounded_read(&path, 8 << 20)?)
+                .map_err(|_| "cannot read what this voter was provisioned with")?;
+        }
+        let here = seeds.remove(name);
+        let Some(seed) = seed else {
+            return match here {
+                None => Ok(()),
+                Some(_) => Err(format!(
+                    "this voter was provisioned with a copy of graph {name:?}; initialize the \
+                     cluster with the seeds file that `cluster provision --from` wrote"
+                )),
+            };
+        };
         if here.is_none_or(|here| here.logical_sha256 != seed.logical_sha256)
             || !self.root.join(name).join("CURRENT").is_file()
         {
@@ -257,9 +270,7 @@ impl GraphApplication {
     fn materialize(&self, graphs: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
         for (name, bytes) in graphs {
             let (expected, seed) = initial(bytes)?;
-            if let Some(seed) = &seed {
-                self.check_seed(name, seed)?;
-            }
+            self.check_seed(name, seed.as_ref())?;
             let database = self.databases.create(name)?;
             // Only a committed entry may initialize an unpublished store. Publish
             // the registry afterwards, so startup never recreates a lost graph.
@@ -285,6 +296,23 @@ impl GraphApplication {
 }
 
 impl Application for GraphApplication {
+    fn accepts(&self, command: &Command) -> Result<(), String> {
+        let schemas = match command {
+            Command::Bootstrap { graphs, .. } => graphs.clone(),
+            Command::CreateGraph { graph, schema, .. } => {
+                BTreeMap::from([(graph.clone(), schema.clone())])
+            }
+            Command::Write { .. } => return Ok(()),
+        };
+        let graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
+        for (name, schema) in schemas {
+            if !graphs.contains_key(&name) {
+                self.check_seed(&name, initial(&schema)?.1.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
     fn checkpoint(&self, to: &Path) -> Result<(), String> {
         let graphs = self.graphs.lock().map_err(|_| "registry lock poisoned")?;
         fs::create_dir(to).map_err(|e| format!("cannot make the snapshot: {e}"))?;
@@ -677,7 +705,7 @@ mod tests {
             super::super::seed(&config(&root), &from).unwrap();
             root
         };
-        let (one, two) = (seeded("one"), seeded("two"));
+        let (one, two, seeded_again) = (seeded("one"), seeded("two"), seeded("three"));
         add("later");
         let other = seeded("other");
 
@@ -702,6 +730,19 @@ mod tests {
         app_two.apply(&next).unwrap();
         assert_eq!(first.get("pages").unwrap().stats().unwrap().nodes, 2);
         assert_eq!(digest(&first), digest(&second));
+
+        // The plain ontology would hide that the copies differ. The leader refuses it before it
+        // is in the log, and a voter that finds it there stops.
+        let plain = BTreeMap::from([("pages".to_string(), schema())]);
+        let plain = Command::Bootstrap {
+            request_id: "plain".into(),
+            graphs: plain,
+        };
+        let late = voter(&seeded_again).1;
+        assert!(late.accepts(&bootstrap).is_ok());
+        for refused in [late.accepts(&plain), late.apply(&plain).map(|_| ())] {
+            assert!(refused.unwrap_err().contains("seeds file"));
+        }
 
         // No reply that differs from the other voters: this one stops.
         for root in [other, temp.path().join("empty")] {

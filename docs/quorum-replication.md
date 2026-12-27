@@ -148,6 +148,8 @@ Provisioning checks each graph and writes its digest and catalog to
 `.brainwire-seeds.json` in the voter's data directory. Give that file to
 `cluster init --schemas`. The digest is part of the first command: a voter that
 holds other data stops instead of joining; replace it as one that lost its disk.
+The leader refuses an `init` or `create` that names such a graph with a plain
+ontology instead, because that would hide that two voters hold different rows.
 Graphs with typed properties, full-text, vector or relationship indexes are refused.
 
 ## Status, graph creation and request outcomes

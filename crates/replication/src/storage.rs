@@ -5,7 +5,7 @@
 //! checkpoint of the graphs and of this store, taken while nothing is applied.
 // OpenRaft storage traits require their unboxed upstream StorageError (224 bytes).
 #![allow(clippy::result_large_err)]
-use crate::{Application, Command, Reply, TypeConfig};
+use crate::{snapshot, Application, Command, Reply, TypeConfig};
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
     BasicNode, Entry, EntryPayload, LogId, LogState, OptionalSend, RaftLogReader,
@@ -340,6 +340,10 @@ impl Storage {
     pub fn root(&self) -> &Path {
         &self.0.root
     }
+    /// [`Application::accepts`].
+    pub fn accepts(&self, command: &Command) -> Result<(), String> {
+        self.0.application.accepts(command)
+    }
     /// What the snapshot received in [`INCOMING`] holds.
     pub fn incoming(&self) -> Result<SnapshotMeta<u64, BasicNode>, Error> {
         let copy = open_copy(&self.0.root.join(INCOMING).join(CONSENSUS))?;
@@ -429,7 +433,14 @@ impl Storage {
             self.write(batch)?;
         }
         drop(copy);
-        std::fs::remove_dir_all(from).map_err(error)
+        // Under a name that no start takes for an installation: a removal can stop half-way.
+        let done = self.0.root.join(format!("{}installed", snapshot::OUTGOING));
+        if done.exists() {
+            std::fs::remove_dir_all(&done).map_err(error)?;
+        }
+        std::fs::rename(from, &done).map_err(error)?;
+        sync_dir(&self.0.root)?;
+        std::fs::remove_dir_all(done).map_err(error)
     }
     /// Configured cap for retained encoded log entries, excluding RocksDB overhead.
     pub fn max_log_bytes(&self) -> u64 {

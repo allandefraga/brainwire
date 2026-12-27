@@ -385,8 +385,15 @@ impl Replica {
             .collect()
     }
 
+    /// `None` also once this voter's Raft stopped: what it last heard is not news.
     fn leader(&self) -> Option<u64> {
-        self.raft.metrics().borrow().current_leader
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics.running_state.as_ref().ok()?;
+        metrics.current_leader
+    }
+    pub(crate) fn leads(&self) -> bool {
+        self.leader() == Some(self.settings.node_id())
     }
 
     /// Reads and writes both go through the leader. Where it is, and every voter; `None`: this
@@ -478,10 +485,14 @@ impl Replica {
     /// The end of a write this voter proposed and lost sight of. A leader of a later term either
     /// has the entry, and then committed it with its own first one, or never will.
     async fn settle(&self, request_id: &str) -> Option<Result<(), String>> {
+        let asked = tokio::time::timeout(Duration::from_secs(10), self.ask_the_next(request_id));
+        asked.await.ok().flatten()
+    }
+
+    async fn ask_the_next(&self, request_id: &str) -> Option<Result<(), String>> {
         let vote = self.storage.vote().ok().flatten()?;
         let (own, term) = (self.settings.node_id(), vote.leader_id.term);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        loop {
             for voter in self.settings.peers().keys() {
                 let ask = |rpc| network::request(&self.settings, *voter, rpc);
                 let status = match ask(RpcRequest::Status).await {
@@ -508,7 +519,6 @@ impl Replica {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        None
     }
 
     pub(crate) fn begin(

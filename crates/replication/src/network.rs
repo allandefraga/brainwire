@@ -969,6 +969,10 @@ async fn dispatch(
             if command.validate().is_err() {
                 return rejected("invalid_command", None);
             }
+            if let Err(reason) = storage.accepts(&command) {
+                eprintln!("cluster: refused a command: {reason}");
+                return rejected("refused_command", None);
+            }
             match raft.client_write(command).await {
                 Ok(response) => RpcResponse::Proposed {
                     reply: response.data,

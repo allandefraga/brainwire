@@ -1462,6 +1462,7 @@ async fn an_outcome_is_forgotten_one_window_of_entries_later() {
 
 #[tokio::test]
 async fn a_snapshot_replaces_the_state_and_survives_a_stop_at_any_point() {
+    use brainwire_replication::snapshot::OUTGOING;
     use brainwire_replication::storage::{INCOMING, INSTALLING};
     let leader_dir = TempDir::new().unwrap();
     let leader = Storage::open(
@@ -1478,6 +1479,9 @@ async fn a_snapshot_replaces_the_state_and_survives_a_stop_at_any_point() {
         let app = Arc::new(App::default());
         let store = Storage::open(&path, 1 << 20, app.clone()).unwrap();
         write_all(&store, 0, &["members"]).await;
+        // An earlier installation whose removal stopped half-way.
+        let half_removed = dir.path().join(format!("{OUTGOING}installed"));
+        std::fs::create_dir_all(half_removed.join("consensus")).unwrap();
         let vote = Vote::new(7, 2);
         store.log_store().save_vote(&vote).await.unwrap();
         let store = if stopped {
@@ -1503,6 +1507,7 @@ async fn a_snapshot_replaces_the_state_and_survives_a_stop_at_any_point() {
             store
         };
         assert!(!dir.path().join(INSTALLING).exists());
+        assert!(!half_removed.exists());
         assert_eq!(store.last_applied().unwrap(), Some(at(4)));
         assert_eq!(store.committed().unwrap(), Some(at(4)));
         assert_eq!(store.log_bytes().unwrap(), 0);

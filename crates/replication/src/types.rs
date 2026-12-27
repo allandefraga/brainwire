@@ -152,6 +152,11 @@ pub enum Reply {
 /// Err means a physical/unexpected failure; ordinary command rejection is Conflict.
 pub trait Application: Send + Sync + 'static {
     fn apply(&self, command: &Command) -> Result<Reply, String>;
+    /// Asked of the leader before `_command` enters the log: once there, a command that a voter
+    /// cannot apply stops that voter.
+    fn accepts(&self, _command: &Command) -> Result<(), String> {
+        Ok(())
+    }
     /// Writes a copy of all applied state into the new directory `_to`. Not called while a
     /// command is applied.
     fn checkpoint(&self, _to: &std::path::Path) -> Result<(), String> {

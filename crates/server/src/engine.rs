@@ -555,7 +555,15 @@ fn route(
     if databases.virtual_graph(name).is_some() || databases.credentials_required(name).is_some() {
         return Ok(route);
     }
-    open_database(databases, name)?;
+    let found = open_database(databases, name);
+    if found.is_err() && replica.is_some_and(|replica| !replica.leads()) {
+        // This voter may not have the graph yet; the leader's answer is the one that counts.
+        return Err(error(
+            "Neo.TransientError.Database.DatabaseUnavailable",
+            format!("database {name:?} is not open on this voter; ask the leader"),
+        ));
+    }
+    found?;
     Ok(route)
 }
 
