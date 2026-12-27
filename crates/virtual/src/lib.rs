@@ -1,4 +1,4 @@
-#[macro_use(eprintln)]
+#[cfg_attr(feature = "duckdb-engine", macro_use(eprintln))]
 extern crate brainwire_core;
 
 #[cfg(feature = "duckdb-engine")]
