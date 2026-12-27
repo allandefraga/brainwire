@@ -575,11 +575,24 @@ about a second before it tries again.
 
 Of the 18 kills of a leader, 14 hit a COMMIT, whose outcome its client could not know.
 
+Ontology changes joined the faults later that day: two runs of two rounds, 3,542
+acknowledged writes and 20 changes, some asked for again after a lost answer. Each
+change was applied once, and a change that hit no other fault paused writes for up to
+1.3 s, mostly the driver's wait after the conflict.
+
+[`quorum_containers.py`](../crates/server/tests/quorum_containers.py) does the same with
+[three containers](#three-containers) of 1 GiB: under a writer it changes the ontology,
+kills the leader's container twice, removes the volume of a leader and replaces the voter,
+and recreates all three with a new configuration. In two runs no acknowledged write of
+1,435 was lost or applied twice, and the longest pause was 4.7 s.
+
 ## What is not covered
 
-- Everything above ran on one machine with loopback networking: no real network, no
-  power loss, no slow or full disk, no clock trouble, no test over days.
-- Small data. The time of a copy with a large graph was not measured.
+- Everything above ran on one machine, over loopback or a container network: no real
+  network, no power loss, no slow or full disk, no clock trouble, no test over days.
+- Graphs of up to 3 GB per voter, and copies only over the network of one machine. With
+  three voters on one disk, writes paused for up to 4 s while a voter copied 2.7 GB and
+  caught up; the cause was not found.
 - Always three fixed voters: no adding, removing or readdressing.
 - No graph drop, typed properties, or full-text, vector and relationship indexes on a
   cluster graph, and no new index above the limits of
