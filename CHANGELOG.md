@@ -70,7 +70,8 @@
 - **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
   place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
   (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
-  holding nothing, short queries go on, and the server stays up. **Upgrade note:** a text of
+  holding nothing, short queries go on, and the server stays up. Memory that a finished query freed
+  goes to the next one at once, not after some ten seconds. **Upgrade note:** a text of
   literal values may now meet the limit of one statement. With the defaults of a 512 MiB server
   (`memory.query` of 128 MiB) the longest that run are `UNWIND [{id: …, name: …, city: …}, …]` of
   1.8 MiB (39,000 rows), `IN [ids]` of 3.4 MiB (164,000 ids) and a list of one-digit numbers of

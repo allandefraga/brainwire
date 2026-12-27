@@ -37,7 +37,10 @@ the [qualification report](../../PRODUCTION-v0.12.md).
    [memory refusal contract](memory-error-contract.md).
 4. **Visibility and return.** Crossing 80% and 95% (upwards, with hysteresis)
    logs one line with RSS, limit, cache, memtables and query reservations; at
-   80% the sampler also asks jemalloc to purge every arena immediately.
+   80% the sampler also asks jemalloc to purge every arena immediately. It does
+   the same at any level within 100 ms of a refusal for process headroom: pages
+   freed by a finished query count as used until they go back, and every waiting
+   query would sit out the decay time.
 
 ## Not covered
 

@@ -312,8 +312,9 @@ flowchart TD
   graph does not stall the others).
 - **Committer history.** Up to 64 MiB per graph of recently written keys for
   conflict checks.
-- **Allocator.** jemalloc keeps freed memory for reuse; the guard purges it at
-  80%.
+- **Allocator.** jemalloc keeps freed memory for reuse for up to 10 seconds; the
+  guard purges it at 80%, and at any level as soon as a query or a message waits
+  because the process has no room.
 
 ## Disk
 
