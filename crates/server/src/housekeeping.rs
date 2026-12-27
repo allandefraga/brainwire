@@ -10,6 +10,7 @@
 //! never takes a lock a query or a commit waits on. `dbms.housekeeping.*` (online_admin.rs)
 //! report and trigger the same routines.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -583,7 +584,7 @@ fn orphan_rows(graph: &str, r: &OrphanReport, repaired: bool) -> Vec<Vec<PackVal
 /// act on it). The caller checked the caller is an admin and evaluated the arguments.
 pub(crate) fn procedure(
     name: &str,
-    args: &[Value],
+    args: &[Cow<Value>],
     databases: &Databases,
     graph: &str,
 ) -> Result<Vec<Vec<PackValue>>, String> {
@@ -661,7 +662,7 @@ pub(crate) fn procedure(
         "dbms.housekeeping.dropLabel" | "dbms.housekeeping.dropRelationshipType" => {
             want(1)?;
             writes()?;
-            let Value::Str(target) = &args[0] else {
+            let Value::Str(target) = &*args[0] else {
                 return Err(format!("{name} takes the name as a string"));
             };
             let kind = if name.ends_with("dropLabel") {

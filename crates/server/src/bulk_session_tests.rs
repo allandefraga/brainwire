@@ -559,12 +559,12 @@ fn calls_on_a_publishing_session_fail_fast_and_the_publish_completes() {
     std::thread::sleep(Duration::from_millis(300));
     // A call already past the engine's database check reaches the procedure directly.
     let started = Instant::now();
-    let arg = |v: Vec<Value>| v;
-    let args = arg(vec![
+    let args = [
         Value::Str(session.clone()),
         Value::Str("Person".into()),
         Value::List(vec![]),
-    ]);
+    ]
+    .map(Cow::Owned);
     let nodes_call = procedure("db.bulk.nodes", &args, &fx.dbs, "default");
     assert!(matches!(nodes_call, Err(Failed(m)) if m.contains("not open for rows")));
     let abort = procedure("db.bulk.abort", &args[..1], &fx.dbs, "default");
