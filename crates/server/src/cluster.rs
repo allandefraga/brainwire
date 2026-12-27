@@ -205,7 +205,7 @@ impl ClusterConfig {
             tls,
         )
         .map(Arc::new)
-        .map_err(|_| "invalid private peer transport configuration".into())
+        .map_err(|error| error.to_string())
     }
 
     fn identity(&self) -> Identity {
