@@ -152,6 +152,16 @@ pub enum Reply {
 /// Err means a physical/unexpected failure; ordinary command rejection is Conflict.
 pub trait Application: Send + Sync + 'static {
     fn apply(&self, command: &Command) -> Result<Reply, String>;
+    /// Writes a copy of all applied state into the new directory `_to`. Not called while a
+    /// command is applied.
+    fn checkpoint(&self, _to: &std::path::Path) -> Result<(), String> {
+        Err("this application has no snapshots".into())
+    }
+    /// Puts the state of a copy that another voter made in the place of this one's. `_from` may
+    /// be partly used up when a stopped installation is repeated.
+    fn install(&self, _from: &std::path::Path) -> Result<(), String> {
+        Err("this application has no snapshots".into())
+    }
 }
 
 openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Reply, NodeId = NodeId);

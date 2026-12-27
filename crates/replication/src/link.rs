@@ -269,7 +269,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn new(stream: Stream, epoch: u64) -> Self {
+    pub(crate) fn new(stream: Stream, epoch: u64) -> Self {
         Connection {
             stream,
             epoch,
@@ -277,7 +277,7 @@ impl Connection {
         }
     }
 
-    async fn refuse(&mut self, why: &str, error: LinkError) -> LinkError {
+    pub(crate) async fn refuse(&mut self, why: &str, error: LinkError) -> LinkError {
         let _ = self.send(REFUSED, why.as_bytes()).await;
         error
     }
