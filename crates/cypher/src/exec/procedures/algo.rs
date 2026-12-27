@@ -39,6 +39,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.maxFlow" => &["nodes", "edges", "edgeFlows", "maxFlow"],
         "algo.louvain" => &["node", "communityId", "modularity"],
         "algo.nodeSimilarity" => &["node1", "node2", "similarity"],
+        "algo.triangleCount" => &["node", "triangles", "coefficient"],
         _ => return None,
     })
 }
@@ -345,6 +346,7 @@ pub(super) fn run(
         "algo.maxFlow" => max_flow(ctx, args, bind),
         "algo.louvain" => more::louvain_call(ctx, args, bind),
         "algo.nodeSimilarity" => more::similarity_call(ctx, args, bind),
+        "algo.triangleCount" => more::triangles_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -1237,6 +1239,7 @@ mod tests {
             "algo.betweenness({samplingSeed: 7})",
             "algo.HarmonicCentrality()",
             "algo.louvain()",
+            "algo.triangleCount()",
         ] {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");

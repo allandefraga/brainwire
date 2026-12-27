@@ -382,3 +382,81 @@ fn node_similarity_refuses_bad_options() {
         assert!(similarity(&db, bad).is_err(), "{bad}");
     }
 }
+
+// ---- Triangle count and clustering coefficient ----
+
+/// The simple undirected graph: no loops, one neighbour once.
+fn neighbours(g: &G) -> Vec<std::collections::BTreeSet<usize>> {
+    let mut sets = vec![std::collections::BTreeSet::new(); g.n];
+    for &(a, b, ..) in &g.edges {
+        if a != b {
+            sets[a].insert(b);
+            sets[b].insert(a);
+        }
+    }
+    sets
+}
+
+fn triangles(db: &Database) -> Vec<(i64, f64)> {
+    let mut r: Vec<_> = rows(db, "CALL algo.triangleCount() YIELD node, triangles, coefficient RETURN node.entity_id, triangles, coefficient")
+        .into_iter()
+        .map(|r| (index(&r[0]), r[1].parse().unwrap(), r[2].parse().unwrap()))
+        .collect();
+    r.sort_by_key(|r| r.0);
+    r.into_iter().map(|r| (r.1, r.2)).collect()
+}
+
+#[test]
+fn triangles_match_the_triple_loop() {
+    for seed in 0..60 {
+        let g = random(seed + 2000);
+        let (_d, db) = load(&g);
+        let adj = neighbours(&g);
+        let got = triangles(&db);
+        assert_eq!(got.len(), g.n);
+        for v in 0..g.n {
+            let mut t = 0;
+            for a in 0..g.n {
+                for b in a + 1..g.n {
+                    if a != v
+                        && b != v
+                        && adj[v].contains(&a)
+                        && adj[v].contains(&b)
+                        && adj[a].contains(&b)
+                    {
+                        t += 1;
+                    }
+                }
+            }
+            let d = adj[v].len() as f64;
+            let c = if d < 2.0 {
+                0.0
+            } else {
+                t as f64 / (d * (d - 1.0) / 2.0)
+            };
+            assert_eq!(got[v].0, t, "seed {seed} node {v} {g:?}");
+            assert!(
+                (got[v].1 - c).abs() < 1e-9,
+                "seed {seed} node {v}: {} vs {c}",
+                got[v].1
+            );
+        }
+    }
+}
+
+#[test]
+fn triangles_on_a_small_example() {
+    // 0-1-2 is a triangle, 3 hangs off 2: node 2 has 3 neighbours and 1 triangle, 1/3.
+    let g = G {
+        n: 4,
+        edges: [(0, 1), (1, 2), (2, 0), (2, 3)]
+            .map(|(a, b)| (a, b, 1, 0))
+            .to_vec(),
+    };
+    let (_d, db) = load(&g);
+    let got = triangles(&db);
+    assert_eq!(got.iter().map(|r| r.0).collect::<Vec<_>>(), [1, 1, 1, 0]);
+    assert!(
+        (got[0].1 - 1.0).abs() < 1e-12 && (got[2].1 - 1.0 / 3.0).abs() < 1e-12 && got[3].1 == 0.0
+    );
+}

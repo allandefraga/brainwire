@@ -73,3 +73,24 @@ It does not compare every pair: for each node it only visits the nodes that shar
 neighbour with it, counting in one array reused for all nodes. Memory is linear in nodes and
 relationships, never in their square. Time grows with how many nodes point at the same
 neighbour: a neighbour followed by a million nodes costs a million steps for each of them.
+
+## Triangle count and clustering coefficient
+
+```cypher
+CALL algo.triangleCount()
+YIELD node, triangles, coefficient
+RETURN node.name, triangles, coefficient ORDER BY triangles DESC LIMIT 10
+```
+
+```mermaid
+flowchart LR
+  a --- b --- c --- a
+  c --- d
+```
+
+`triangles` is how many triangles the node is in; `coefficient` is the share of its neighbours'
+pairs that are themselves connected: `triangles / (d * (d - 1) / 2)` for `d` neighbours, 0 when
+`d < 2` (above, `c` has 3 neighbours and 1 triangle: 1/3). Direction, self loops and parallel
+relationships are ignored. Options: `nodeLabels`, `relationshipTypes`. Each triangle is found
+once, from its node of lowest degree, so the time is about the relationships times the square
+root of the relationships. Memory is linear.

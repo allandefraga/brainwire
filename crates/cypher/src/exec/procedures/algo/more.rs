@@ -378,3 +378,66 @@ pub(super) fn similarity_call(
     }
     Ok(rows)
 }
+
+pub(super) fn triangles_call(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.triangleCount",
+        args,
+        &["nodeLabels", "relationshipTypes"],
+    )?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.triangleCount", &map, labels, types)?;
+    let n = net.ids.len();
+    let ones = weights(ctx, &net, None)?;
+    let g = undirected(ctx, &net, &ones)?;
+    drop(ones);
+    ctx.budget.charge(n * 48 + g.adj.len() * 4)?;
+    let degree = |v: usize| g.off[v + 1] - g.off[v];
+    // Each triangle is found once, from its lowest node in (degree, id) order, which keeps the
+    // work near the number of relationships times the square root of it.
+    let before = |a: usize, b: usize| (degree(a), a) < (degree(b), b);
+    let (mut start, mut ahead) = (vec![0usize; n + 1], Vec::<u32>::new());
+    for v in 0..n {
+        ctx.budget.tick()?;
+        ahead.extend(g.adj[g.row(v)].iter().filter(|&&w| before(v, w as usize)));
+        start[v + 1] = ahead.len();
+    }
+    let (mut mark, mut found) = (vec![usize::MAX; n], vec![0u64; n]);
+    for u in 0..n {
+        ctx.budget.tick()?;
+        for &v in &ahead[start[u]..start[u + 1]] {
+            mark[v as usize] = u;
+        }
+        for &v in &ahead[start[u]..start[u + 1]] {
+            ctx.budget.tick()?;
+            for &w in &ahead[start[v as usize]..start[v as usize + 1]] {
+                if mark[w as usize] == u {
+                    found[u] += 1;
+                    found[v as usize] += 1;
+                    found[w as usize] += 1;
+                }
+            }
+        }
+    }
+    net.ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let d = degree(i) as f64;
+            let coefficient = if d < 2.0 {
+                0.0
+            } else {
+                2.0 * found[i] as f64 / (d * (d - 1.0))
+            };
+            bind(vec![
+                Val::Node(*id),
+                Val::Int(found[i] as i64),
+                Val::Float(coefficient),
+            ])
+        })
+        .collect()
+}
