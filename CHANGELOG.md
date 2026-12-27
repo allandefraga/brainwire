@@ -9,6 +9,19 @@
   copies every few minutes. Tested against MinIO, and against the fake-gcs-server and Azurite
   emulators; not against the cloud services themselves. See
   [object storage backup](docs/object-storage-backup.md).
+- **Choose how available the database is with variables.** `BRAINWIRE_AVAILABILITY_MODE` is `off`
+  (the default, and nothing changes), `standby` or `quorum`, and every setting of the two
+  experimental modes is a variable or a line of `brainwire.toml`; `config show` tells where each
+  came from. `--standby-config` and `--cluster-config` still work, and a file that disagrees with a
+  variable stops the start. The heartbeat, the election timeout and the hand-over of three voters
+  can be changed within safe bounds. `brainwire status` says for every mode what this server is,
+  whether it is healthy, who leads, who is behind and what to do next. New: a Compose file for a
+  standby, and a Kubernetes manifest for three voters that was not run on a cluster. A voter can
+  now be provisioned on a new ext4 volume, whose `lost+found` made it refuse. See
+  [how available the database is](docs/availability.md).
+- **Less work for each batch of rows.** The strings of query parameters are used as they came
+  instead of being copied, twice for `db.bulk.*`. Sending relationships in batches of 5,000 took
+  18% less CPU on the server.
 - **Experimental quorum replication goes on by itself in more cases.** The log is cut and no longer
   stops writes at `max_log_bytes`; a voter that fell behind it copies the leader. With the new
   optional `bolt_address` of each peer, every voter routes `neo4j://` drivers to the leader, and

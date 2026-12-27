@@ -1,11 +1,14 @@
 #!/bin/sh
-# Writes the files of deploy/compose.quorum.yaml into a new directory: a throwaway certificate
-# authority, a certificate, a configuration and the peer token for each voter, and service tokens.
+# Writes what deploy/compose.quorum.yaml and deploy/compose.standby.yaml need into a new directory:
+# an .env file, a throwaway certificate authority, service tokens, and for each server a
+# certificate, the peer token and the login policy.
 # For a trial: the certificates end after 30 days and the authority's key stays in the directory.
-# Usage: deploy/quorum_files.sh DIRECTORY [GRAPH]
+# Usage: deploy/quorum_files.sh DIRECTORY [GRAPH [NAME...]]
+# The names are those of the services: voter1 voter2 voter3, or server1 server2 for a standby.
 set -eu
-directory=${1:?usage: quorum_files.sh DIRECTORY [GRAPH]}
+directory=${1:?usage: quorum_files.sh DIRECTORY [GRAPH [NAME...]]}
 graph=${2:-tickets}
+[ $# -gt 2 ] && shift 2 || set -- voter1 voter2 voter3
 repository=$(cd "$(dirname "$0")/.." && pwd)
 umask 077
 mkdir "$directory"
@@ -18,33 +21,21 @@ openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 30 \
   -keyout ca-key.pem -out ca.pem 2>/dev/null
 openssl rand -hex 32 > peer-token
 
-peers=$(for i in 1 2 3; do
-  printf '[[peers]]\nid = %s\naddress = "voter%s:19000"\nbolt_address = "127.0.0.1:1768%s"\n' $i $i $i
-done)
-for i in 1 2 3; do
-  mkdir "voter$i"
-  openssl req -newkey rsa:2048 -sha256 -nodes -subj "/CN=voter$i" \
-    -keyout "voter$i/key.pem" -out request.pem 2>/dev/null
-  printf 'subjectAltName=DNS:voter%s\nextendedKeyUsage=serverAuth,clientAuth\n' $i > extensions
-  openssl x509 -req -sha256 -in request.pem -CA ca.pem -CAkey ca-key.pem -set_serial "$i" -days 30 \
-    -extfile extensions -out "voter$i/cert.pem" 2>/dev/null
-  cp ca.pem peer-token auth/policy.json "voter$i/"
-  cat > "voter$i/server.toml" <<TOML
-[server]
-default_database = "$graph"
-auth_file = "/etc/brainwire/policy.json"
-TOML
-  cat > "voter$i/cluster.toml" <<TOML
-node_id = $i
-cluster_id = "brainwire-trial"
-listen = "0.0.0.0:19000"
-token_file = "/etc/brainwire/peer-token"
-$peers
-[tls]
-cert = "/etc/brainwire/cert.pem"
-key = "/etc/brainwire/key.pem"
-ca = "/etc/brainwire/ca.pem"
-TOML
+serial=0
+for name in "$@"; do
+  serial=$((serial + 1))
+  mkdir "$name"
+  openssl req -newkey rsa:2048 -sha256 -nodes -subj "/CN=$name" \
+    -keyout "$name/key.pem" -out request.pem 2>/dev/null
+  printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth,clientAuth\n' "$name" > extensions
+  openssl x509 -req -sha256 -in request.pem -CA ca.pem -CAkey ca-key.pem -set_serial "$serial" -days 30 \
+    -extfile extensions -out "$name/cert.pem" 2>/dev/null
+  cp ca.pem peer-token auth/policy.json "$name/"
 done
 rm request.pem extensions
-echo "wrote $directory; on Linux run: chown -R 10001 $directory/voter1 $directory/voter2 $directory/voter3"
+cat > .env <<ENV
+BRAINWIRE_PEER_FILES=$directory
+BRAINWIRE_AVAILABILITY_CLUSTER_ID=brainwire-trial
+BRAINWIRE_SERVER_DEFAULT_DATABASE=$graph
+ENV
+echo "wrote $directory; on Linux run: cd $directory && chown -R 10001 $*"

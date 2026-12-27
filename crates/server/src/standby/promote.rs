@@ -13,7 +13,6 @@ use brainwire_store::standby::{Follower, StandbyError};
 use brainwire_virtual::{catalog, mapping::SourceSpec};
 
 use super::*;
-use crate::config::Config;
 
 /// Graphs opened at once to see that they open.
 const OPENS: usize = 8;
@@ -28,8 +27,8 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
         let (here, asked) = (&marker.cluster_id, &pair.cluster_id);
         return Err(format!("{show} is of cluster {here:?}, not {asked:?}"));
     }
-    let start = "Next: start this server with a standby configuration of role = \"primary\", then \
-                 send the clients here";
+    let start = "Next: start this server with a standby configuration of role = \"primary\" \
+                 (BRAINWIRE_STANDBY_ROLE=primary), then send the clients here";
     let unfenced = marker.role == Role::Primary && marker.fenced.is_none();
     if unfenced && !force {
         let epoch = marker.epoch;

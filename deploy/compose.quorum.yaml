@@ -1,6 +1,26 @@
 # Three voters for a trial on one machine: see docs/quorum-replication.md, "Three containers".
-# Three voters on one host survive a process, not the host. deploy/quorum_files.sh writes the
-# files that BRAINWIRE_QUORUM_DIR names; they must be readable by UID 10001 in the containers.
+# Three voters on one host survive a process, not the host. All it needs is in the .env file that
+# deploy/quorum_files.sh writes:
+#   docker compose --env-file FILES/.env -f deploy/compose.quorum.yaml up -d
+# The files beside it must be readable by UID 10001 in the containers.
+x-environment: &environment
+  BRAINWIRE_AVAILABILITY_MODE: quorum
+  BRAINWIRE_AVAILABILITY_CLUSTER_ID: ${BRAINWIRE_AVAILABILITY_CLUSTER_ID:-brainwire}
+  BRAINWIRE_AVAILABILITY_LISTEN: 0.0.0.0:19000
+  BRAINWIRE_AVAILABILITY_TOKEN_FILE: /etc/brainwire/peer-token
+  BRAINWIRE_AVAILABILITY_TLS_CERT_FILE: /etc/brainwire/cert.pem
+  BRAINWIRE_AVAILABILITY_TLS_KEY_FILE: /etc/brainwire/key.pem
+  BRAINWIRE_AVAILABILITY_TLS_CA_FILE: /etc/brainwire/ca.pem
+  # Where each voter calls the others, and where it sends the clients.
+  BRAINWIRE_QUORUM_PEERS: 1=voter1:19000/127.0.0.1:17681,2=voter2:19000/127.0.0.1:17682,3=voter3:19000/127.0.0.1:17683
+  BRAINWIRE_SERVER_AUTH_FILE: /etc/brainwire/policy.json
+  # Without a value: passed on when the .env file has them.
+  BRAINWIRE_SERVER_DEFAULT_DATABASE:
+  BRAINWIRE_QUORUM_MAX_LOG:
+  BRAINWIRE_QUORUM_HEARTBEAT_MS:
+  BRAINWIRE_QUORUM_ELECTION_TIMEOUT_MS:
+  BRAINWIRE_QUORUM_HAND_OVER_MS:
+
 x-voter: &voter
   image: ${BRAINWIRE_IMAGE:-brainwire:local}
   build:
@@ -13,10 +33,9 @@ x-voter: &voter
   pids_limit: 4096
   mem_limit: ${BRAINWIRE_CONTAINER_MEMORY:-2g}
   stop_grace_period: 60s
-  command: [serve, --config, /etc/brainwire/server.toml, --cluster-config, /etc/brainwire/cluster.toml]
   healthcheck:
     # Liveness: a follower is healthy, though it takes no transactions.
-    test: ["CMD", "brainwire", "cluster", "--cluster-config", "/etc/brainwire/cluster.toml", "probe", "--kind", "liveness"]
+    test: ["CMD", "brainwire", "cluster", "probe", "--kind", "liveness"]
     interval: 10s
     timeout: 6s
     start_period: 15m
@@ -25,22 +44,25 @@ x-voter: &voter
 services:
   voter1:
     <<: *voter
+    environment: {<<: *environment, BRAINWIRE_QUORUM_NODE_ID: "1"}
     ports: ["127.0.0.1:17681:7687"]
     volumes:
       - data1:/data
-      - ${BRAINWIRE_QUORUM_DIR:?Set the directory that quorum_files.sh made}/voter1:/etc/brainwire:ro
+      - ${BRAINWIRE_PEER_FILES:?Set the directory that quorum_files.sh made}/voter1:/etc/brainwire:ro
   voter2:
     <<: *voter
+    environment: {<<: *environment, BRAINWIRE_QUORUM_NODE_ID: "2"}
     ports: ["127.0.0.1:17682:7687"]
     volumes:
       - data2:/data
-      - ${BRAINWIRE_QUORUM_DIR}/voter2:/etc/brainwire:ro
+      - ${BRAINWIRE_PEER_FILES}/voter2:/etc/brainwire:ro
   voter3:
     <<: *voter
+    environment: {<<: *environment, BRAINWIRE_QUORUM_NODE_ID: "3"}
     ports: ["127.0.0.1:17683:7687"]
     volumes:
       - data3:/data
-      - ${BRAINWIRE_QUORUM_DIR}/voter3:/etc/brainwire:ro
+      - ${BRAINWIRE_PEER_FILES}/voter3:/etc/brainwire:ro
 
 volumes:
   data1:

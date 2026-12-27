@@ -1,5 +1,5 @@
 //! `serve --standby-config`: a second server that keeps a copy of every stored graph close behind
-//! this one (experimental, docs/standby.md). Off unless the file is given.
+//! this one (experimental, docs/standby.md). Off unless `availability.mode` is `standby`.
 
 mod copy;
 mod definitions;
@@ -15,7 +15,9 @@ use brainwire_replication::network::TlsFiles;
 use brainwire_store::standby::Place;
 use serde::{Deserialize, Serialize};
 
+use crate::availability::{self, Mode};
 use crate::cluster::TlsConfig;
+use crate::config::Config;
 use crate::size::ByteSize;
 
 pub(crate) use copy::Standby;
@@ -31,6 +33,8 @@ pub(crate) const ARRIVING: &str = ".arriving-";
 pub(crate) const SEEDS_DIR: &str = ".standby-seeds";
 const STATUS: &str = ".standby-status.json";
 const STATUS_EVERY: Duration = Duration::from_secs(2);
+/// A status older than this was left by a server that does not run any more.
+const RUNNING_MS: u64 = 10_000;
 /// A new pair begins here; each promotion adds one (promote.rs).
 const FIRST_EPOCH: u64 = 1;
 /// How often the primary asks the other server whether it was promoted.
@@ -49,8 +53,8 @@ pub(crate) enum Role {
     Standby,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The settings of `availability.mode = standby`, checked.
+#[derive(Clone)]
 pub(crate) struct StandbyConfig {
     pub role: Role,
     pub cluster_id: String,
@@ -61,48 +65,67 @@ pub(crate) struct StandbyConfig {
     pub token_file: PathBuf,
     pub tls: Option<TlsConfig>,
     /// The primary keeps log files this long for a standby that is away,
-    #[serde(default = "retention_secs")]
     pub retention_secs: u64,
     /// but gives them up while the volume has less free space than this.
-    #[serde(default = "min_free")]
     pub min_free: ByteSize,
     /// How fast the standby compares the content of both sides; 0 is never.
-    #[serde(default = "check_mib_per_sec")]
     pub check_mib_per_sec: u32,
 }
 
-fn retention_secs() -> u64 {
-    3600
-}
-
-fn min_free() -> ByteSize {
-    ByteSize(10 << 30)
-}
-
-fn check_mib_per_sec() -> u32 {
-    4
-}
-
 impl StandbyConfig {
-    pub(crate) fn load(path: &Path) -> Result<Self, String> {
-        let bytes = crate::cluster::bounded_read(path, 64 << 10)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| "standby configuration: not UTF-8")?;
-        let config: Self =
-            toml::from_str(text).map_err(|e| format!("standby configuration: {}", e.message()))?;
-        if (config.role == Role::Primary) != config.listen.is_some() {
-            return Err(
-                "standby configuration: `listen` is for the primary, and only for it".into(),
-            );
+    pub(crate) fn of(config: &Config) -> Result<Self, String> {
+        let (shared, own) = (&config.availability, &config.standby);
+        if shared.mode != Mode::Standby {
+            return Err("this server is not one of a primary and a standby: set \
+                 BRAINWIRE_AVAILABILITY_MODE=standby and the BRAINWIRE_STANDBY_* settings, or \
+                 name a file with --standby-config"
+                .into());
         }
-        if config.retention_secs == 0 || config.check_mib_per_sec > 1024 {
+        let role = own.role()?;
+        for (key, unset) in [
+            ("availability.cluster_id", shared.cluster_id.is_empty()),
+            (
+                "availability.listen (on the primary)",
+                role == Role::Primary && shared.listen.is_empty(),
+            ),
+            ("standby.peer", own.peer.is_empty()),
+        ] {
+            if unset {
+                return Err(availability::missing(key, shared.mode));
+            }
+        }
+        // A standby listens once it was promoted: until then its address is only checked.
+        let listen = match shared.listen.as_str() {
+            "" => None,
+            at => Some(
+                at.parse()
+                    .map_err(|_| "availability.listen must be IP:PORT")?,
+            ),
+        };
+        if own.retention_secs == 0 || own.check_mib_per_sec > 1024 {
             return Err(
-                "standby configuration: retention_secs must be above 0 and check_mib_per_sec at \
-                 most 1024"
+                "standby.retention_secs must be above 0 and standby.check_mib_per_sec at most 1024"
                     .into(),
             );
         }
-        config.link(FIRST_EPOCH)?;
-        Ok(config)
+        Ok(Self {
+            role,
+            cluster_id: shared.cluster_id.clone(),
+            listen: listen.filter(|_| role == Role::Primary),
+            peer: own.peer.clone(),
+            token_file: shared.token_file()?,
+            tls: shared.tls()?,
+            retention_secs: own.retention_secs,
+            min_free: own.min_free,
+            check_mib_per_sec: own.check_mib_per_sec as u32,
+        })
+    }
+
+    /// The same, and that the secrets its settings name can be used.
+    pub(crate) fn ready(config: &Config) -> Result<Self, String> {
+        let pair = Self::of(config)?;
+        pair.link(FIRST_EPOCH)?;
+        Ok(pair)
     }
 
     fn link(&self, epoch: u64) -> Result<LinkSettings, String> {
@@ -242,7 +265,8 @@ fn claim_directory(data_dir: &Path, config: &StandbyConfig) -> Result<Marker, St
 pub(crate) fn refuse_standby_directory(data_dir: &Path) -> Result<(), String> {
     match read_marker(data_dir)? {
         Some(marker) if marker.role == Role::Standby => Err(format!(
-            "{} belongs to a standby; use it with serve --standby-config only, or promote it",
+            "{} belongs to a standby; use it with availability.mode = standby (serve \
+             --standby-config) only, or promote it",
             data_dir.display()
         )),
         Some(marker) => marker.refuse_fenced(data_dir),
@@ -325,7 +349,7 @@ enum Answer {
     Unavailable(String),
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -391,12 +415,32 @@ fn read_status(data_dir: &Path) -> Option<Status> {
     serde_json::from_slice(&std::fs::read(data_dir.join(STATUS)).ok()?).ok()
 }
 
+/// What `brainwire status` needs to know of a data directory.
+pub(crate) struct View {
+    pub role: Option<Role>,
+    /// The epoch of the server that took this one's place.
+    pub replaced_at: Option<u64>,
+    /// What a server that runs now says.
+    pub fresh: Option<Status>,
+}
+
+pub(crate) fn view(data_dir: &Path) -> Result<View, String> {
+    let marker = read_marker(data_dir)?;
+    let recent = |s: &Status| now_ms().saturating_sub(s.written_ms) <= RUNNING_MS;
+    Ok(View {
+        role: marker.as_ref().map(|marker| marker.role),
+        replaced_at: marker.and_then(|marker| marker.fenced),
+        fresh: read_status(data_dir).filter(recent),
+    })
+}
+
 /// `brainwire standby status`. Fails when the server is not running or has no connection, so a
 /// script can tell.
 pub(crate) fn print_status(data_dir: &Path, json: bool) -> Result<(), String> {
     let status = read_status(data_dir).ok_or_else(|| {
         format!(
-            "no standby status in {}: no server ran there with --standby-config",
+            "no standby status in {}: no server ran there with availability.mode = standby \
+             (--standby-config)",
             data_dir.display()
         )
     })?;

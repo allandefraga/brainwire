@@ -15,8 +15,16 @@ not graph sharding or distributed query execution. It is still experimental: see
 | A voter lost its disk | `cluster replace` on an empty volume |
 | Two voters are away | No reads and no writes until one is back |
 
-The native operations below are a local three-process pilot; [three
-containers](#three-containers) run on one host. There is no Swarm or Kubernetes profile.
+To choose between this and a simpler setup, or to set it up with variables and no file, read
+[how available the database is](availability.md). `brainwire status` says how the group is and
+what to do next.
+
+The native operations below are a local three-process pilot with a `cluster.toml` for each voter.
+The commands also run without `--cluster-config`: then they take the
+[`BRAINWIRE_AVAILABILITY_*` and `BRAINWIRE_QUORUM_*` variables](availability.md#settings), as `serve` does.
+[Three containers](#three-containers) run on one host, and a
+[Kubernetes manifest](../deploy/kubernetes-quorum/README.md) was rendered but not run on a cluster.
+There is no Swarm profile.
 Use independent persistent volumes when packaging these processes yourself.
 Each private peer listener needs a fixed nonzero port matching the intended
 network routing. Port `0` is rejected because an ephemeral port cannot be
@@ -25,7 +33,7 @@ Advertised peer addresses must be unicast destinations. Wildcard addresses
 (`0.0.0.0`, `::`) are for binding listeners. Multicast IPs and the IPv4 limited
 broadcast address are also rejected as peer destinations. DNS endpoints are syntax-checked; reachability and DNS
 resolution still need verification in the deployment network.
-Omitting `serve --cluster-config` keeps standalone mode.
+Without `serve --cluster-config` and `BRAINWIRE_AVAILABILITY_MODE` a server is standalone.
 
 ## Provision once, then start
 
@@ -276,8 +284,7 @@ permissions or future write capacity. Leadership can change immediately afterwar
 For a stopped node, readiness maps the same categories to `fatal_storage_error`,
 `raft_panicked` or `raft_stopped` while keeping details redacted.
 Allow up to 5 seconds for liveness and 10 seconds for readiness; configure an
-external probe timeout accordingly. Current standalone manifests are unchanged
-and are not qualified three-voter deployment profiles.
+external probe timeout accordingly.
 
 Request lookup follows the leader and uses a quorum barrier before returning a
 cached reply or absence. An unavailable quorum gives an error rather than an
@@ -497,7 +504,7 @@ Query allocation budgets are not a promise
 about replication/RocksDB process RSS.
 
 On SIGTERM a leader lets the running write end, asks a voter with the whole log to
-take over and waits for it (3 seconds at most), then drains its client
+take over and waits for it (`hand_over_ms`, 3 seconds at most by default), then drains its client
 sessions for `server.shutdown_grace_ms`. New transactions wait meanwhile and go to
 the next leader. Stop **all three servers** before an offline audit, then run for
 each voter:
@@ -516,34 +523,31 @@ once acknowledged writes have caught up.
 
 [`compose.quorum.yaml`](../deploy/compose.quorum.yaml) starts three voters on one host, each
 with its container, volume and certificate. [`quorum_files.sh`](../deploy/quorum_files.sh)
-writes their configuration, a throwaway certificate authority that ends after 30 days, and
-the login tokens. It needs `openssl` and Python. Three voters on one host survive a lost
+writes an `.env` file, a throwaway certificate authority that ends after 30 days, and
+the login tokens. It needs `openssl` and Python. Every setting is a variable; there is no TOML. Three voters on one host survive a lost
 process or volume, not a lost host.
 
 ```sh
 sh deploy/quorum_files.sh ./quorum-files tickets
-export BRAINWIRE_QUORUM_DIR="$PWD/quorum-files"
-quorum() { docker compose -f deploy/compose.quorum.yaml "$@"; }
-in_voter="--cluster-config /etc/brainwire/cluster.toml"
+quorum() { docker compose --env-file quorum-files/.env -f deploy/compose.quorum.yaml "$@"; }
 quorum build voter1
-for i in 1 2 3; do
-  quorum run --rm --no-deps voter$i cluster $in_voter provision --config /etc/brainwire/server.toml
-done
+for i in 1 2 3; do quorum run --rm --no-deps voter$i cluster provision; done
 quorum up -d
 ```
 
 Put the graph-name-to-ontology map in `quorum-files/voter1/schemas.json`, then:
 
 ```sh
-quorum exec voter1 brainwire cluster $in_voter init \
-  --schemas /etc/brainwire/schemas.json --request-id init-1
+quorum exec voter1 brainwire cluster init --schemas /etc/brainwire/schemas.json --request-id init-1
+quorum exec voter1 brainwire status
 ```
 
 The login is in `quorum-files/auth/writer.json`, and the voters answer on ports 17681 to
 17683 of the host. If you give the Python driver a `resolver` to name all three, let it expand
-only the first address: the driver also asks it for the leader's, and would reach a follower. To change `cluster.toml`, edit one voter's file, run
-`quorum up -d --no-deps --force-recreate voter1`, wait until its `last_applied` in
-`cluster status` reaches the leader's, and go on with the next voter. After a lost volume,
+only the first address: the driver also asks it for the leader's, and would reach a follower. To change a setting, such as
+`BRAINWIRE_QUORUM_MAX_LOG`, write it to `quorum-files/.env`, run
+`quorum up -d --no-deps voter1`, wait until `brainwire status` is healthy, and go on with the
+next voter. After a lost volume,
 run `cluster replace` in place of `provision` for that voter while the other two run, then
 start it.
 
@@ -583,8 +587,13 @@ change was applied once, and a change that hit no other fault paused writes for 
 [`quorum_containers.py`](../crates/server/tests/quorum_containers.py) does the same with
 [three containers](#three-containers) of 1 GiB: under a writer it changes the ontology,
 kills the leader's container twice, removes the volume of a leader and replaces the voter,
-and recreates all three with a new configuration. In two runs no acknowledged write of
-1,435 was lost or applied twice, and the longest pause was 4.7 s.
+and recreates all three with a new setting. In two runs no acknowledged write of
+1,435 was lost or applied twice, and the longest pause was 4.7 s. Since then the containers take
+every setting from variables, and it passed again.
+
+The containers of the [Kubernetes manifest](../deploy/kubernetes-quorum/README.md), with its
+variables, mounts, probes and waiting step, ran once in plain Docker: three voters were
+provisioned, one lost its volume and was replaced. No Kubernetes was involved.
 
 ## What is not covered
 

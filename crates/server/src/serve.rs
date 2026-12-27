@@ -1,13 +1,13 @@
 //! Durable Bolt entry point for the named database registry.
 
 use brainwire_bolt::auth::AuthMode;
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
 
+use crate::availability::Mode;
 use crate::config;
 use crate::credentials::Credentials;
 use crate::databases::Databases;
@@ -16,16 +16,11 @@ use crate::engine::DbEngine;
 
 pub fn run(
     explicit_config: Option<&Path>,
-    cluster_config: Option<&Path>,
-    standby_config: Option<&Path>,
+    mode_file: Option<(Mode, &Path)>,
     allow_unauthenticated_remote: bool,
     refuse_empty: bool,
 ) -> Result<(), String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
-    let implicit = config::find_file(&cwd);
-    let env: BTreeMap<String, String> = std::env::vars().collect();
-    let loaded = config::load(explicit_config.or(implicit.as_deref()), &env)
-        .map_err(|e| format!("config: {e}"))?;
+    let loaded = config::load_here(explicit_config, mode_file)?;
     if let Some(warning) = config::memory_overcommit_warning(&loaded) {
         eprintln!("warning: {warning}; review explicit budgets before serving");
     }
@@ -40,17 +35,22 @@ pub fn run(
         memory_pressure.status(),
         memory_pressure.usage(),
     );
-    let cluster_config = cluster_config
-        .map(crate::cluster::ClusterConfig::load)
+    let mode = loaded.config.availability.mode;
+    let cluster_config = (mode == Mode::Quorum)
+        .then(|| crate::cluster::ClusterConfig::of(&loaded.config))
         .transpose()?;
+    if cluster_config.is_some() && refuse_empty {
+        return Err(
+            "--refuse-empty is not for one of three voters: an empty one never starts".into(),
+        );
+    }
     if cluster_config.is_some() && loaded.config.server.request_ledger {
         return Err("experimental request ledger is standalone only".into());
     }
-    let standby_config = standby_config
-        .map(crate::standby::StandbyConfig::load)
+    let standby_config = (mode == Mode::Standby)
+        .then(|| crate::standby::StandbyConfig::ready(&loaded.config))
         .transpose()?;
-    if standby_config.is_some() && (cluster_config.is_some() || loaded.config.server.request_ledger)
-    {
+    if standby_config.is_some() && loaded.config.server.request_ledger {
         return Err("a standby copies a standalone server without the request ledger".into());
     }
     let (paired, data_dir) = (

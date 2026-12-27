@@ -2,8 +2,8 @@
 
 The templates run one durable server with multiple named graphs. These
 templates do not enable replication: increasing replicas creates independent stores.
-The [experimental quorum profile](quorum-replication.md) has a separate deployment
-path. Keep one writer per RocksDB directory. Non-loopback listeners now require
+The experimental [three voters](../deploy/kubernetes-quorum/README.md) have a manifest of their own,
+which was not run on a cluster; see [how available the database is](availability.md). Keep one writer per RocksDB directory. Non-loopback listeners now require
 a valid auth policy. Use the protected [Compose, Kubernetes or Swarm profile](protected-containers.md)
 for real data and shared access. The unauthenticated opt-in is only for isolated
 synthetic development. For optional native Bolt TLS, configure the listener,
@@ -12,7 +12,7 @@ client trust and probes together. [Transport guidance](protected-transport.md)
 The proposed [distributed deployment and routing design](design/2026-10-12-distributed-deployment.md)
 explains future member identities, separate peer/client endpoints, host placement,
 bootstrap, load balancing and drain/fencing. It does not change these single-node
-templates or provide a runnable replicated cluster.
+templates.
 
 ## Docker Compose
 
