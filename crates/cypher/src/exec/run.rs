@@ -847,12 +847,23 @@ struct Sorter {
     descending: Vec<bool>,
     /// Rows may arrive out of output order.
     unordered: bool,
+    /// The first `keep` rows are the best so far, in order: the last of them is the row to beat.
+    full: bool,
     /// Bytes retained for `rows`.
     bytes: usize,
     runs: Vec<spill::Run>,
 }
 
 impl Sorter {
+    /// Whether a row with these ORDER BY values is past SKIP + LIMIT already.
+    fn beaten(&self, order: &[Val], position: u64) -> bool {
+        self.full && {
+            let last = &self.rows[self.keep - 1];
+            let by = eval::keys_cmp(&last.0, order, &self.descending);
+            by.then_with(|| last.1.cmp(&position)).is_lt()
+        }
+    }
+
     fn arrange(&mut self, ctx: &Context<'_, '_>) {
         if self.unordered {
             let descending = &self.descending;
@@ -863,6 +874,7 @@ impl Sorter {
             ctx.budget.release(bytes);
             self.bytes -= bytes;
         }
+        self.full = self.unordered && self.keep > 0 && self.rows.len() == self.keep;
     }
 
     fn push(&mut self, ctx: &Context<'_, '_>, row: Placed) -> Result<(), ExecError> {
@@ -893,6 +905,7 @@ impl Sorter {
     /// Writes the rows held as one sorted run.
     fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         self.arrange(ctx);
+        self.full = false;
         let mut run = spill::Writer::create()?;
         for row in std::mem::take(&mut self.rows) {
             ctx.budget.tick()?;
@@ -1066,6 +1079,8 @@ pub(super) struct Accumulator<'p> {
     skip: usize,
     limit: usize,
     out: Sorter,
+    /// The items ORDER BY reads, when it can be read before the others.
+    order_items: Option<Vec<usize>>,
     distinct: HashSet<Key>,
     groups: HashMap<Key, usize>,
     lookup_buffer: Vec<Val>,
@@ -1094,10 +1109,30 @@ impl<'p> Accumulator<'p> {
             .map(|e| eval::limit(e, ctx))
             .transpose()?
             .unwrap_or(usize::MAX);
+        // A transaction that wrote may have deleted what an item reads, which is an error.
+        let early = plan.limit.is_some()
+            && !plan.order.is_empty()
+            && !plan.presorted
+            && !plan.distinct
+            && plan.aggregate.is_none()
+            && plan.where_.is_none()
+            && ctx.hybrid.is_none()
+            && ctx.txn.estimated_memory_bytes() == 0;
+        let order_items = early.then(|| {
+            let mut free = BTreeSet::new();
+            for (expr, _) in &plan.order {
+                super::plan::free_vars(expr, &mut free);
+            }
+            let slots: Vec<_> = free.iter().map(|name| ctx.vars.slot(name)).collect();
+            (0..plan.items.len())
+                .filter(|&item| slots.contains(&Some(plan.items[item].1)))
+                .collect()
+        });
         Ok(Self {
             plan,
             skip,
             limit,
+            order_items,
             out: Sorter {
                 keep: skip.saturating_add(limit),
                 descending: plan.order.iter().map(|(_, d)| *d).collect(),
@@ -1300,6 +1335,11 @@ impl<'p> Accumulator<'p> {
             }
             return Ok(());
         }
+        let mut row = row;
+        if self.out.full && self.past_limit(ctx, &mut row, position)? {
+            self.kept += 1;
+            return Ok(());
+        }
         let mut values = self
             .plan
             .items
@@ -1357,6 +1397,42 @@ impl<'p> Accumulator<'p> {
             return Err(Flow::Stop);
         }
         Ok(())
+    }
+
+    /// Whether `row` is already past SKIP + LIMIT, from its ORDER BY values alone: the page
+    /// needs no other column of it. Only when those columns cannot fail, which they would say.
+    fn past_limit(
+        &self,
+        ctx: &Context<'_, '_>,
+        row: &mut Row,
+        position: u64,
+    ) -> Result<bool, ExecError> {
+        let Some(first) = &self.order_items else {
+            return Ok(false);
+        };
+        let items = &self.plan.items;
+        let rest = |item: &usize| !first.contains(item);
+        if !(0..items.len())
+            .filter(rest)
+            .all(|item| cannot_fail(&items[item].0, row, ctx))
+        {
+            return Ok(false);
+        }
+        let mut values = first
+            .iter()
+            .map(|&item| eval(&items[item].0, row, ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        // ORDER BY reads the columns first: they take their places while it is evaluated.
+        let mut swap = |row: &mut Row| {
+            for (&item, value) in first.iter().zip(&mut values) {
+                std::mem::swap(&mut row[items[item].1], value);
+            }
+        };
+        swap(row);
+        let order = self.plan.order.iter().map(|(expr, _)| eval(expr, row, ctx));
+        let order = order.collect::<Result<Vec<_>, _>>();
+        swap(row);
+        Ok(self.out.beaten(&order?, position))
     }
 
     /// Fold a parallel worker's partial result into this one. Workers are
@@ -2119,6 +2195,22 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
         }
     }
     Ok(false)
+}
+
+/// Whether evaluating `e` on `row` cannot fail in a transaction that wrote nothing.
+fn cannot_fail(e: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> bool {
+    match e {
+        Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Prop(base, _) => {
+            matches!(base.as_ref(), Expr::Var(v) if ctx.vars.slot(v).is_some_and(|slot| {
+                matches!(row[slot], Val::Null | Val::Node(_) | Val::Rel(_))
+            }))
+        }
+        Expr::Call { name, args, .. } => {
+            name == "coalesce" && args.iter().all(|e| cannot_fail(e, row, ctx))
+        }
+        _ => false,
+    }
 }
 
 /// Whether evaluating `e` cannot fail: a value given, or a property of one of the `elements`.

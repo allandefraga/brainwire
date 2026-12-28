@@ -176,3 +176,46 @@ fn a_page_by_entity_id_has_the_nodes_without_one_last() {
         assert_eq!(page(&query), want, "{query}");
     }
 }
+
+/// A row that ORDER BY puts past the page is dropped before its other columns are read. The page
+/// must be the head of the whole answer, and a column that fails on such a row must still fail.
+#[test]
+fn a_page_is_the_head_of_the_whole_answer() {
+    let (_dir, db) = setup();
+    execute(
+        &db,
+        "UNWIND range(0, 999) AS i CREATE (c:Customer {entity_id: 'c' + right('00' + toString(i), 3)})
+         SET c.segment = 's' + toString((i * 7919) % 13), c.name = CASE WHEN i % 5 = 0 THEN null ELSE 'n' + toString(i % 50) END",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for query in [
+        "MATCH (c:Customer) RETURN c.entity_id AS id, c.name AS name, coalesce(c.name, c.segment) AS x ORDER BY c.segment DESC, c.name",
+        "MATCH (c:Customer) RETURN c.name AS name, c.segment AS s, c.entity_id AS id ORDER BY s, id DESC",
+        // Ties: rows equal in every key keep the order of the scan.
+        "MATCH (c:Customer) RETURN c.entity_id AS id ORDER BY c.segment",
+        // A column takes the name of the node, and the others still read the node.
+        "MATCH (c:Customer) RETURN c.segment AS c, c.entity_id AS id ORDER BY c DESC",
+        "MATCH (c:Customer) WITH c.segment AS c, c.name AS n, c AS node ORDER BY c, n RETURN c, n, node.entity_id",
+        "MATCH (c:Customer) RETURN c.entity_id AS id, c.name AS n ORDER BY size(c.segment) DESC, right(id, 1)",
+    ] {
+        let page = |skip: usize, limit: usize| {
+            let clause = format!(" SKIP {skip} LIMIT {limit}");
+            match query.strip_suffix(" RETURN c, n, node.entity_id") {
+                Some(with) => format!("{with}{clause} RETURN c, n, node.entity_id"),
+                None => format!("{query}{clause}"),
+            }
+        };
+        let all = rows(&db, query);
+        assert_eq!(all.len(), 1000);
+        for (skip, limit) in [(0, 1), (0, 7), (5, 40), (300, 100), (990, 50)] {
+            let end = (skip + limit).min(1000);
+            assert_eq!(rows(&db, &page(skip, limit)), all[skip..end], "{query} {skip} {limit}");
+        }
+        assert!(rows(&db, &page(0, 0)).is_empty());
+    }
+    // Only the last customer, which no page of five holds, makes the column fail.
+    let failing = "MATCH (c:Customer) RETURN c.entity_id AS id, 1 / (CASE c.entity_id WHEN 'c999' THEN 0 ELSE 1 END) AS x ORDER BY id LIMIT 5";
+    let failing = failing.replace("ORDER BY id", "ORDER BY c.segment + id");
+    assert!(execute(&db, &failing, &BTreeMap::new()).is_err());
+}

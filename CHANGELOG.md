@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Multi-hop queries use more than one core.** A `MATCH` that runs once for each of many rows, as
+  after `WITH DISTINCT friend`, is split between threads when it feeds an aggregate, a sorted page
+  or the result; before, only the scan of a large label was. The order of the rows is the same.
+- **`ORDER BY ... LIMIT` reads the other columns only of rows that can reach the page.** The sort
+  keys are read first, and a row already past the page is dropped there.
 - **A key is looked up in every label when the pattern does not name one.**
   `MATCH (n:Post|Comment {entity_id: $id})` and `MATCH (n {entity_id: $id})`, with `=` or `IN`,
   read the whole graph and now read only the nodes with that key. Same answers, in the same order.
