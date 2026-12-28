@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **A key is looked up in every label when the pattern does not name one.**
+  `MATCH (n:Post|Comment {entity_id: $id})` and `MATCH (n {entity_id: $id})`, with `=` or `IN`,
+  read the whole graph and now read only the nodes with that key. Same answers, in the same order.
 - **Conversions and aggregates that differed from Neo4j.** Found by running 110,000 random
   statements on both, 8,000 of them writes compared by the whole graph they left. `stdev` and
   `stdevp` of no value are `null`, not 0, and of equal values exactly 0. `trim`, `ltrim`, `rtrim`

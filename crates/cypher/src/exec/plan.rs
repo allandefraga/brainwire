@@ -2397,6 +2397,9 @@ impl Planner<'_, '_, '_> {
             _ => None,
         };
         let indexed = |field: &str| ty.is_some_and(|ty| ty.index_online(field));
+        // Every label is keyed by entity id: with no one label named (`(n)`, `(n:A|B)`, whose
+        // labels are a filter) the key is looked up in each.
+        let keyed = ty.is_some() || node.labels.is_empty();
         let var = node.var.as_deref();
         // Values usable for lookups may only depend on earlier rows.
         let usable = |e: &Expr| {
@@ -2427,7 +2430,7 @@ impl Planner<'_, '_, '_> {
             if !usable(value) {
                 continue;
             }
-            if field == "entity_id" && ty.is_some() {
+            if field == "entity_id" && keyed {
                 consider(Access::EntityEq(value.clone()), &mut best);
             } else if indexed(field) {
                 consider(Access::IndexEq(field.clone(), value.clone()), &mut best);
@@ -2457,7 +2460,7 @@ impl Planner<'_, '_, '_> {
                             }
                             let Some(field) = is_prop(left) else { continue };
                             match op {
-                                CmpOp::Eq if field == "entity_id" && ty.is_some() => {
+                                CmpOp::Eq if field == "entity_id" && keyed => {
                                     consider(Access::EntityEq((**right).clone()), &mut best)
                                 }
                                 CmpOp::Eq if indexed(&field) => {
@@ -2482,7 +2485,7 @@ impl Planner<'_, '_, '_> {
                     }
                     Expr::In(a, list) if usable(list) => {
                         if let Some(field) = is_prop(a) {
-                            if field == "entity_id" && ty.is_some() {
+                            if field == "entity_id" && keyed {
                                 consider(Access::EntityIn((**list).clone()), &mut best);
                             } else if indexed(&field) {
                                 consider(Access::IndexIn(field, (**list).clone()), &mut best);

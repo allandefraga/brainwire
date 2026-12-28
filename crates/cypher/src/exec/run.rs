@@ -2960,7 +2960,8 @@ fn anchor(
         .labels
         .first()
         .map(|label| ctx.catalog.node_type(label).expect("validated label"));
-    let scan = |candidate: &mut NodeCandidate<'_>| -> Result<(), Flow> {
+    // The label, or every one when none is named, without those the reader may not know of.
+    let types = || -> Result<Vec<TypeId>, Flow> {
         let mut types: Vec<TypeId> = Vec::new();
         for t in ty
             .into_iter()
@@ -2970,6 +2971,9 @@ fn anchor(
                 types.push(t.id);
             }
         }
+        Ok(types)
+    };
+    let scan = |candidate: &mut NodeCandidate<'_>| -> Result<(), Flow> {
         let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
         let first = match &node.access {
             Access::IdRange(Some(bound)) => match eval(bound, &row, ctx)? {
@@ -2980,7 +2984,7 @@ fn anchor(
         };
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
         let policy = ctx.visibility;
-        for ty in types {
+        for ty in types()? {
             let (lo, hi) = owner_range(ty, partition)?;
             let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
@@ -3034,29 +3038,30 @@ fn anchor(
         // A worker was given a part of the label: the index names too much of it.
         _ if ctx.partition.is_some_and(|(slot, _, _)| slot == node.slot) => scan(&mut candidate),
         Access::EntityEq(expr) => {
-            let ty = ty.expect("entity access has a label");
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
-            let cached = ctx.cache.and_then(|cache| {
-                let by_type = cache.1.borrow();
-                by_type.get(&ty.id)?.get(entity_id.as_str()).copied()
-            });
-            let found = match cached {
-                Some(found) => found,
-                None => store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)?,
-            };
-            if let Some(id) = found {
-                // The borrow ends before `candidate` runs the rest of the query.
-                let row = ctx
-                    .cache
-                    .and_then(|cache| cache.2.borrow().get(&id).cloned());
-                candidate(id, row.as_deref())?;
+            for ty in types()? {
+                let cached = ctx.cache.and_then(|cache| {
+                    let by_type = cache.1.borrow();
+                    by_type.get(&ty)?.get(entity_id.as_str()).copied()
+                });
+                let found = match cached {
+                    Some(found) => found,
+                    None => store::find_typed_entity_id(ctx.txn, &entity_id, ty)?,
+                };
+                if let Some(id) = found {
+                    // The borrow ends before `candidate` runs the rest of the query.
+                    let row = ctx
+                        .cache
+                        .and_then(|cache| cache.2.borrow().get(&id).cloned());
+                    candidate(id, row.as_deref())?;
+                }
             }
             Ok(())
         }
         Access::EntityIn(expr) => {
-            let ty = ty.expect("entity access has a label");
+            let types = types()?;
             let _input_scope = ctx.budget.scope();
             let Val::List(items) = eval(expr, &row, ctx)? else {
                 return Ok(());
@@ -3072,13 +3077,15 @@ fn anchor(
             let mut ids = BTreeSet::new();
             let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
             let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
-                store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
-                    if !ids.contains(&id) && graph::visible(ctx, id)? {
-                        ctx.budget.charge(128)?;
-                        ids.insert(id);
-                    }
-                    Ok(())
-                })?;
+                for &ty in &types {
+                    store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty, |id| {
+                        if !ids.contains(&id) && graph::visible(ctx, id)? {
+                            ctx.budget.charge(128)?;
+                            ids.insert(id);
+                        }
+                        Ok(())
+                    })?;
+                }
                 pending.clear();
                 Ok(())
             };
