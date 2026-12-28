@@ -684,6 +684,17 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
             let Some(ord) = compare(a, b) else {
                 return numbers(a, b).then_some(false);
             };
+            // Durations are only equal or not: `<=` of equal ones is true, `<` is unknown.
+            let durations = matches!(
+                (a, b),
+                (
+                    Val::Temporal(brainwire_core::temporal::Temporal::Duration { .. }),
+                    Val::Temporal(brainwire_core::temporal::Temporal::Duration { .. })
+                )
+            );
+            if durations && matches!(op, CmpOp::Lt | CmpOp::Gt) {
+                return None;
+            }
             Some(match op {
                 CmpOp::Lt => ord.is_lt(),
                 CmpOp::Le => ord.is_le(),

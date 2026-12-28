@@ -239,6 +239,11 @@ FOREACH (n IN nodes(p) | SET n.seen = true)
 MATCH (a:Page) FOREACH (_ IN CASE WHEN a.score > 9 THEN [1] ELSE [] END | SET a.top = true)
 ```
 
+**`SET` reads before it writes.** The items of one `SET` all see the values from before it, so
+`SET a.i = b.i, b.i = a.i` swaps them; Neo4j applies the items one after the other. For that
+order, write two `SET` clauses. An expression of constants that always fails, such as `1/0`, is
+an error also when the query has no rows.
+
 `FOREACH` takes `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH`. What it binds
 stays inside, and its variable needs a name of its own. An empty list or null writes nothing.
 

@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- **Conversions and aggregates that differed from Neo4j.** Found by comparing 72,000 random read
-  queries on both. `stdev` and `stdevp` of no value are `null`, not 0, and of equal values exactly
-  0. `trim`, `ltrim`, `rtrim` and `btrim` keep no-break spaces, and `toFloat` reads `NaN` and
-  `Infinity` only in that spelling. What still differs is in
-  [local Cypher](docs/local-cypher.md) and [regular expressions](docs/cypher-regex.md).
+- **Conversions and aggregates that differed from Neo4j.** Found by running 110,000 random
+  statements on both, 8,000 of them writes compared by the whole graph they left. `stdev` and
+  `stdevp` of no value are `null`, not 0, and of equal values exactly 0. `trim`, `ltrim`, `rtrim`
+  and `btrim` keep no-break spaces, and `toFloat` reads `NaN` and `Infinity` only in that spelling.
+  `<` and `>` of two durations are always `null`, and a duration to or from a `time` with another
+  offset no longer loses a day. What still differs is in [local Cypher](docs/local-cypher.md) and
+  [regular expressions](docs/cypher-regex.md).
 - **Backups can go to Google Cloud Storage and Azure Blob Storage, not only S3.** The same helper,
   commands and bucket layout, chosen by the URL: `s3://`, `gs://` or `az://`. Each store has
   create-only writes, a compare-and-swap lock and checksums, and existing S3 backups still

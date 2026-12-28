@@ -924,11 +924,16 @@ pub fn between(how: Between, a: &Temporal, b: &Temporal) -> Res<Temporal> {
             }
         }
     }
-    if let (Some(offset), Some(_)) = (a.offset, b.offset) {
-        b = b.at_offset(offset);
-    }
-    let (from, to) = (a.nanos.unwrap_or(0), b.nanos.unwrap_or(0));
-    let (Some(mut start), Some(end)) = (a.days, b.days) else {
+    let on_clock_of_a = match (a.offset, b.offset) {
+        (Some(offset), Some(_)) => b.at_offset(offset),
+        _ => b,
+    };
+    let (from, mut to) = (a.nanos.unwrap_or(0), on_clock_of_a.nanos.unwrap_or(0));
+    let (Some(mut start), Some(end)) = (a.days, on_clock_of_a.days) else {
+        // With no day to carry to, the change of clock may pass midnight.
+        if let (Some(ours), Some(theirs), Some(nanos)) = (a.offset, b.offset, b.nanos) {
+            to = nanos + i64::from(ours - theirs) * SECOND;
+        }
         return match how {
             Between::Months | Between::Days => duration(0, 0, 0, 0),
             _ => duration(0, 0, 0, to - from),
