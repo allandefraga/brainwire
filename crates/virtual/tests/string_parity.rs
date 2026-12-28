@@ -23,6 +23,11 @@ const ROWS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("6", Some("a\\b"), Some("\\1")),
     ("7", Some("ééé abcabc"), Some("é")),
     ("8", Some("\u{85}\u{2028}tail\u{1680}"), Some("a")),
+    (
+        "9",
+        Some("\u{1c}\u{1f}\u{2028}sep\u{3000}\u{202f}"),
+        Some("a"),
+    ),
 ];
 
 fn text(v: Option<&str>) -> String {

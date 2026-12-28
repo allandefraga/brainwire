@@ -537,6 +537,16 @@ fn bin(op: BinOp, l: SqlExpr, r: SqlExpr) -> SqlExpr {
     SqlExpr::Bin(op, bx(l), bx(r))
 }
 
+/// The characters the stored engine's `trim` removes: the whitespace of Java, without the
+/// no-break spaces and with the four ASCII separators.
+fn trim_whitespace() -> String {
+    unicode_whitespace()
+        .chars()
+        .filter(|c| !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
+        .chain('\u{1c}'..='\u{1f}')
+        .collect()
+}
+
 /// The characters Rust's `str::trim` removes (Unicode `White_Space`), as one string.
 fn unicode_whitespace() -> String {
     ('\u{9}'..='\u{d}')
@@ -2966,7 +2976,7 @@ impl<'a> Cx<'a> {
                 Self::want_string(name, &a)?;
                 let n = a.nullable;
                 let e = self.sx(a.e);
-                let chars = self.bind(Value::Str(unicode_whitespace()));
+                let chars = self.bind(Value::Str(trim_whitespace()));
                 Ok(Tx::sql(call(name, vec![e, chars]), k(Str), n))
             }
             "replace" => {
