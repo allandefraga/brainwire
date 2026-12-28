@@ -567,6 +567,8 @@ pub(super) fn stream(
         } => {
             let _scope = ctx.budget.scope();
             for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
+                let _row_scope = ctx.budget.scope();
+                ctx.budget.row(&row)?;
                 let mut next = row.clone();
                 for (value, slot) in produced.into_iter().zip(slots) {
                     next[*slot] = value;
@@ -2457,6 +2459,8 @@ fn scan_relationship_index(
         return Ok(false);
     };
     let _scope = ctx.budget.scope();
+    // The one copy of the row at a time below, hidden candidate or not.
+    ctx.budget.row(row)?;
     let value = eval(expr, row, ctx)?.into_value()?;
     let mut equality = None;
     let mut lower = None;
@@ -2919,6 +2923,8 @@ fn anchor(
         return Ok(());
     }
     // One reusable row with the candidate bound: a node the filters reject costs no copy.
+    let _scratch = ctx.budget.scope();
+    ctx.budget.row(&row)?;
     let scratch = std::cell::RefCell::new(row.clone());
     // Set while a restricted reader's scan hands over a node it already judged visible.
     let judged = std::cell::Cell::new(false);
@@ -3449,6 +3455,9 @@ fn try_edge(
         if !hop_ok(ctx, expand, edge.other, &rel, row)? {
             return Ok(());
         }
+        // Each hop of a pattern keeps its row until the hops after it are done, so a long
+        // pattern holds hops times slots: the caller's scope gives it back.
+        ctx.budget.row(row)?;
         let mut next_row = row.to_vec();
         if expand.counted {
             next_row[expand.to.slot] = Val::Int(1);
@@ -3609,6 +3618,8 @@ fn expand_from(
                 if !node_ok(ctx, &expand.to, other, &row)? {
                     continue;
                 }
+                let _scope = ctx.budget.scope();
+                ctx.budget.row(&row)?;
                 let mut next_row = row.clone();
                 next_row[expand.to.slot] = Val::Node(other);
                 return next(next_row);

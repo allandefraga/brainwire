@@ -133,3 +133,54 @@ fn a_value_that_fits_is_not_charged_twice() {
         assert!(result.is_ok(), "{query}: {:?}", result.err());
     }
 }
+
+/// Every hop of a fixed pattern keeps a row with a slot per variable until the hops after it are
+/// done: hops times slots, charged as they are copied.
+#[test]
+fn a_long_pattern_is_refused_before_it_fills_the_memory() {
+    const HOPS: usize = 1_000;
+    let _alone = alone();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let mapping = r#"{"version":"1","nodes":[{"label":"Z","properties":["n"]}],"edges":[{"type":"N","from":{"label":"Z"},"to":{"label":"Z"}}]}"#;
+    db.apply_ontology(&serde_json::from_str(mapping).unwrap())
+        .unwrap();
+    let none = BTreeMap::new();
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    for query in [
+        format!("UNWIND range(0, {HOPS}) AS i CREATE (:Z {{entity_id: toString(i), n: i}})"),
+        "MATCH (a:Z) MATCH (b:Z {entity_id: toString(a.n + 1)}) CREATE (a)-[:N]->(b)".into(),
+    ] {
+        tx.run(&query, &none).unwrap();
+    }
+    tx.commit().unwrap();
+    let run = |hops: usize| {
+        let limits = ExecutionLimits {
+            memory_bytes: LIMIT,
+            timeout: None,
+        };
+        let query = format!(
+            "MATCH (:Z {{entity_id: '0'}}){} RETURN count(*)",
+            "-[:N]->()".repeat(hops)
+        );
+        let mut tx = QueryTransaction::begin_with_limits(&db, limits).unwrap();
+        // The recursion needs the stack a server's query thread has.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(512 << 20)
+                .spawn_scoped(scope, || {
+                    measured(|| tx.run(&query, &none).map(|r| r.rows.len()))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+    assert_eq!(run(50).0.unwrap(), 1);
+    let (result, peak) = run(HOPS);
+    assert!(
+        matches!(result, Err(ExecError::MemoryLimit { .. })),
+        "{result:?}"
+    );
+    assert!(peak < LIMIT + SLACK, "held {peak} bytes");
+}

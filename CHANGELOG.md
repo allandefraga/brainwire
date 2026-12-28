@@ -44,6 +44,10 @@
   a write was refused and its client had to send it again. The first statement of a transaction now
   gives its memory back, waits for room and runs again before it is answered, as reads already do.
   See [waiting for memory](docs/query-allocation-guards.md#waiting-for-memory).
+- **A very long statement keeps to its limits.** Planning now stops at the statement's timeout, and a
+  long chain of `UNWIND` is planned in time that grows with its length, not with its square. The
+  rows a pattern of many hops holds while it runs count in `memory.query`, so one that does not fit
+  is refused instead of taking the server's memory.
 - **A server goes on when nobody reads its log.** After the process that read its log had died, a
   statement could fail with `query worker stopped` and a shutdown ended with an error.
 - **A server of the examples grows with its container.** `deploy/compose.yaml`, the Swarm file and

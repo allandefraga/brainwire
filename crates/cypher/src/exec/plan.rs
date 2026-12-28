@@ -413,6 +413,33 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
     });
 }
 
+/// The last clause of a list that names each variable, in one pass for every `UNWIND` of it.
+#[derive(Default)]
+struct LastReads {
+    names: HashMap<String, usize>,
+    /// The last one with a `*`, which reads what it does not name; 0 when there is none.
+    star: usize,
+}
+
+impl LastReads {
+    fn of(clauses: &[Clause]) -> Self {
+        let mut out = Self::default();
+        for (index, clause) in clauses.iter().enumerate() {
+            let mut names = BTreeSet::new();
+            clause_vars([clause], &mut names);
+            out.names
+                .extend(names.into_iter().map(|name| (name, index)));
+            if deep([clause].into_iter())
+                .iter()
+                .any(|c| matches!(c, Clause::With(p) | Clause::Return(p) if p.star))
+            {
+                out.star = index;
+            }
+        }
+        out
+    }
+}
+
 /// [`free_vars`], leaving out what only a subquery mentions unless `nested`. A name comes with
 /// the pattern predicate it is a node or a relationship of, if any.
 fn vars_of(expr: &Expr, nested: bool, out: &mut dyn FnMut(&str, Option<SubqueryId>)) {
@@ -845,7 +872,9 @@ impl Planner<'_, '_, '_> {
         let mut columns = vec![];
         let mut outputs = vec![];
         let call_only = clauses.len() == 1 && matches!(clauses[0], Clause::Call { .. });
+        let mut later: Option<LastReads> = None;
         for (index, clause) in clauses.iter().enumerate() {
+            self.ctx.budget.check_deadline()?;
             let last = index + 1 == clauses.len();
             match clause {
                 Clause::Match {
@@ -868,21 +897,14 @@ impl Planner<'_, '_, '_> {
                     }
                     let slot = self.vars.add(var);
                     scope.insert(var.clone(), Kind::Any);
-                    let after = &clauses[index + 1..];
                     let mut spent = BTreeSet::new();
-                    // `*` reads what it does not name.
-                    let unnamed =
-                        crate::ast::deep(after.iter())
-                            .iter()
-                            .any(|clause| match clause {
-                                Clause::With(p) | Clause::Return(p) => p.star,
-                                _ => false,
-                            });
-                    if !unnamed {
+                    let later = later.get_or_insert_with(|| LastReads::of(clauses));
+                    if later.star <= index {
                         free_vars(expr, &mut spent);
-                        let mut read = BTreeSet::new();
-                        clause_vars(after, &mut read);
-                        spent.retain(|name| scope.contains_key(name) && !read.contains(name));
+                        spent.retain(|name| {
+                            scope.contains_key(name)
+                                && later.names.get(name).is_none_or(|last| *last <= index)
+                        });
                     }
                     ops.push(Op::Unwind {
                         expr: expr.clone(),
@@ -1561,12 +1583,14 @@ impl Planner<'_, '_, '_> {
                 )));
             }
             // RETURN may repeat an identical column; it shares one slot.
-            let repeated = is_return
-                && items
-                    .iter()
-                    .take_while(|other| !std::ptr::eq(*other, item))
-                    .any(|other| other.name() == item.name() && other.expr == item.expr);
-            if !names.insert(item.name().to_string()) && !repeated {
+            let repeated = || {
+                is_return
+                    && items
+                        .iter()
+                        .take_while(|other| !std::ptr::eq(*other, item))
+                        .any(|other| other.name() == item.name() && other.expr == item.expr)
+            };
+            if !names.insert(item.name().to_string()) && !repeated() {
                 return Err(semantic(format!("duplicate column name {}", item.name())));
             }
             self.expr(&item.expr, scope, true)?;
