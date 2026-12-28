@@ -162,3 +162,126 @@ fn a_dense_graph_is_reached_in_time_and_other_reads_still_see_every_way() {
         13 + 13 * 12
     );
 }
+
+/// `shortestPath` searches from both ends: its paths must be the shortest of every way.
+#[test]
+fn shortest_paths_are_the_shortest_of_every_way() {
+    let mut seed = 11u64;
+    let mut draw = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for case in 0..30 {
+        let nodes = 3 + draw(6);
+        let edges: Vec<_> = (0..2 + draw(9))
+            .map(|_| {
+                (
+                    draw(nodes),
+                    draw(nodes),
+                    if draw(3) == 0 { "U" } else { "T" },
+                )
+            })
+            .collect();
+        let (_dir, db) = graph(&edges, nodes);
+        let hidden = draw(nodes).to_string();
+        let ty = db.catalog().unwrap().unwrap().node_type("N").unwrap().id;
+        let mut acl = db.begin();
+        for i in 0..nodes {
+            let key = i.to_string();
+            let id = find_by_entity_id(&acl, &key, Some(ty)).unwrap()[0];
+            let allow = vec![if key == hidden { "other" } else { "reader" }.to_string()];
+            set_node_acl(
+                &mut acl,
+                id,
+                &NodeAcl {
+                    allow,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        acl.commit().unwrap();
+        for restricted in [false, true] {
+            let mut tx = QueryTransaction::begin(&db).unwrap();
+            if restricted {
+                let reader = ReadVisibility {
+                    principals: vec!["reader".into()],
+                    ..Default::default()
+                };
+                tx = tx.with_read_visibility(reader).unwrap();
+            }
+            for (hops, reach) in [
+                ("*", "*1.."),
+                ("*1..2", "*1..2"),
+                ("*..3", "*1..3"),
+                ("", "*1..1"),
+            ] {
+                for (l, r) in [("-", "->"), ("<-", "-"), ("-", "-")] {
+                    for (ty, props) in [("", ""), (":T", ""), (":T|U", " {p: 1}")] {
+                        let shown = "RETURN a.entity_id, b.entity_id, [n IN nodes(p) | n.entity_id] AS ns, \
+                                     [x IN relationships(p) | [type(x), x.p, startNode(x).entity_id]] AS xs";
+                        let every = sorted(
+                            &mut tx,
+                            &format!(
+                                "MATCH p = (a:N){l}[{ty}{reach}{props}]{r}(b:N) WHERE a <> b \
+                             WITH a, b, collect(p) AS ps, min(length(p)) AS least \
+                             UNWIND ps AS p WITH a, b, p, least WHERE length(p) = least {shown}"
+                            ),
+                        );
+                        let find = |f: &str| {
+                            format!(
+                                "MATCH (a:N), (b:N) WHERE a <> b \
+                             MATCH p = {f}((a){l}[{ty}{hops}{props}]{r}(b)) {shown}"
+                            )
+                        };
+                        let at = format!(
+                            "case {case} {edges:?} {hidden} {restricted} {l}{ty}{hops}{props}{r}"
+                        );
+                        assert_eq!(sorted(&mut tx, &find("allShortestPaths")), every, "{at}");
+                        let one = sorted(&mut tx, &find("shortestPath"));
+                        assert!(one.iter().all(|path| every.contains(path)), "{at}");
+                        let pairs = sorted(&mut tx, &format!(
+                            "MATCH (a:N){l}[{ty}{reach}{props}]{r}(b:N) WHERE a <> b RETURN DISTINCT a.entity_id, b.entity_id"));
+                        assert_eq!(one.len(), pairs.len(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Both ends have more relationships than a layer may walk before the other end is tried.
+#[test]
+fn a_shortest_path_between_two_hubs() {
+    let (_dir, db) = graph(&[], 4000);
+    let run = |q: &str| sorted(&mut QueryTransaction::begin(&db).unwrap(), q);
+    let link = "CREATE (h)-[:T {p: 0}]->(n)";
+    for (hub, range) in [("0", "10, 1999"), ("1", "1998, 3990")] {
+        let make = format!("MATCH (h:N {{entity_id: '{hub}'}}) UNWIND range({range}) AS i MATCH (n:N {{entity_id: toString(i)}}) {link}");
+        execute(&db, &make, &BTreeMap::new()).unwrap();
+    }
+    let ends = "MATCH (a:N {entity_id: '0'}), (b:N {entity_id: '1'}) MATCH p =";
+    let all = run(&format!(
+        "{ends} allShortestPaths((a)-[:T*]-(b)) RETURN [n IN nodes(p) | n.entity_id] AS ns"
+    ));
+    assert_eq!(
+        all,
+        run("UNWIND ['1998', '1999'] AS m RETURN ['0', m, '1'] AS ns")
+    );
+    let one = run(&format!(
+        "{ends} shortestPath((a)-[:T*]-(b)) RETURN length(p)"
+    ));
+    assert_eq!(one, run("RETURN 2 AS n"));
+    let short = run(&format!(
+        "{ends} shortestPath((a)-[:T*..1]-(b)) RETURN length(p)"
+    ));
+    assert!(short.is_empty());
+    // One end is a hub, the other a leaf of its own.
+    let far = "MATCH (a:N {entity_id: '20'}), (b:N {entity_id: '3000'})";
+    let far = run(&format!(
+        "{far} RETURN length(shortestPath((a)-[:T*]-(b))) AS n"
+    ));
+    assert_eq!(far, run("RETURN 4 AS n"));
+}

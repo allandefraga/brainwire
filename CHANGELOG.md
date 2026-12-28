@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`shortestPath` and `allShortestPaths` search from both ends**, the smaller side first, and stop
+  where they meet, instead of reading everything around the first node. Between several shortest
+  paths, `shortestPath` may return another one than before.
 - **"Who is within three hops" visits each node once.** `MATCH (a)-[:KNOWS*1..3]-(b)` followed by
   `DISTINCT b`, or by `min(length(path))` for each `b`, walked every way to every node. It now
   searches breadth first when nothing else reads the relationships, with the same answers. Without

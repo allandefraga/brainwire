@@ -163,13 +163,27 @@ pub(super) fn step(
     }
     let mut held = 0;
     let result = search(ctx, step, &row, from, to, &mut held)
-        .and_then(|reached| paths(ctx, &reached, from, to, &mut emit));
+        .and_then(|(ends, meet)| join(ctx, &ends, &meet, &mut emit));
     ctx.budget.release(held);
     result
 }
 
-/// Every node reached up to and including the layer of `to`, and how. A node keeps the
-/// relationships of its first layer only, so each way back from `to` is a shortest path.
+/// Every node reached from one end, layer by layer, and how. A node keeps the relationships of
+/// its first layer only, so each way back is a shortest one.
+struct End {
+    start: NodeId,
+    direction: Direction,
+    reached: HashMap<NodeId, Parents>,
+    frontier: Vec<NodeId>,
+}
+
+/// Relationships walked for a layer before the other end is tried instead.
+const PATIENCE: usize = 1024;
+
+/// Searches from both ends, a whole layer at a time and the smaller frontier first, until a
+/// layer meets what the other end reached: half the depth on each side reads far fewer nodes
+/// than all of it on one. The ends come back with the nodes they meet at: every shortest path
+/// goes through exactly one of them, as both layers are complete.
 fn search(
     ctx: &Context<'_, '_>,
     step: &ShortestStep,
@@ -177,60 +191,136 @@ fn search(
     from: NodeId,
     to: NodeId,
     held: &mut usize,
-) -> Result<HashMap<NodeId, Parents>, Flow> {
-    let mut reached: HashMap<NodeId, Parents> = HashMap::from([(from, vec![])]);
-    if step.no_matching_types {
-        return Ok(reached);
-    }
-    let mut frontier = vec![from];
+) -> Result<([End; 2], Vec<NodeId>), Flow> {
+    let end = |start, direction| End {
+        start,
+        direction,
+        reached: HashMap::from([(start, vec![])]),
+        frontier: vec![start],
+    };
+    let back = match step.direction {
+        Direction::Out => Direction::In,
+        Direction::In => Direction::Out,
+        Direction::Both => Direction::Both,
+    };
+    let mut ends = [end(from, step.direction), end(to, back)];
     let mut depth = 0u32;
-    while !frontier.is_empty()
-        && !reached.contains_key(&to)
+    let mut patience = PATIENCE;
+    while !step.no_matching_types
+        && ends.iter().all(|end| !end.frontier.is_empty())
         && step.max.is_none_or(|max| depth < max)
     {
-        let mut layer: HashMap<NodeId, Parents> = HashMap::new();
-        for node in std::mem::take(&mut frontier) {
-            let walked = adjacency(
-                ctx,
-                node,
-                None,
-                step.direction,
-                &step.types,
-                &mut |edge, cf| {
-                    ctx.budget.tick()?;
-                    let other = edge.other;
-                    let known = layer.contains_key(&other);
-                    if reached.contains_key(&other) || known && !step.all {
-                        return Ok(());
-                    }
-                    let rel = relationship(node, &edge, cf);
-                    if ctx.visibility.is_some() && !graph::visible(ctx, other)?
-                        || !rel_props_ok(ctx, &step.rel_props, &rel, row)?
-                    {
-                        return Ok(());
-                    }
-                    let bytes = PARENT_BYTES + if known { 0 } else { NODE_BYTES };
-                    ctx.budget.retain(bytes)?;
-                    *held += bytes;
-                    layer.entry(other).or_default().push((node, rel));
-                    if !known {
-                        frontier.push(other);
-                    }
-                    if other == to && !step.all {
-                        return Err(Flow::Stop);
-                    }
-                    Ok(())
-                },
-            );
-            match walked {
-                Err(Flow::Stop) => break,
-                walked => walked?,
+        let first = usize::from(ends[1].frontier.len() < ends[0].frontier.len());
+        // A frontier of one node can be a hub: the other end may get there in a few reads.
+        let mut grown = None;
+        for side in [first, 1 - first] {
+            grown = layer(ctx, step, row, &ends, side, patience, held)?.map(|new| (side, new));
+            if grown.is_some() {
+                break;
             }
         }
-        reached.extend(layer);
+        let Some((side, (new, frontier, meet))) = grown else {
+            patience = patience.saturating_mul(8);
+            continue;
+        };
+        ends[side].reached.extend(new);
+        ends[side].frontier = frontier;
         depth += 1;
+        if !meet.is_empty() {
+            return Ok((ends, meet));
+        }
     }
-    Ok(reached)
+    Ok((ends, vec![]))
+}
+
+/// The nodes one step further from an end, the same in order, and those the other end reached.
+type Layer = (HashMap<NodeId, Parents>, Vec<NodeId>, Vec<NodeId>);
+
+/// The next layer of `ends[side]`, or `None` when it takes more than `patience` relationships.
+fn layer(
+    ctx: &Context<'_, '_>,
+    step: &ShortestStep,
+    row: &[Val],
+    ends: &[End; 2],
+    side: usize,
+    patience: usize,
+    held: &mut usize,
+) -> Result<Option<Layer>, Flow> {
+    let (end, other_end) = (&ends[side], &ends[1 - side]);
+    let (mut new, mut frontier, mut meet) = (HashMap::<_, Parents>::new(), vec![], vec![]);
+    let (mut walked, before) = (0, *held);
+    for &node in &end.frontier {
+        let result = adjacency(
+            ctx,
+            node,
+            None,
+            end.direction,
+            &step.types,
+            &mut |edge, cf| {
+                ctx.budget.tick()?;
+                walked += 1;
+                if walked > patience {
+                    return Err(Flow::Stop);
+                }
+                let other = edge.other;
+                let known = new.contains_key(&other);
+                if end.reached.contains_key(&other) || known && !step.all {
+                    return Ok(());
+                }
+                let rel = relationship(node, &edge, cf);
+                if ctx.visibility.is_some() && !graph::visible(ctx, other)?
+                    || !rel_props_ok(ctx, &step.rel_props, &rel, row)?
+                {
+                    return Ok(());
+                }
+                let bytes = PARENT_BYTES + if known { 0 } else { NODE_BYTES };
+                ctx.budget.retain(bytes)?;
+                *held += bytes;
+                new.entry(other).or_default().push((node, rel));
+                if !known {
+                    frontier.push(other);
+                    if other_end.reached.contains_key(&other) {
+                        meet.push(other);
+                        if !step.all {
+                            return Err(Flow::Stop);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Err(Flow::Stop) if walked > patience => {
+                ctx.budget.release(*held - before);
+                *held = before;
+                return Ok(None);
+            }
+            Err(Flow::Stop) => break,
+            result => result?,
+        }
+    }
+    Ok(Some((new, frontier, meet)))
+}
+
+/// Each way from the first end to a meeting node with each way on to the second.
+fn join(
+    ctx: &Context<'_, '_>,
+    ends: &[End; 2],
+    meet: &[NodeId],
+    emit: &mut dyn FnMut(PathVal) -> Result<(), Flow>,
+) -> Result<(), Flow> {
+    let [a, b] = ends;
+    for &node in meet {
+        paths(ctx, &a.reached, a.start, node, &mut |head| {
+            paths(ctx, &b.reached, b.start, node, &mut |tail| {
+                let mut path = head.clone();
+                path.nodes.extend(tail.nodes.iter().rev().skip(1));
+                path.rels.extend(tail.rels.iter().rev());
+                emit(path)
+            })
+        })?;
+    }
+    Ok(())
 }
 
 /// Walks back from `to` to `from`, one path at a time, without recursion.
