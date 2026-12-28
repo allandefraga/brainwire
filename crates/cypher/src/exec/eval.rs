@@ -1212,6 +1212,13 @@ fn call(name: &str, args: &[Expr], row: &[Val], ctx: &Context<'_, '_>) -> Result
     Ok(result)
 }
 
+/// What `trim` takes off: the whitespace of Java, as other Cypher engines do. It leaves the
+/// no-break spaces, which a text has on purpose, and takes the four ASCII separators.
+fn blank(c: char) -> bool {
+    matches!(c, '\u{1c}'..='\u{1f}')
+        || c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+
 fn numeric_boolean_conversion(name: &str, value: Val) -> Result<Val, ExecError> {
     Ok(match name {
         "tointeger" | "tointegerornull" => match value {
@@ -1238,7 +1245,15 @@ fn numeric_boolean_conversion(name: &str, value: Val) -> Result<Val, ExecError> 
         "tofloat" | "tofloatornull" => match value {
             Val::Int(i) => Val::Float(i as f64),
             Val::Float(f) => Val::Float(f),
-            Val::Str(s) => s.trim().parse::<f64>().map(Val::Float).unwrap_or(Val::Null),
+            Val::Str(s) => {
+                let s = s.trim();
+                // Rust also reads `inf`, `nan` and any case of them, which are words here.
+                let spelled = matches!(s.trim_start_matches(['+', '-']), "NaN" | "Infinity");
+                (spelled || s.bytes().any(|b| b.is_ascii_digit()))
+                    .then(|| s.parse().ok())
+                    .flatten()
+                    .map_or(Val::Null, Val::Float)
+            }
             Val::Null => Val::Null,
             _ if name == "tofloatornull" => Val::Null,
             other => return Err(type_error("toFloat", &other)),
@@ -1479,9 +1494,9 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 return Ok(Val::Null);
             };
             let kept = match name {
-                "trim" => s.trim(),
-                "ltrim" => s.trim_start(),
-                _ => s.trim_end(),
+                "trim" => s.trim_matches(blank),
+                "ltrim" => s.trim_start_matches(blank),
+                _ => s.trim_end_matches(blank),
             };
             copy(kept, ctx)?
         }

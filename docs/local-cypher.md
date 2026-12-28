@@ -309,7 +309,8 @@ and invalid strings return `null`. `toBoolean` retains its stricter type errors.
 
 `toInteger` accepts finite float inputs in the signed 64-bit range. Decimal
 strings near the range boundaries retain more restrictive legacy parsing;
-exact decimal conversion is not supported.
+exact decimal conversion is not supported. Spaces around the number are ignored,
+where Neo4j returns null. `valueType` of a list is always `LIST<ANY> NOT NULL`.
 
 `round(value[, precision])` returns a float and propagates null from either
 argument. With omitted or zero precision, ties round toward positive infinity:
@@ -417,7 +418,8 @@ of durations.
 `percentileDisc` retains the selected numeric input, including large integers;
 its retained values count against the query budget, so large aggregates may be
 refused. With `DISTINCT`, numerically equal integer and float inputs share a key
-and the first representative is kept.
+and the first representative is kept. `stdev` and `stdevp` of no value are null,
+and of one value 0.
 
 **Conditional value.** `nullIf(a, b)` returns `null` when the two values are
 equal; otherwise it returns `a`. Comparisons that evaluate to unknown, such as

@@ -2017,14 +2017,19 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
                 Val::Float(items[low] + (items[high] - items[low]) * (position - low as f64))
             }
             func => {
-                let sample = func == "stdev";
-                if items.len() < usize::from(sample) + 1 {
-                    return Ok(Val::Float(0.0));
+                // Welford: a sum divided at the end rounds, and equal values got a deviation.
+                let (mut n, mut mean, mut squares) = (0.0, 0.0, 0.0);
+                for x in items {
+                    n += 1.0;
+                    let delta = x - mean;
+                    mean += delta / n;
+                    squares += delta * (x - mean);
                 }
-                let n = items.len() as f64;
-                let mean = items.iter().sum::<f64>() / n;
-                let squares = items.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
-                Val::Float((squares / if sample { n - 1.0 } else { n }).sqrt())
+                match n {
+                    0.0 => Val::Null,
+                    1.0 => Val::Float(0.0),
+                    _ => Val::Float((squares / if func == "stdev" { n - 1.0 } else { n }).sqrt()),
+                }
             }
         },
     })

@@ -396,7 +396,7 @@ pub(super) fn call(
                 return Ok(Val::Null);
             };
             let kept = match args.get(1) {
-                None => s.trim(),
+                None => s.trim_matches(super::blank),
                 Some(Val::Null) => return Ok(Val::Null),
                 Some(Val::Str(chars)) => {
                     // One by one: `collect` would make room for as many as the text is long.

@@ -6,7 +6,8 @@ implementation supports the Rust regex syntax subset, including common
 `(?i)`, `(?m)`, `(?s)` and extended-mode flags. It does not implement Java
 look-around or backreferences; invalid, unsupported and oversized patterns
 return a semantic client error and roll back staged writes. Unicode case
-folding and regex syntax can differ from the Java regex dialect.
+folding and regex syntax can differ from the Java regex dialect. `.` matches
+every character but `\n`; Java also leaves out `\r`, U+0085, U+2028 and U+2029.
 
 A pattern made of constants and parameters is checked before the first row is
 read, also inside `CASE`, subqueries, `string.matchRegEx` and
