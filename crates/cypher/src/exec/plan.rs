@@ -282,6 +282,9 @@ pub(super) struct Expand {
     /// Nothing reads what this last step binds, only how many there are: a row stands for all
     /// the matches from one node and holds their number in `to`'s slot.
     pub counted: bool,
+    /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
+    /// at its least distance, as for every way to it.
+    pub nearest: bool,
 }
 
 pub(super) struct ProjectPlan {
@@ -1172,6 +1175,7 @@ impl Planner<'_, '_, '_> {
         }
         self.presort(&mut ops);
         self.count_last_hop(&mut ops);
+        self.reach_once(&mut ops);
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
         let writes = ops.iter().any(Op::is_write);
         match place {
@@ -1257,6 +1261,86 @@ impl Planner<'_, '_, '_> {
             for spec in &mut agg.aggs {
                 spec.arg = Some(Expr::Var(self.slot_name(expand.to.slot)));
                 spec.partial = Some(Partial::Count);
+            }
+        }
+    }
+
+    /// `MATCH (a)-[*1..3]-(b) RETURN DISTINCT b`, and `min(length(path))` for each `b`: the ways
+    /// to a node grow with every hop, and one shortest way says as much. The rows left out
+    /// differ only in the relationships, so nothing else may read those, nor count the rows.
+    fn reach_once(&self, ops: &mut [Op]) {
+        if self.ctx.catalog.virtual_source.is_some() {
+            return;
+        }
+        for at in 1..ops.len() {
+            let (before, after) = ops.split_at_mut(at);
+            let (Some(Op::Match(matched)), Op::Project(projection)) =
+                (before.last_mut(), &after[0])
+            else {
+                continue;
+            };
+            let Some(last) = matched
+                .steps
+                .iter()
+                .rposition(|step| !matches!(step.kind, StepKind::Path { .. }))
+            else {
+                continue;
+            };
+            let StepKind::Expand(expand) = &matched.steps[last].kind else {
+                continue;
+            };
+            let mut ways = vec![expand.rel];
+            for step in &matched.steps {
+                if let StepKind::Path { slot, rels, .. } = &step.kind {
+                    if rels.contains(&expand.rel) {
+                        ways.push(*slot);
+                    }
+                }
+            }
+            let is_way = |name: &str| {
+                self.vars
+                    .slot(name)
+                    .is_some_and(|slot| ways.contains(&slot))
+            };
+            let reads = |e: &Expr| {
+                let mut names = BTreeSet::new();
+                free_vars(e, &mut names);
+                names.iter().any(|name| is_way(name))
+            };
+            let distance = |e: &Expr| match e {
+                Expr::Call { name, args, .. } if name == "length" || name == "size" => {
+                    matches!(args.as_slice(), [Expr::Var(way)] if is_way(way))
+                }
+                _ => false,
+            };
+            let once = |spec: &AggSpec| {
+                let least = spec.func == "min" && spec.arg.as_ref().is_some_and(distance);
+                spec.partial.is_none()
+                    && (least
+                        || (spec.distinct || matches!(spec.func.as_str(), "min" | "max"))
+                            && !spec.arg.as_ref().is_some_and(reads))
+            };
+            let repeats_ignored = match &projection.aggregate {
+                Some(agg) => agg.aggs.iter().all(once),
+                None => projection.distinct,
+            };
+            let read = projection.items.iter().map(|(e, _)| e);
+            let read = read.chain(projection.order.iter().map(|(e, _)| e));
+            let mut read = read.chain(&projection.where_);
+            let filters = matched.steps.iter().flat_map(|step| &step.filters);
+            if !expand.length.is_some_and(|(min, _)| min <= 1)
+                || matched.optional
+                || expand.rel_bound
+                || expand.to.bound
+                || expand.counted
+                || !repeats_ignored
+                || read.any(reads)
+                || filters.into_iter().any(reads)
+            {
+                continue;
+            }
+            if let StepKind::Expand(expand) = &mut matched.steps[last].kind {
+                expand.nearest = true;
             }
         }
     }
@@ -2232,6 +2316,7 @@ impl Planner<'_, '_, '_> {
                     reversed,
                     distinct_from: clause_rels.clone(),
                     counted: false,
+                    nearest: false,
                 }),
                 filters: vec![],
             });

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **"Who is within three hops" visits each node once.** `MATCH (a)-[:KNOWS*1..3]-(b)` followed by
+  `DISTINCT b`, or by `min(length(path))` for each `b`, walked every way to every node. It now
+  searches breadth first when nothing else reads the relationships, with the same answers. Without
+  `ORDER BY` the rows may come in another order.
 - **Release builds are optimized across the whole program** (thin LTO, one codegen unit): a smaller
   binary, and speed that no longer depends on how the compiler splits the code. They take longer.
 - **Multi-hop queries use more than one core.** A `MATCH` that runs once for each of many rows, as
