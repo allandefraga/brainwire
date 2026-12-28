@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Release builds are optimized across the whole program** (thin LTO, one codegen unit): a smaller
+  binary, and speed that no longer depends on how the compiler splits the code. They take longer.
 - **Multi-hop queries use more than one core.** A `MATCH` that runs once for each of many rows, as
   after `WITH DISTINCT friend`, is split between threads when it feeds an aggregate, a sorted page
   or the result; before, only the scan of a large label was. The order of the rows is the same.

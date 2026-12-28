@@ -26,6 +26,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# One unit per crate and thin LTO: with the default sixteen, how the compiler happened to split
+# the executor made one query twice as slow after an unrelated change.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
 # DuckDB 2.0's DuckLake extension (a release build) trips DuckDB's debug-only
 # "outstanding allocations" assertion when a database closes. The bundled build defines DEBUG
 # from the profile's `debug` setting: leave the bundled DuckDB a release (NDEBUG) build.
