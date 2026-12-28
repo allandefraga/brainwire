@@ -342,7 +342,8 @@ fn one_session_per_database_and_abort_frees_it() {
     let first = begin(&mut admin, "default", &["Person"], &[]).unwrap();
     let second = begin(&mut admin, "default", &["City"], &[]).unwrap_err();
     assert!(second.message.contains(&first), "{}", second.message);
-    // Another database is not in the way.
+    // Another database is not in the way, and lists only its own.
+    assert!(ok(&mut admin, "twin", "CALL db.bulk.status()", &[]).is_empty());
     let other = begin(&mut admin, "twin", &["City"], &[]).unwrap();
     ok(
         &mut admin,

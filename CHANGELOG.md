@@ -44,6 +44,7 @@
   a write was refused and its client had to send it again. The first statement of a transaction now
   gives its memory back, waits for room and runs again before it is answered, as reads already do.
   See [waiting for memory](docs/query-allocation-guards.md#waiting-for-memory).
+- `db.bulk.status()` lists the sessions of its own database, as documented, not of every one.
 - **A very long statement keeps to its limits.** Planning now stops at the statement's timeout, and a
   long chain of `UNWIND` is planned in time that grows with its length, not with its square. The
   rows a pattern of many hops holds while it runs count in `memory.query`, so one that does not fit

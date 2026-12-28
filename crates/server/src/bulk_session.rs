@@ -691,6 +691,7 @@ pub(crate) fn procedure(
             Ok(sessions
                 .map()
                 .values()
+                .filter(|s| s.database == graph)
                 .map(|s| {
                     vec![
                         PackValue::String(s.id.clone()),
