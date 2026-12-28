@@ -159,10 +159,9 @@ impl Turn {
             end: OnceLock::new(),
         })
     }
-    /// How long ago the RUN began.
-    fn ran(&self) -> Duration {
-        let began = self.began.load(Ordering::Relaxed);
-        Duration::from_nanos(self.pool.fair.now().saturating_sub(began))
+    /// How long before `now`, on the clock of [`Fair`], the RUN began.
+    fn ran(&self, now: u64) -> Duration {
+        Duration::from_nanos(now.saturating_sub(self.began.load(Ordering::Relaxed)))
     }
     /// Takes a heavy slot if one is free and nobody waits for it. Workers may race here.
     fn take_slot(&self) -> bool {
@@ -704,7 +703,7 @@ impl Reservation {
     /// way and could not start again: whatever it answered is not complete.
     pub(super) fn end_run(&self, ok: bool) -> Result<(), ExecError> {
         let turn = &self.turn;
-        let ran = turn.ran();
+        let ran = turn.ran(self.pool.fair.now());
         if ran < fair::LONG || !turn.reads.load(Ordering::Relaxed) {
             self.pool.fair.short_ran(ran);
         }
@@ -1404,7 +1403,11 @@ impl<'a> Budget<'a> {
             });
         }
         if let Some(reservation) = self.reservation.as_deref() {
-            self.grow(reservation, execution.saturating_add(self.aside.get()), 0)?;
+            // Several times for each row, and nearly always within what the query already has.
+            let wanted = execution.saturating_add(self.aside.get());
+            if wanted > reservation.bytes.load(Ordering::Relaxed) {
+                self.grow(reservation, wanted, 0)?;
+            }
         }
         self.used.set(used);
         self.peak.set(self.peak.get().max(attempted));
@@ -1421,6 +1424,8 @@ impl<'a> Budget<'a> {
     /// Pool growth with what is left of this RUN's patience. `holds` is what the query already
     /// has when `reservation` is a new lease of it.
     fn grow(&self, reservation: &Reservation, bytes: usize, holds: usize) -> Result<(), ExecError> {
+        #[cfg(test)]
+        tests::GROWS.set(tests::GROWS.get() + 1);
         let own = reservation.bytes.load(Ordering::Relaxed);
         if bytes > own {
             reservation.turn.grow(bytes - own)?;
@@ -1520,7 +1525,8 @@ impl<'a> Budget<'a> {
         free
     }
 
-    /// Deadline check for hot paths: reads the clock on every 32nd call.
+    /// Deadline check for hot paths: reads the clock on every 32nd call, once.
+    #[inline]
     pub fn tick(&self) -> Result<(), ExecError> {
         if self.cancelled() {
             return Err(ExecError::TimedOut);
@@ -1531,21 +1537,32 @@ impl<'a> Budget<'a> {
         let ticks = self.ticks.get().wrapping_add(1);
         self.ticks.set(ticks);
         if ticks % 32 == 1 {
-            self.check_deadline()?;
-            self.make_room();
+            return self.look_at_the_clock();
         }
         Ok(())
     }
+    #[inline(never)]
+    fn look_at_the_clock(&self) -> Result<(), ExecError> {
+        #[cfg(test)]
+        tests::LOOKS.set(tests::LOOKS.get() + 1);
+        let now = Instant::now();
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
+            return Err(ExecError::TimedOut);
+        }
+        self.make_room(now);
+        Ok(())
+    }
     /// A long read pays for the CPU time it used, and pauses while short statements need it.
-    fn make_room(&self) {
+    fn make_room(&self, now: Instant) {
         let Some(turn) = self.reservation.as_deref().map(|own| &own.turn) else {
             return;
         };
-        if !turn.reads.load(Ordering::Relaxed) || turn.ran() < fair::LONG {
+        let fair = &turn.pool.fair;
+        let now = fair.at(now);
+        if !turn.reads.load(Ordering::Relaxed) || turn.ran(now) < fair::LONG {
             return;
         }
-        let fair = &turn.pool.fair;
-        let (now, (at, before)) = (fair.now(), self.paid.get());
+        let (at, before) = self.paid.get();
         if now.saturating_sub(at) < fair::nanos(fair::SLICE) {
             return;
         }
@@ -1930,6 +1947,9 @@ mod tests {
 
     thread_local! {
         static ACCOUNTING_ALLOCATED: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Calls of [`Budget::grow`] and [`Budget::look_at_the_clock`].
+        pub(super) static GROWS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static LOOKS: Cell<usize> = const { Cell::new(0) };
     }
 
     struct AccountingAllocator;
@@ -2001,6 +2021,27 @@ mod tests {
         assert_eq!(ledger.reserved(), 50);
         drop(query);
         assert_eq!(ledger.reserved(), 0);
+    }
+    /// A scan charges several times for each node: a row that fits in what the query already has
+    /// must not go to the pool again, nor read the clock on every call.
+    #[test]
+    fn charges_within_what_the_query_has_stay_off_the_pool_and_the_clock() {
+        let own = Reservation::new(Arc::new(QueryMemoryPool::new(10_000)));
+        let limits = ExecutionLimits {
+            memory_bytes: 10_000,
+            timeout: Some(Duration::from_secs(3600)),
+        };
+        let budget = Budget::new(limits, Some(&own));
+        let gone = Arc::new(AtomicBool::new(false));
+        own.watch_client(Arc::clone(&gone));
+        for _ in 0..320 {
+            let _row = budget.scope();
+            budget.charge(100).unwrap();
+        }
+        assert_eq!((GROWS.get(), LOOKS.get()), (1, 10));
+        // Every call still sees at once that the client left.
+        gone.store(true, Ordering::Release);
+        assert!(matches!(budget.charge(100), Err(ExecError::TimedOut)));
     }
     #[test]
     fn ledger_installation_does_not_retroactively_charge_existing_lease() {

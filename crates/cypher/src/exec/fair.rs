@@ -42,7 +42,10 @@ impl Fair {
         }
     }
     pub fn now(&self) -> u64 {
-        nanos(self.epoch.elapsed())
+        self.at(Instant::now())
+    }
+    pub fn at(&self, instant: Instant) -> u64 {
+        nanos(instant.saturating_duration_since(self.epoch))
     }
     /// A statement that never became a long read ended.
     pub fn short_ran(&self, ran: Duration) {
