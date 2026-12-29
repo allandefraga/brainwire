@@ -23,6 +23,7 @@ mod catalog_list {
         "graph.degree",
         "graph.reachable",
         "graph.shortestPath",
+        "graph.distances",
         "graph.pagerank",
         "graph.wcc",
         "graph.scc",

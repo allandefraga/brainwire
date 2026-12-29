@@ -813,6 +813,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "CALL algo.louvain({weightAttribute: 'w'}) YIELD node, communityId, modularity RETURN node.entity_id, communityId, modularity",
         "CALL algo.nodeSimilarity({topK: 3}) YIELD node1, node2, similarity RETURN node1.entity_id, node2.entity_id, similarity",
         "CALL algo.triangleCount() YIELD node, triangles, coefficient RETURN node.entity_id, triangles, coefficient",
+        "CALL algo.triangleCount({directed: true}) YIELD node, coefficient RETURN node.entity_id, coefficient",
         "CALL algo.kCore() YIELD node, coreValue RETURN node.entity_id, coreValue",
         "CALL algo.closeness({wassermanFaust: true}) YIELD node, score, reachable RETURN node.entity_id, score, reachable",
         "CALL algo.fastRP({embeddingDimension: 8, randomSeed: 3}) YIELD node, embedding RETURN node.entity_id, embedding",
@@ -953,6 +954,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH (a {{entity_id:'n{a}'}}) CALL algo.BFS(a, 3, null) YIELD nodes, edges RETURN nodes, edges"),
         format!("MATCH (a {{entity_id:'n{a}'}}), (b {{entity_id:'n{b}'}}) CALL algo.maxFlow({{sourceNodes:[a], targetNodes:[b], relationshipTypes:['R'], capacityProperty:'w'}}) YIELD maxFlow RETURN maxFlow"),
         format!("MATCH (a {{entity_id:'n{a}'}}) CALL algo.SSpaths({{sourceNode:a, weightProp:'w', pathCount:0, maxLen:2}}) YIELD path, pathWeight RETURN path, pathWeight"),
+        format!("CALL graph.distances({{source: 'n{a}', sourceLabel: 'A', weightProperty: 'w'}}) YIELD node, distance RETURN node, distance"),
         format!("CALL graph.reachable({{source: 'n{a}', sourceLabel: 'A', maxDepth: 3}}) YIELD node, depth RETURN node, depth"),
         // Text, vectors and ranking.
         format!("CALL db.index.fulltext.queryNodes('words', '{w}') YIELD node, score RETURN node, score"),

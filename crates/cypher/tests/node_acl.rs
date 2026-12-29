@@ -380,6 +380,14 @@ fn every_csr_analytics_procedure_and_knowledge_rank_uses_only_visible_nodes_and_
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "semantic error: source node not found");
+        let error = restricted(
+            &db,
+            &format!(
+                "CALL graph.distances({{source:'{id}',sourceLabel:'Doc'}}) YIELD node RETURN node"
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "semantic error: source node not found");
         let error=restricted(&db,&format!("CALL graph.shortestPath({{source:'a',sourceLabel:'Doc',target:'{id}',targetLabel:'Doc'}}) YIELD node RETURN node")).unwrap_err();
         assert_eq!(error.to_string(), "semantic error: target node not found");
     }

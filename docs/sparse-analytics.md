@@ -16,8 +16,8 @@ RETURN node.entity_id, depth
 The source is identified by label and stable `entity_id`; both are required.
 The source appears at depth zero, and reachable nodes appear once at their
 minimum directed hop count, in stable NodeId order. Cycles terminate. This is
-an unweighted BFS over nonzero CSR entries, not weighted Dijkstra or a returned
-path. `weightProperty` is rejected. All selected relationships have unit weight.
+an unweighted BFS over nonzero CSR entries, not a returned path; for weights see
+[`graph.distances`](#weighted-shortest-distances). `weightProperty` is rejected. All selected relationships have unit weight.
 `maxDepth` defaults to 10 and accepts 1..1000. Unknown/missing sources are errors.
 
 The existing `maxNodes` and `maxRelationships` projection limits apply, and the
@@ -45,9 +45,32 @@ This returns the source, intermediate nodes and target in path order. Equal-hop
 ties use stable CSR neighbor order. Source equal to target returns one node;
 unreachable returns no rows; unknown endpoints are errors. The path is
 unweighted, rejects `weightProperty` and builds the full bounded projection.
-It is a Brainwire procedure, not weighted Dijkstra. Cypher's
+It is a Brainwire procedure, and does not use weights. Cypher's
 [`shortestPath()`](local-cypher.md) returns a path with its relationships and
 reads no projection.
+
+## Weighted shortest distances
+
+Experimental: the name and the options may change.
+
+```cypher
+CALL graph.distances({source:'a', sourceLabel:'Page', relationship:'LINK', weightProperty:'weight'})
+YIELD node, distance
+RETURN node.entity_id, distance
+```
+
+```mermaid
+flowchart LR
+  a -- 2 --> b -- 1 --> c
+  a -- 5 --> c
+  d((d))
+```
+
+The smallest sum of weights from the source to every node it reaches, following direction: above,
+`b` is at 2 and `c` at 3. `d` is not reached and has no row; the source is at 0. Rows come in
+stable NodeId order. Without `weightProperty` every relationship weighs 1. A relationship without
+the property also weighs 1; a negative or non-numeric weight is an error. Weights and sums are
+float64. It is Dijkstra's algorithm, in O((N + E) log N) time.
 
 ## Discover connected groups
 
@@ -165,7 +188,7 @@ LIMIT 10
 ```
 
 Calls accept zero arguments or one options map (including a `$parameter`);
-`graph.reachable` requires a map specifying `source` and `sourceLabel`;
+`graph.reachable` and `graph.distances` require a map specifying `source` and `sourceLabel`;
 `graph.shortestPath` additionally requires `target` and `targetLabel`.
 Explicit `YIELD` fields are required. Keywords ignore case;
 procedure names and option/field names use the casing shown here. A call is
@@ -179,6 +202,7 @@ analytics sees those staged changes and rollback still discards them.
 | `graph.project` | `nodeCount`, `relationshipCount`, `scannedRelationshipCount`, `nonZeroCount`, `csrBytes` | One summary row, including for an empty graph. |
 | `graph.degree` | `node`, `outDegree`, `inDegree` | One row per node in NodeId order; counts selected relationships, including parallel edges, self-loops and zero-weight edges. |
 | `graph.reachable` | `node`, `depth` | Each reachable node once in NodeId order, including source at depth zero; minimum unweighted directed hop depth. |
+| `graph.distances` | `node`, `distance` | Each reachable node once in NodeId order, with the smallest sum of weights from the source. |
 | `graph.shortestPath` | `node`, `depth` | Ordered nodes on one minimum-hop directed path; empty if unreachable. |
 | `graph.wcc` | `node`, `component`, `size` | One row per node; groups ignore direction, including isolates. |
 | `graph.scc` | `node`, `component`, `size` | One row per node; groups require mutual directed reachability, including isolates. |
@@ -194,11 +218,11 @@ reduce the projection size or bypass validation/limits.
 | Option | Procedures | Default | Accepted values |
 | --- | --- | --- | --- |
 | `relationship` | All | All types | Existing relationship type name. |
-| `maxNodes` | All | 100,000 | Integer 1–1,000,000. Counts all nodes, including isolated nodes. |
-| `maxRelationships` | All | 1,000,000 | Integer 1–10,000,000. Bounds all outgoing records scanned, before type filtering. |
-| `weightProperty` | project, pagerank | Unit weights | Nonempty property name on relationships. |
-| `source` | reachable, shortestPath | Required | Stable entity_id of the starting node. |
-| `sourceLabel` | reachable, shortestPath | Required | Existing node label of the starting node. |
+| `maxNodes` | All | 100,000 | Integer 1–10,000,000. Counts all nodes, including isolated nodes. |
+| `maxRelationships` | All | 1,000,000 | Integer 1–1,000,000,000. Bounds all outgoing records scanned, before type filtering. |
+| `weightProperty` | project, pagerank, distances | Unit weights | Nonempty property name on relationships. |
+| `source` | reachable, shortestPath, distances | Required | Stable entity_id of the starting node. |
+| `sourceLabel` | reachable, shortestPath, distances | Required | Existing node label of the starting node. |
 | `maxDepth` | reachable, shortestPath | 10 | Integer 1–1,000; source is returned at depth 0. |
 | `target` | shortestPath | Required | Stable entity_id of the ending node. |
 | `targetLabel` | shortestPath | Required | Existing node label of the ending node. |
@@ -223,7 +247,7 @@ PageRank normalizes outgoing weights per source. Nodes with no positive outgoing
 weight redistribute their rank uniformly to all nodes. Accumulation uses
 float64; topology weights use float32. `iterations` is the number actually run,
 and `residual` is the last L1 score change. With tolerance zero, `converged` is
-false because convergence checking was disabled. Damping 1 is accepted but
+false because convergence checking was disabled: `maxIterations` then is the exact number of rounds. Damping 1 is accepted but
 convergence is not guaranteed for every graph.
 
 ## Memory and durability boundaries
@@ -233,11 +257,14 @@ without materializing all node/relationship property values. The projection,
 CSR construction buffers and results still live in memory. Cardinality limits
 are guardrails, **not a hard process or query memory budget**.
 
-`csrBytes` measures allocated CSR vector capacities: row offsets, column indices
+`csrBytes` measures the memory allocated for the matrix: row offsets, column indices
 and float32 values. It excludes NodeId mapping, degree arrays, build buffers,
 algorithm buffers, result rows, allocator overhead and RocksDB. It is not RSS.
-On a 64-bit target, packed CSR with N nodes and E nonzero coordinates needs
-approximately `8 * (N + 1) + 12 * E` bytes. Building it has a higher peak.
+A matrix with N nodes and E nonzero coordinates needs approximately
+`12 * N + 8 * E` bytes, plus up to a quarter of unused room. It is built in place, without a
+second copy. The query budget is charged those bytes and 128 per node before they are
+allocated; `graph.scc` adds 4 per coordinate, and `graph.distances` keeps 12 per relationship
+instead of 8.
 
 This is single-process analytics. The embedded CLI needs exclusive database
 access; the Bolt server can run the same procedures against a selected named

@@ -1,8 +1,9 @@
 //! Read-only, transaction-local analytics and inspection procedures.
 use super::*;
-use brainwire_core::fulltext::Analyzer;
+use brainwire_core::{fulltext::Analyzer, sparse::SparseMatrixError};
 use brainwire_store::graph::{
-    sparse_projection_with_visibility_and_control, ProjectionError, ProjectionOptions,
+    sparse_projection_with_visibility_and_control, weighted_projection, ProjectionError,
+    ProjectionOptions,
 };
 mod algo;
 pub(super) use algo::KeptNet;
@@ -12,6 +13,20 @@ mod fulltext;
 mod knowledge;
 mod schema;
 mod vector;
+
+/// Ceilings of one loaded projection. What really bounds a call is the query memory budget,
+/// charged as the projection grows, and the deadline.
+const MAX_NODES: usize = 10_000_000;
+const MAX_RELATIONSHIPS: usize = 1_000_000_000;
+
+impl From<SparseMatrixError> for ExecError {
+    fn from(error: SparseMatrixError) -> Self {
+        match error {
+            SparseMatrixError::Interrupted => ExecError::TimedOut,
+            error => semantic(error.to_string()),
+        }
+    }
+}
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -89,6 +104,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "graph.degree" => Ok(&["node", "outDegree", "inDegree"]),
         "graph.wcc" | "graph.scc" => Ok(&["node", "component", "size"]),
         "graph.reachable" | "graph.shortestPath" => Ok(&["node", "depth"]),
+        "graph.distances" => Ok(&["node", "distance"]),
         "graph.pagerank" => Ok(&["node", "score", "iterations", "converged", "residual"]),
         "knowledge.rank" => Ok(&["node", "score", "contributions"]),
         fulltext::NAME => Ok(&["node", "score"]),
@@ -200,6 +216,9 @@ fn text(map: &BTreeMap<String, Value>, key: &str) -> Result<Option<String>, Exec
         _ => Err(semantic(format!("{key} must be a non-empty string"))),
     }
 }
+/// The procedures that start from one node.
+const FROM_SOURCE: [&str; 3] = ["graph.reachable", "graph.shortestPath", "graph.distances"];
+
 fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, ExecError> {
     if args.len() > 1 {
         return Err(semantic(
@@ -215,10 +234,11 @@ fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, 
     };
     for key in map.keys() {
         let common = ["relationship", "maxNodes", "maxRelationships"];
-        let weighted =
-            ["graph.project", "graph.pagerank"].contains(&name) && key == "weightProperty";
-        let reachable = ["graph.reachable", "graph.shortestPath"].contains(&name)
-            && ["source", "sourceLabel", "maxDepth"].contains(&key.as_str());
+        let weighted = ["graph.project", "graph.pagerank", "graph.distances"].contains(&name)
+            && key == "weightProperty";
+        let reachable = (FROM_SOURCE.contains(&name)
+            && ["source", "sourceLabel"].contains(&key.as_str()))
+            || (["graph.reachable", "graph.shortestPath"].contains(&name) && key == "maxDepth");
         let pagerank = name == "graph.pagerank"
             && ["maxIterations", "dampingFactor", "tolerance"].contains(&key.as_str());
         let target =
@@ -243,7 +263,7 @@ fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, 
     if tolerance < 0.0 {
         return Err(semantic("tolerance must be non-negative"));
     }
-    let source = if ["graph.reachable", "graph.shortestPath"].contains(&name) {
+    let source = if FROM_SOURCE.contains(&name) {
         let id = text(&map, "source")?.ok_or_else(|| semantic("source is required"))?;
         let label =
             text(&map, "sourceLabel")?.ok_or_else(|| semantic("sourceLabel is required"))?;
@@ -269,8 +289,8 @@ fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, 
         projection: ProjectionOptions {
             relationship_type,
             weight_property: text(&map, "weightProperty")?,
-            max_nodes: integer(&map, "maxNodes", 100_000, 1_000_000)?,
-            max_relationships: integer(&map, "maxRelationships", 1_000_000, 10_000_000)?,
+            max_nodes: integer(&map, "maxNodes", 100_000, MAX_NODES)?,
+            max_relationships: integer(&map, "maxRelationships", 1_000_000, MAX_RELATIONSHIPS)?,
             max_bytes: ctx.budget.remaining(),
         },
         iterations: integer(&map, "maxIterations", 100, 1000)?,
@@ -1098,23 +1118,27 @@ pub(super) fn run(
         return fulltext::run(args, ctx, bind);
     }
     let opts = options(name, args, ctx)?;
-    // Preserve the exact execution/pool error across the store callback boundary.
-    let mut budget_error = None;
-    let projected = sparse_projection_with_visibility_and_control(
-        ctx.txn,
-        &opts.projection,
-        ctx.visibility,
-        |bytes| {
-            ctx.budget.charge(bytes).map_err(|error| {
-                budget_error = Some(error);
-                ProjectionError::Interrupted
-            })
-        },
-    );
-    if let Some(error) = budget_error {
-        return Err(error);
+    if name == "graph.distances" {
+        let (nodes, rows) = projected(ctx, |control| {
+            weighted_projection(ctx.txn, &opts.projection, ctx.visibility, control)
+        })?;
+        let source = projected_node(ctx, &nodes, opts.source.as_ref(), "source")?;
+        let far = rows.distances(source, &mut |bytes| ctx.budget.charge(bytes))?;
+        return nodes
+            .iter()
+            .zip(far)
+            .filter(|(_, distance)| distance.is_finite())
+            .map(|(node, distance)| bind(vec![Binding::Node(*node), value(Value::Float(distance))]))
+            .collect();
     }
-    let projection = projected.map_err(projection_error)?;
+    let projection = projected(ctx, |control| {
+        sparse_projection_with_visibility_and_control(
+            ctx.txn,
+            &opts.projection,
+            ctx.visibility,
+            control,
+        )
+    })?;
     match name {
         "graph.project" => Ok(vec![bind(vec![
             int(projection.nodes.len()),
@@ -1136,33 +1160,19 @@ pub(super) fn run(
             })
             .collect(),
         "graph.wcc" | "graph.scc" => {
-            let bytes = projection
-                .nodes
-                .len()
-                .checked_mul(128)
-                .and_then(|bytes| {
-                    projection
-                        .matrix
-                        .non_zero_count()
-                        .checked_mul(16)
-                        .and_then(|edges| bytes.checked_add(edges))
-                })
-                .ok_or(ExecError::MemoryLimit {
-                    limit: ctx.budget.remaining(),
-                    attempted: usize::MAX,
-                })?;
+            // Both factors count what is in memory already. Only the strong ones turn it round.
+            let turned = match name {
+                "graph.scc" => projection.matrix.non_zero_count() * 4,
+                _ => 0,
+            };
             // Covers component/DFS/transpose buffers before core allocation, excluding CSR.
-            ctx.budget.charge(bytes)?;
+            ctx.budget.charge(projection.nodes.len() * 128 + turned)?;
             let interrupted = || ctx.budget.check_deadline().is_err();
             let result = if name == "graph.wcc" {
                 projection.matrix.weak_components_with_check(interrupted)
             } else {
                 projection.matrix.strong_components_with_check(interrupted)
-            }
-            .map_err(|error| match error {
-                brainwire_core::sparse::SparseMatrixError::Interrupted => ExecError::TimedOut,
-                error => semantic(error.to_string()),
-            })?;
+            }?;
             result
                 .components
                 .iter()
@@ -1177,30 +1187,10 @@ pub(super) fn run(
                 .collect()
         }
         "graph.reachable" | "graph.shortestPath" => {
-            let (entity_id, label) = opts.source.as_ref().expect("validated source");
-            let ty = ctx.catalog.node_type(label).expect("validated label");
-            let ids = brainwire_store::graph::find_by_entity_id(ctx.txn, entity_id, Some(ty.id))?;
-            let node = ids
-                .first()
-                .ok_or_else(|| semantic("source node not found"))?;
-            let source = projection
-                .nodes
-                .binary_search(node)
-                .map_err(|_| semantic("source node not found"))?;
-            if let Some((entity_id, label)) = &opts.target {
-                let ty = ctx
-                    .catalog
-                    .node_type(label)
-                    .expect("validated target label");
+            let source = projected_node(ctx, &projection.nodes, opts.source.as_ref(), "source")?;
+            if opts.target.is_some() {
                 let target =
-                    brainwire_store::graph::find_by_entity_id(ctx.txn, entity_id, Some(ty.id))?
-                        .first()
-                        .copied()
-                        .ok_or_else(|| semantic("target node not found"))?;
-                let target = projection
-                    .nodes
-                    .binary_search(&target)
-                    .map_err(|_| semantic("target node not found"))?;
+                    projected_node(ctx, &projection.nodes, opts.target.as_ref(), "target")?;
                 let path = projection
                     .matrix
                     .shortest_path(source, target, opts.max_depth)
@@ -1228,10 +1218,12 @@ pub(super) fn run(
                 .collect()
         }
         "graph.pagerank" => {
-            let result = projection
-                .matrix
-                .pagerank_until(opts.iterations, opts.damping, opts.tolerance)
-                .map_err(|e| semantic(e.to_string()))?;
+            let result = projection.matrix.pagerank_with_check(
+                opts.iterations,
+                opts.damping,
+                opts.tolerance,
+                || ctx.budget.check_deadline().is_err(),
+            )?;
             let mut scores: Vec<_> = projection.nodes.into_iter().zip(result.scores).collect();
             scores.sort_by(|(a, sa), (b, sb)| sb.total_cmp(sa).then(a.cmp(b)));
             scores
@@ -1249,6 +1241,42 @@ pub(super) fn run(
         }
         _ => unreachable!("validated procedure"),
     }
+}
+
+/// Runs a projection of the store, whose growth is charged to the query.
+fn projected<T>(
+    ctx: &Context<'_, '_>,
+    project: impl FnOnce(
+        &mut dyn FnMut(usize) -> Result<(), ProjectionError>,
+    ) -> Result<T, ProjectionError>,
+) -> Result<T, ExecError> {
+    // Preserve the exact execution/pool error across the store callback boundary.
+    let mut budget_error = None;
+    let result = project(&mut |bytes| {
+        ctx.budget.charge(bytes).map_err(|error| {
+            budget_error = Some(error);
+            ProjectionError::Interrupted
+        })
+    });
+    match budget_error {
+        Some(error) => Err(error),
+        None => result.map_err(projection_error),
+    }
+}
+
+/// Where the node an option names is among `nodes`. One the reader may not see is not found.
+fn projected_node(
+    ctx: &Context<'_, '_>,
+    nodes: &[brainwire_core::ids::NodeId],
+    named: Option<&(String, String)>,
+    what: &str,
+) -> Result<usize, ExecError> {
+    let (entity_id, label) = named.expect("validated node");
+    let ty = ctx.catalog.node_type(label).expect("validated label");
+    brainwire_store::graph::find_by_entity_id(ctx.txn, entity_id, Some(ty.id))?
+        .first()
+        .and_then(|id| nodes.binary_search(id).ok())
+        .ok_or_else(|| semantic(format!("{what} node not found")))
 }
 
 /// Catalog changes made while the server runs (see `brainwire_store::catalog`).

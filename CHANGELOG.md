@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Graph algorithms need far less memory.** `algo.*` keep 4 to 12 bytes per relationship instead of 150 or more, and
+  `graph.*` 8, with the same results, so graphs of tens of millions of relationships fit in a small
+  server. `graph.*` accept up to 10 million nodes and 1 billion relationships when asked. New and
+  experimental: `graph.distances` (weighted shortest distances) and `directed: true` in
+  `algo.triangleCount`. See [Memory](docs/graph-algorithms.md#memory).
 - **`CYPHER strict=true` before a query, experimental,** refuses what openCypher refuses and Brainwire otherwise
   answers, such as a mistyped variable in a pattern condition. Off by default. See
   [Strict openCypher](docs/local-cypher.md#strict-opencypher).

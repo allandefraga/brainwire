@@ -16,7 +16,9 @@ use brainwire_core::keys::{get_bytes, get_u16, get_u64, put_bytes, put_u16, put_
 use brainwire_core::schema::{
     Catalog, Column, EdgeType, GraphMapping, NodeType, RelationshipIndexState,
 };
-use brainwire_core::sparse::{SparseMatrix, SparseMatrixError};
+use brainwire_core::sparse::{
+    Rows, SparseMatrix, SparseMatrixBuilder, SparseMatrixError, Weighted,
+};
 use brainwire_core::temporal::Temporal;
 use brainwire_core::value::Value;
 
@@ -181,193 +183,295 @@ pub fn sparse_projection_with_control(
     sparse_projection_with_visibility_and_control(txn, options, None, control)
 }
 
-/// Filter private node ACLs before creating CSR indices or computing degrees. A restricted
-/// reader's limits, bytes included, count what it sees: a hidden node or relationship charged to
+/// What one projection may hold, and who is told before it grows.
+struct Meter<'a> {
+    control: &'a mut dyn FnMut(usize) -> Result<(), ProjectionError>,
+    held: usize,
+    limit: usize,
+}
+impl Meter<'_> {
+    fn reserve(&mut self, bytes: usize) -> Result<(), ProjectionError> {
+        (self.control)(bytes)?;
+        self.held = self.held.saturating_add(bytes);
+        if self.held > self.limit {
+            return Err(ProjectionError::MemoryLimit {
+                limit: self.limit,
+                attempted: self.held,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The scan behind every projection: the visible nodes in id order, then each visible
+/// relationship between two of them, in key order, as `(row, column, weight)`.
+///
+/// Private node ACLs are filtered before anything is built from them. A restricted reader's
+/// limits, bytes included, count what it sees: a hidden node or relationship charged to
 /// them would tell how many there are (M4). The deadline bounds the scan.
+struct Scan<'a, 'db> {
+    txn: &'a Txn<'db>,
+    options: &'a ProjectionOptions,
+    visibility: Option<&'a Arc<ReadVisibility>>,
+    catalog: Option<Catalog>,
+    nodes: Vec<NodeId>,
+}
+
+impl<'a, 'db> Scan<'a, 'db> {
+    fn nodes(
+        txn: &'a Txn<'db>,
+        options: &'a ProjectionOptions,
+        visibility: Option<&'a Arc<ReadVisibility>>,
+        meter: &mut Meter<'_>,
+    ) -> Result<Self, ProjectionError> {
+        if let Some(policy) = visibility {
+            policy
+                .validate()
+                .map_err(|e| ProjectionError::Invalid(e.to_string()))?;
+        }
+        meter.reserve(0)?;
+        if options.max_nodes == 0 || options.max_relationships == 0 {
+            return Err(ProjectionError::Invalid("limits must be positive".into()));
+        }
+        let catalog: Option<Catalog> = txn
+            .get(Cf::Meta, CATALOG_KEY)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(catalog_error))
+            .transpose()?;
+        if options.relationship_type.is_some_and(|id| {
+            catalog
+                .as_ref()
+                .is_none_or(|c| !c.edge_types.iter().any(|t| t.id == id))
+        }) {
+            return Err(ProjectionError::Invalid("unknown relationship type".into()));
+        }
+        let mut nodes = Vec::new();
+        let mut judge = match (visibility, &catalog) {
+            (Some(policy), Some(catalog)) => Some(NodeJudge::new(txn, catalog, policy)?),
+            _ => None,
+        };
+        txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, _| {
+            meter.reserve(0)?;
+            let id = node_id_value(key)?;
+            if visibility.is_some() {
+                let judged = judge.as_mut().map(|judge| judge.visible(id, |_| Ok(())));
+                if !judged.unwrap_or(Ok::<_, ProjectionError>(false))? {
+                    return Ok(());
+                }
+            }
+            // The id, the degrees, the row, and what the algorithms hold per node.
+            meter.reserve(128)?;
+            if nodes.len() == options.max_nodes {
+                return Err(ProjectionError::Limit {
+                    resource: "maxNodes",
+                    limit: options.max_nodes,
+                });
+            }
+            nodes.push(id);
+            Ok(())
+        })?;
+        drop(judge);
+        Ok(Self {
+            txn,
+            options,
+            visibility,
+            catalog,
+            nodes,
+        })
+    }
+
+    /// Returns how many relationships were scanned, visible or not.
+    fn relationships(
+        &self,
+        meter: &mut Meter<'_>,
+        mut each: impl FnMut(usize, usize, f64, &mut Meter<'_>) -> Result<(), ProjectionError>,
+    ) -> Result<usize, ProjectionError> {
+        let Self {
+            txn,
+            options,
+            visibility,
+            catalog,
+            nodes,
+        } = self;
+        let visibility = *visibility;
+        let (mut scanned, mut selected, mut widest) = (0, 0, 0);
+        let mut last: Option<(NodeId, Option<usize>)> = None;
+        txn.visit_prefix::<ProjectionError>(Cf::Out, &[], |key, value| {
+            meter.reserve(0)?;
+            if visibility.is_none() && scanned == options.max_relationships {
+                return Err(ProjectionError::Limit {
+                    resource: "maxRelationships",
+                    limit: options.max_relationships,
+                });
+            }
+            scanned += 1;
+            if key.len() != 26 {
+                return Err(StoreError::Corrupt("edge key length".into()).into());
+            }
+            let (source, edge_type, target, _) = decode_edge_key(key)?;
+            if options
+                .relationship_type
+                .is_some_and(|expected| expected != edge_type)
+            {
+                return Ok(());
+            }
+            let row = match last {
+                Some((known, row)) if known == source => row,
+                _ => nodes.binary_search(&source).ok(),
+            };
+            last = Some((source, row));
+            let col = nodes.binary_search(&target).ok();
+            let (Some(row), Some(col)) = (row, col) else {
+                // An end a restricted reader does not have may only be hidden from it.
+                return match visibility {
+                    Some(_) => Ok(()),
+                    None => Err(ProjectionError::MissingNode),
+                };
+            };
+            if let Some(policy) = visibility.filter(|p| p.tables_engaged()) {
+                let record = decode_row(value).map_err(StoreError::from)?;
+                if !edge_row_readable(catalog.as_ref(), edge_type, &record, policy) {
+                    return Ok(());
+                }
+            }
+            let weight = if let Some(name) = &options.weight_property {
+                let edge_schema = catalog
+                    .as_ref()
+                    .and_then(|c| c.edge_types.iter().find(|ty| ty.id == edge_type))
+                    .ok_or_else(|| StoreError::Corrupt("edge type absent from catalog".into()))?;
+                let estimate = estimate_row_allocation(value)
+                    .map_err(StoreError::from)?
+                    .checked_add(value.len())
+                    .ok_or_else(|| StoreError::Corrupt("edge allocation estimate overflow".into()))?;
+                // One is decoded at a time.
+                if estimate > widest {
+                    meter.reserve(estimate - widest)?;
+                    widest = estimate;
+                }
+                let record = decode_row(value).map_err(StoreError::from)?;
+                let stored = |name: &str| {
+                    edge_schema
+                        .columns
+                        .iter()
+                        .find(|c| c.name == name)
+                        .and_then(|c| record.columns.get(&c.id))
+                        .or_else(|| record.extra.get(name))
+                };
+                // A hidden weight is a missing one.
+                let hidden = match visibility {
+                    None => false,
+                    Some(policy) => property_hidden::<_, ProjectionError>(
+                        policy,
+                        name,
+                        || Ok(edge_tables(catalog.as_ref(), edge_type, &record)),
+                        |writer| Ok(stored(writer).cloned()),
+                    )?,
+                };
+                let property = stored(name).filter(|_| !hidden);
+                let number = match property {
+                    None => 1.0,
+                    Some(Value::Int(v)) => *v as f64,
+                    Some(Value::Float(v)) => *v,
+                    _ => {
+                        return Err(ProjectionError::Invalid(format!(
+                            "weight property {name} must be numeric"
+                        )))
+                    }
+                };
+                let weight = number as f32;
+                if !number.is_finite()
+                    || number < 0.0
+                    || !weight.is_finite()
+                    || (number > 0.0 && weight == 0.0)
+                {
+                    return Err(ProjectionError::Invalid(format!(
+                        "weight property {name} must be finite, non-negative and representable as f32"
+                    )));
+                }
+                number
+            } else {
+                1.0
+            };
+            // A restricted reader's limit counts the relationships it sees.
+            if visibility.is_some() && selected == options.max_relationships {
+                return Err(ProjectionError::Limit {
+                    resource: "maxRelationships",
+                    limit: options.max_relationships,
+                });
+            }
+            selected += 1;
+            each(row, col, weight, meter)
+        })?;
+        meter.reserve(0)?;
+        Ok(scanned)
+    }
+}
+
+/// [`sparse_projection_with_control`] of what `visibility` lets its reader see.
 pub fn sparse_projection_with_visibility_and_control(
     txn: &Txn<'_>,
     options: &ProjectionOptions,
     visibility: Option<&Arc<ReadVisibility>>,
     mut control: impl FnMut(usize) -> Result<(), ProjectionError>,
 ) -> Result<SparseGraphProjection, ProjectionError> {
-    if let Some(policy) = visibility {
-        policy
-            .validate()
-            .map_err(|e| ProjectionError::Invalid(e.to_string()))?;
-    }
-    control(0)?;
-    if options.max_nodes == 0 || options.max_relationships == 0 {
-        return Err(ProjectionError::Invalid("limits must be positive".into()));
-    }
-    let catalog: Option<Catalog> = txn
-        .get(Cf::Meta, CATALOG_KEY)?
-        .map(|bytes| serde_json::from_slice(&bytes).map_err(catalog_error))
-        .transpose()?;
-    if options.relationship_type.is_some_and(|id| {
-        catalog
-            .as_ref()
-            .is_none_or(|c| !c.edge_types.iter().any(|t| t.id == id))
-    }) {
-        return Err(ProjectionError::Invalid("unknown relationship type".into()));
-    }
-    let mut estimated_bytes = 0usize;
-    let mut reserve =
-        |bytes: usize, control: &mut dyn FnMut(usize) -> Result<(), ProjectionError>| {
-            control(bytes)?;
-            estimated_bytes = estimated_bytes.saturating_add(bytes);
-            if estimated_bytes > options.max_bytes {
-                Err(ProjectionError::MemoryLimit {
-                    limit: options.max_bytes,
-                    attempted: estimated_bytes,
-                })
-            } else {
-                Ok(())
-            }
-        };
-    let mut nodes = Vec::new();
-    let mut judge = match (visibility, &catalog) {
-        (Some(policy), Some(catalog)) => Some(NodeJudge::new(txn, catalog, policy)?),
-        _ => None,
+    let mut meter = Meter {
+        control: &mut control,
+        held: 0,
+        limit: options.max_bytes,
     };
-    let mut scanned_nodes = 0;
-    txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, _| {
-        control(0)?;
-        let id = node_id_value(key)?;
-        if visibility.is_some() {
-            let judged = judge.as_mut().map(|judge| judge.visible(id, |_| Ok(())));
-            if !judged.unwrap_or(Ok::<_, ProjectionError>(false))? {
-                return Ok(());
-            }
-        }
-        reserve(128, &mut control)?;
-        if scanned_nodes == options.max_nodes {
-            return Err(ProjectionError::Limit {
-                resource: "maxNodes",
-                limit: options.max_nodes,
-            });
-        }
-        scanned_nodes += 1;
-        nodes.push(id);
-        Ok(())
-    })?;
-    let mut out_degrees = vec![0; nodes.len()];
-    let mut in_degrees = vec![0; nodes.len()];
-    let mut entries = Vec::new();
-    let mut scanned = 0;
+    let scan = Scan::nodes(txn, options, visibility, &mut meter)?;
+    let n = scan.nodes.len();
+    let (mut out_degrees, mut in_degrees) = (vec![0; n], vec![0; n]);
     let mut selected = 0;
-    txn.visit_prefix::<ProjectionError>(Cf::Out, &[], |key, value| {
-        control(0)?;
-        if visibility.is_none() && scanned == options.max_relationships {
-            return Err(ProjectionError::Limit {
-                resource: "maxRelationships",
-                limit: options.max_relationships,
-            });
-        }
-        scanned += 1;
-        if key.len() != 26 {
-            return Err(StoreError::Corrupt("edge key length".into()).into());
-        }
-        let (source, edge_type, target, _) = decode_edge_key(key)?;
-        if options
-            .relationship_type
-            .is_some_and(|expected| expected != edge_type)
-        {
-            return Ok(());
-        }
-        let row = nodes.binary_search(&source).ok();
-        let col = nodes.binary_search(&target).ok();
-        let (Some(row), Some(col)) = (row, col) else {
-            // An end a restricted reader does not have may only be hidden from it.
-            return match visibility {
-                Some(_) => Ok(()),
-                None => Err(ProjectionError::MissingNode),
-            };
-        };
-        if let Some(policy) = visibility.filter(|p| p.tables_engaged()) {
-            let record = decode_row(value).map_err(StoreError::from)?;
-            if !edge_row_readable(catalog.as_ref(), edge_type, &record, policy) {
-                return Ok(());
-            }
-        }
-        let weight = if let Some(name) = &options.weight_property {
-            let edge_schema = catalog
-                .as_ref()
-                .and_then(|c| c.edge_types.iter().find(|ty| ty.id == edge_type))
-                .ok_or_else(|| StoreError::Corrupt("edge type absent from catalog".into()))?;
-            let estimate = estimate_row_allocation(value)
-                .map_err(StoreError::from)?
-                .checked_add(value.len())
-                .ok_or_else(|| StoreError::Corrupt("edge allocation estimate overflow".into()))?;
-            reserve(estimate, &mut control)?;
-            let record = decode_row(value).map_err(StoreError::from)?;
-            let stored = |name: &str| {
-                edge_schema
-                    .columns
-                    .iter()
-                    .find(|c| c.name == name)
-                    .and_then(|c| record.columns.get(&c.id))
-                    .or_else(|| record.extra.get(name))
-            };
-            // A hidden weight is a missing one.
-            let hidden = match visibility {
-                None => false,
-                Some(policy) => property_hidden::<_, ProjectionError>(
-                    policy,
-                    name,
-                    || Ok(edge_tables(catalog.as_ref(), edge_type, &record)),
-                    |writer| Ok(stored(writer).cloned()),
-                )?,
-            };
-            let property = stored(name).filter(|_| !hidden);
-            let number = match property {
-                None => 1.0,
-                Some(Value::Int(v)) => *v as f64,
-                Some(Value::Float(v)) => *v,
-                _ => {
-                    return Err(ProjectionError::Invalid(format!(
-                        "weight property {name} must be numeric"
-                    )))
-                }
-            };
-            let weight = number as f32;
-            if !number.is_finite()
-                || number < 0.0
-                || !weight.is_finite()
-                || (number > 0.0 && weight == 0.0)
-            {
-                return Err(ProjectionError::Invalid(format!(
-                    "weight property {name} must be finite, non-negative and representable as f32"
-                )));
-            }
-            weight
-        } else {
-            1.0
-        };
-        // A restricted reader's limit counts the relationships it sees.
-        if visibility.is_some() && selected == options.max_relationships {
-            return Err(ProjectionError::Limit {
-                resource: "maxRelationships",
-                limit: options.max_relationships,
-            });
-        }
+    // The rows are part of what was reserved per node.
+    let mut matrix = SparseMatrixBuilder::new(n, n, &mut |_| Ok::<_, ProjectionError>(()))?;
+    let scanned = scan.relationships(&mut meter, |row, col, weight, meter| {
         selected += 1;
         out_degrees[row] += 1;
         in_degrees[col] += 1;
-        reserve(128, &mut control)?;
-        entries.push((row, col, weight));
-        Ok(())
+        matrix.add(row, col, weight as f32, &mut |bytes| meter.reserve(bytes))
     })?;
-    control(0)?;
-    let matrix = SparseMatrix::from_entries(nodes.len(), nodes.len(), entries)?;
-    control(0)?;
+    let matrix = matrix.finish(&mut |bytes| meter.reserve(bytes))?;
+    meter.reserve(0)?;
     Ok(SparseGraphProjection {
         matrix,
-        nodes,
+        nodes: scan.nodes,
         relationship_count: selected,
         scanned_relationship_count: scanned,
         out_degrees,
         in_degrees,
     })
+}
+
+/// The nodes of a projection and every relationship of its own, parallel ones and those of
+/// weight zero included, with its weight in full: what a weighted shortest path needs.
+pub fn weighted_projection(
+    txn: &Txn<'_>,
+    options: &ProjectionOptions,
+    visibility: Option<&Arc<ReadVisibility>>,
+    mut control: impl FnMut(usize) -> Result<(), ProjectionError>,
+) -> Result<(Vec<NodeId>, Rows<Weighted>), ProjectionError> {
+    let mut meter = Meter {
+        control: &mut control,
+        held: 0,
+        limit: options.max_bytes,
+    };
+    let scan = Scan::nodes(txn, options, visibility, &mut meter)?;
+    let n = scan.nodes.len();
+    let mut rows = Rows::with_rows(n, &mut |_| Ok::<_, ProjectionError>(()))?;
+    let end = |rows: &mut Rows<Weighted>, below: usize| {
+        while rows.len() < below {
+            let keep = rows.open_row().len();
+            rows.end_row(keep);
+        }
+    };
+    scan.relationships(&mut meter, |row, col, weight, meter| {
+        end(&mut rows, row);
+        rows.push(Weighted::new(col as u32, weight), &mut |bytes| {
+            meter.reserve(bytes)
+        })
+    })?;
+    end(&mut rows, n);
+    Ok((scan.nodes, rows))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

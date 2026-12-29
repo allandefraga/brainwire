@@ -16,27 +16,34 @@ fn positive(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, E
 /// Above this a sum of squares over a big graph would no longer be a finite number.
 const MAX_WEIGHT: f64 = 1e100;
 
-/// The weight of every relationship: 1, or the property, from 0 to [`MAX_WEIGHT`].
+/// The weight of every relationship, from 0 to [`MAX_WEIGHT`]; none without a property, when
+/// each weighs 1. A property needs [`Shape::Edges`] ([`weighing`]).
 fn weights(
     ctx: &Context<'_, '_>,
     net: &Net,
     property: Option<&str>,
-) -> Result<Vec<f64>, ExecError> {
-    ctx.budget.charge(net.edges.len() * 8)?;
+) -> Result<Option<Vec<f64>>, ExecError> {
     let Some(property) = property else {
-        return Ok(vec![1.0; net.edges.len()]);
+        return Ok(None);
     };
-    net.edges
-        .iter()
-        .map(|e| {
-            ctx.budget.tick()?;
-            match rel_weight(ctx, &e.rel, property)? {
-                w if w < 0.0 => Err(semantic("weights must be non-negative")),
-                w if w > MAX_WEIGHT => Err(semantic("weights must be at most 1e100")),
-                w => Ok(w),
-            }
-        })
-        .collect()
+    ctx.budget.charge(net.edges.len() * 8)?;
+    let mut weights = Vec::with_capacity(net.edges.len());
+    for e in &net.edges {
+        ctx.budget.tick()?;
+        weights.push(match rel_weight(ctx, &e.rel, property)? {
+            w if w < 0.0 => return Err(semantic("weights must be non-negative")),
+            w if w > MAX_WEIGHT => return Err(semantic("weights must be at most 1e100")),
+            w => w,
+        });
+    }
+    Ok(Some(weights))
+}
+/// The shape for [`weights`].
+fn weighing(property: Option<&str>) -> Shape {
+    match property {
+        Some(_) => Shape::Edges,
+        None => Shape::Out,
+    }
 }
 
 /// An undirected weighted graph: parallel relationships merged by summing, self loops kept
@@ -49,14 +56,16 @@ struct Und {
 }
 
 impl Und {
+    /// `count` relationships, held at 56 bytes each while it is built.
     fn new(
         n: usize,
+        count: usize,
         pairs: impl Iterator<Item = (u32, u32, f64)>,
         mut own: Vec<f64>,
         tick: Tick<'_>,
     ) -> Result<Und, ExecError> {
         own.resize(n, 0.0);
-        let mut both = Vec::new();
+        let mut both = Vec::with_capacity(2 * count);
         for (a, b, w) in pairs {
             tick()?;
             if a == b {
@@ -67,7 +76,9 @@ impl Und {
             }
         }
         both.sort_unstable_by_key(|e| (e.0, e.1));
-        let (mut off, mut adj, mut w) = (vec![0; n + 1], Vec::new(), Vec::new());
+        let mut off = vec![0; n + 1];
+        let mut adj = Vec::with_capacity(both.len());
+        let mut w = Vec::with_capacity(both.len());
         for (a, b, x) in both {
             tick()?;
             if off[a as usize + 1] > 0 && adj.last() == Some(&b) && off[a as usize + 1] == adj.len()
@@ -216,21 +227,20 @@ fn louvain(g: Und, levels: usize, passes: usize, tick: Tick<'_>) -> Result<Vec<u
                 }
             }
         }
-        g = Und::new(k, pairs.into_iter(), own, tick)?;
+        g = Und::new(k, pairs.len(), pairs.into_iter(), own, tick)?;
     }
     Ok(member)
 }
 
 /// The undirected graph of the projection, with `weight` on each relationship.
-fn undirected(ctx: &Context<'_, '_>, net: &Net, weight: &[f64]) -> Result<Und, ExecError> {
+fn undirected(ctx: &Context<'_, '_>, net: &Net, weight: Option<&[f64]>) -> Result<Und, ExecError> {
     let n = net.ids.len();
-    ctx.budget.charge(net.edges.len() * 72 + n * 56)?;
+    ctx.budget.charge(net.count * 72 + n * 56)?;
     let pairs = net
-        .edges
-        .iter()
-        .zip(weight)
-        .map(|(e, w)| (e.from as u32, e.to as u32, *w));
-    Und::new(n, pairs, Vec::new(), &mut || ctx.budget.tick())
+        .pairs()
+        .enumerate()
+        .map(|(i, (from, to))| (from, to, weight.map_or(1.0, |w| w[i])));
+    Und::new(n, net.count, pairs, Vec::new(), &mut || ctx.budget.tick())
 }
 
 pub(super) fn louvain_call(
@@ -252,15 +262,20 @@ pub(super) fn louvain_call(
     let levels = positive(&map, "maxLevels", 10, 100)?;
     let passes = positive(&map, "maxIterations", 10, 1000)?;
     let weight = text(&map, "weightAttribute")?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.louvain", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.louvain",
+        &map,
+        selection(ctx, &map)?,
+        weighing(weight.as_deref()),
+    )?;
     let w = weights(ctx, &net, weight.as_deref())?;
-    let g = undirected(ctx, &net, &w)?;
+    let g = undirected(ctx, &net, w.as_deref())?;
     let n = net.ids.len();
     ctx.budget.charge(n * 40)?;
     let community = louvain(g, levels, passes, &mut || ctx.budget.tick())?;
     // Rebuilt, not kept from the search, so the number is the one of the answer returned.
-    let g = undirected(ctx, &net, &w)?;
+    let g = undirected(ctx, &net, w.as_deref())?;
     let q = modularity(&g, &community);
     let mut first = vec![usize::MAX; n];
     for (i, c) in community.iter().enumerate() {
@@ -274,40 +289,6 @@ pub(super) fn louvain_call(
             bind(vec![Val::Node(*id), Val::Int(rep), Val::Float(q)])
         })
         .collect()
-}
-
-/// Distinct `(from, to)` pairs of the projection, as a compressed list of targets per node.
-/// Self loops stay: a node can be its own neighbour. Returns the offsets and the targets.
-fn successors(
-    ctx: &Context<'_, '_>,
-    net: &Net,
-    reverse: bool,
-) -> Result<(Vec<usize>, Vec<u32>), ExecError> {
-    let n = net.ids.len();
-    ctx.budget.charge(net.edges.len() * 16 + n * 8)?;
-    let mut pairs: Vec<(u32, u32)> = net
-        .edges
-        .iter()
-        .map(|e| {
-            let (a, b) = (e.from as u32, e.to as u32);
-            if reverse {
-                (b, a)
-            } else {
-                (a, b)
-            }
-        })
-        .collect();
-    ctx.budget.check_deadline()?;
-    pairs.sort_unstable();
-    pairs.dedup();
-    let mut off = vec![0usize; n + 1];
-    for (a, _) in &pairs {
-        off[*a as usize + 1] += 1;
-    }
-    for i in 0..n {
-        off[i + 1] += off[i];
-    }
-    Ok((off, pairs.into_iter().map(|p| p.1).collect()))
 }
 
 pub(super) fn similarity_call(
@@ -332,15 +313,20 @@ pub(super) fn similarity_call(
     if !(0.0..=1.0).contains(&cutoff) {
         return Err(semantic("similarityCutoff must be between 0 and 1"));
     }
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.nodeSimilarity", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.nodeSimilarity",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Distinct,
+    )?;
     let n = net.ids.len();
-    let (out_off, out) = successors(ctx, &net, false)?;
-    let (in_off, inn) = successors(ctx, &net, true)?;
+    let out = &net.out;
+    let inn = out.transposed(n, &mut |bytes| ctx.budget.charge(bytes))?;
     // One counter per node, reused for every start node: the memory is linear, never n squared.
     // The two lists grow by doubling, up to every node when all share one neighbour.
     ctx.budget.charge(n * 60 + 1024)?;
-    let degree = |v: usize| out_off[v + 1] - out_off[v];
+    let degree = |v: usize| out.row(v).len();
     let (mut shared, mut touched) = (vec![0u32; n], Vec::<u32>::new());
     let mut best: Vec<(f64, u32)> = Vec::new();
     let mut rows = Vec::new();
@@ -350,9 +336,9 @@ pub(super) fn similarity_call(
             continue;
         }
         touched.clear();
-        for &w in &out[out_off[u]..out_off[u + 1]] {
+        for &w in out.row(u) {
             ctx.budget.tick()?;
-            for &v in &inn[in_off[w as usize]..in_off[w as usize + 1]] {
+            for &v in inn.row(w as usize) {
                 ctx.budget.tick()?;
                 if v as usize != u && degree(v as usize) >= degree_cutoff {
                     if shared[v as usize] == 0 {
@@ -384,6 +370,87 @@ pub(super) fn similarity_call(
     Ok(rows)
 }
 
+/// The other nodes joined to `v` in either direction, each once. `seen` starts filled with
+/// `u32::MAX`, and again whenever a node is asked for a second time.
+fn around<'n>(net: &'n Net, v: usize, seen: &'n mut [u32]) -> impl Iterator<Item = usize> + 'n {
+    let both = net.out.row(v).iter().chain(net.inn.row(v));
+    both.map(|&w| w as usize)
+        .filter(move |&w| w != v && std::mem::replace(&mut seen[w], v as u32) != v as u32)
+}
+
+/// The triangles each node is in and, if `DIRECTED`, the relationships between its neighbours,
+/// which are 1 or 2 for a pair, one for each direction.
+fn triangles<const DIRECTED: bool>(
+    ctx: &Context<'_, '_>,
+    net: &Net,
+    degree: &[u32],
+    found: &mut [u64],
+    joined: &mut [u64],
+) -> Result<(), ExecError> {
+    let n = net.ids.len();
+    // Each triangle is found once, from its lowest node in (degree, id) order, which keeps the
+    // work near the number of relationships times the square root of it. An entry is a later
+    // node, shifted, and in the lowest two bits the directions that join it: 1 out, 2 in.
+    let before = |a: usize, b: usize| (degree[a], a) < (degree[b], b);
+    let control = &mut |bytes| ctx.budget.charge(bytes);
+    let mut ahead = Rows::<u32>::with_rows(n, control)?;
+    for v in 0..n {
+        ctx.budget.tick()?;
+        for (list, way) in [(&net.out, 1), (&net.inn, 2)] {
+            for &w in list.row(v) {
+                if w as usize != v && before(v, w as usize) {
+                    ahead.push(w << 2 | way, control)?;
+                }
+            }
+        }
+        let open = ahead.open_row();
+        open.sort_unstable();
+        let mut kept = 0;
+        for i in 0..open.len() {
+            if kept > 0 && open[kept - 1] >> 2 == open[i] >> 2 {
+                open[kept - 1] |= open[i];
+            } else {
+                open[kept] = open[i];
+                kept += 1;
+            }
+        }
+        ahead.end_row(kept);
+    }
+    ctx.budget.charge(n)?;
+    let mut mark = vec![0u8; n];
+    let ways = |bits: u32| u64::from(bits.count_ones());
+    for u in 0..n {
+        ctx.budget.tick()?;
+        for &e in ahead.row(u) {
+            mark[(e >> 2) as usize] = (e & 3) as u8;
+        }
+        for &e in ahead.row(u) {
+            ctx.budget.tick()?;
+            let v = (e >> 2) as usize;
+            let mut here = 0;
+            for &f in ahead.row(v) {
+                let w = (f >> 2) as usize;
+                let bits = mark[w];
+                if bits != 0 {
+                    here += 1;
+                    found[w] += 1;
+                    if DIRECTED {
+                        joined[u] += ways(f & 3);
+                        joined[v] += ways(bits.into());
+                        joined[w] += ways(e & 3);
+                    }
+                }
+            }
+            found[u] += here;
+            found[v] += here;
+        }
+        for &e in ahead.row(u) {
+            mark[(e >> 2) as usize] = 0;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn triangles_call(
     ctx: &Context<'_, '_>,
     args: &[Val],
@@ -392,49 +459,50 @@ pub(super) fn triangles_call(
     let map = config(
         "algo.triangleCount",
         args,
-        &["nodeLabels", "relationshipTypes"],
+        &["nodeLabels", "relationshipTypes", "directed"],
     )?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.triangleCount", &map, labels, types)?;
+    let directed = match map.get("directed") {
+        None | Some(Val::Null) => false,
+        Some(Val::Bool(b)) => *b,
+        Some(_) => return Err(semantic("directed must be a boolean")),
+    };
+    let net = load(
+        ctx,
+        "algo.triangleCount",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Both,
+    )?;
     let n = net.ids.len();
-    let ones = weights(ctx, &net, None)?;
-    let g = undirected(ctx, &net, &ones)?;
-    drop(ones);
-    ctx.budget.charge(n * 48 + g.adj.len() * 4)?;
-    let degree = |v: usize| g.off[v + 1] - g.off[v];
-    // Each triangle is found once, from its lowest node in (degree, id) order, which keeps the
-    // work near the number of relationships times the square root of it.
-    let before = |a: usize, b: usize| (degree(a), a) < (degree(b), b);
-    let (mut start, mut ahead) = (vec![0usize; n + 1], Vec::<u32>::new());
-    for v in 0..n {
-        ctx.budget.tick()?;
-        ahead.extend(g.adj[g.row(v)].iter().filter(|&&w| before(v, w as usize)));
-        start[v + 1] = ahead.len();
-    }
-    let (mut mark, mut found) = (vec![usize::MAX; n], vec![0u64; n]);
-    for u in 0..n {
-        ctx.budget.tick()?;
-        for &v in &ahead[start[u]..start[u + 1]] {
-            mark[v as usize] = u;
-        }
-        for &v in &ahead[start[u]..start[u + 1]] {
+    ctx.budget.charge(n * if directed { 20 } else { 12 })?;
+    let mut found = vec![0u64; n];
+    let mut joined = vec![0u64; if directed { n } else { 0 }];
+    let mut degree = vec![0u32; n];
+    {
+        let _work = ctx.budget.scope();
+        ctx.budget.charge(n * 4)?;
+        let mut seen = vec![u32::MAX; n];
+        for (v, degree) in degree.iter_mut().enumerate() {
             ctx.budget.tick()?;
-            for &w in &ahead[start[v as usize]..start[v as usize + 1]] {
-                if mark[w as usize] == u {
-                    found[u] += 1;
-                    found[v as usize] += 1;
-                    found[w as usize] += 1;
-                }
-            }
+            *degree = around(&net, v, &mut seen).count() as u32;
         }
+        drop(seen);
+        let count = if directed {
+            triangles::<true>
+        } else {
+            triangles::<false>
+        };
+        count(ctx, &net, &degree, &mut found, &mut joined)?;
     }
     net.ids
         .iter()
         .enumerate()
         .map(|(i, id)| {
-            let d = degree(i) as f64;
+            let d = f64::from(degree[i]);
             let coefficient = if d < 2.0 {
                 0.0
+            } else if directed {
+                joined[i] as f64 / (d * (d - 1.0))
             } else {
                 2.0 * found[i] as f64 / (d * (d - 1.0))
             };
@@ -453,42 +521,45 @@ pub(super) fn k_core_call(
     bind: Bind<'_>,
 ) -> Result<Vec<Bindings>, ExecError> {
     let map = config("algo.kCore", args, &["nodeLabels", "relationshipTypes"])?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.kCore", &map, labels, types)?;
+    let net = load(ctx, "algo.kCore", &map, selection(ctx, &map)?, Shape::Both)?;
     let n = net.ids.len();
-    let ones = weights(ctx, &net, None)?;
-    let g = undirected(ctx, &net, &ones)?;
-    drop(ones);
-    ctx.budget.charge(n * 32)?;
+    ctx.budget.charge(n * 24 + 64)?;
+    let mut seen = vec![u32::MAX; n];
+    let mut degree = vec![0u32; n];
+    for (v, degree) in degree.iter_mut().enumerate() {
+        ctx.budget.tick()?;
+        *degree = around(&net, v, &mut seen).count() as u32;
+    }
+    seen.fill(u32::MAX);
     // Batagelj and Zaversnik: nodes sorted by remaining degree in buckets, the lowest one
     // removed first and its neighbours moved one bucket down.
-    let mut degree: Vec<usize> = (0..n).map(|v| g.off[v + 1] - g.off[v]).collect();
-    let top = degree.iter().copied().max().unwrap_or(0);
-    let mut bin = vec![0usize; top + 2];
+    let top = degree.iter().copied().max().unwrap_or(0) as usize;
+    let mut bin = vec![0u32; top + 2];
     for &d in &degree {
-        bin[d + 1] += 1;
+        bin[d as usize + 1] += 1;
     }
     for d in 0..=top {
         bin[d + 1] += bin[d];
     }
-    let (mut order, mut at) = (vec![0usize; n], vec![0usize; n]);
+    let (mut order, mut at) = (vec![0u32; n], vec![0u32; n]);
     let mut fill = bin.clone();
     for v in 0..n {
-        at[v] = fill[degree[v]];
-        order[at[v]] = v;
-        fill[degree[v]] += 1;
+        let place = &mut fill[degree[v] as usize];
+        at[v] = *place;
+        order[*place as usize] = v as u32;
+        *place += 1;
     }
+    drop(fill);
     for i in 0..n {
         ctx.budget.tick()?;
-        let v = order[i];
-        for e in g.row(v) {
-            let w = g.adj[e] as usize;
+        let v = order[i] as usize;
+        for w in around(&net, v, &mut seen) {
             if degree[w] > degree[v] {
-                let first = bin[degree[w]];
-                let (x, y) = (order[first], w);
-                order.swap(first, at[w]);
-                (at[x], at[y]) = (at[y], at[x]);
-                bin[degree[w]] += 1;
+                let first = bin[degree[w] as usize];
+                let x = order[first as usize] as usize;
+                order.swap(first as usize, at[w] as usize);
+                (at[x], at[w]) = (at[w], at[x]);
+                bin[degree[w] as usize] += 1;
                 degree[w] -= 1;
             }
         }
@@ -496,7 +567,7 @@ pub(super) fn k_core_call(
     net.ids
         .iter()
         .zip(degree)
-        .map(|(id, core)| bind(vec![Val::Node(*id), Val::Int(core as i64)]))
+        .map(|(id, core)| bind(vec![Val::Node(*id), Val::Int(core.into())]))
         .collect()
 }
 
@@ -515,11 +586,16 @@ pub(super) fn closeness_call(
         Some(Val::Bool(b)) => *b,
         Some(_) => return Err(semantic("wassermanFaust must be a boolean")),
     };
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.closeness", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.closeness",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Out,
+    )?;
     let n = net.ids.len();
     // Exact: one search per node, as for the harmonic centrality.
-    if n.saturating_mul(n + net.edges.len()) > 400_000_000 {
+    if n.saturating_mul(n + net.count) > 400_000_000 {
         return Err(semantic(format!(
             "algo.closeness: {n} nodes is too many for the exact computation; restrict it with nodeLabels/relationshipTypes"
         )));
@@ -604,12 +680,9 @@ pub(super) fn fast_rp_call(
         Some(Val::Int(n)) => *n as u64,
         Some(_) => return Err(semantic("randomSeed must be an integer")),
     };
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.fastRP", &map, labels, types)?;
+    let net = load(ctx, "algo.fastRP", &map, selection(ctx, &map)?, Shape::Out)?;
     let n = net.ids.len();
-    let ones = weights(ctx, &net, None)?;
-    let g = undirected(ctx, &net, &ones)?;
-    drop(ones);
+    let g = undirected(ctx, &net, None)?;
     // Three n x dim tables of floats, and the lists the rows are made of.
     let cells = n.saturating_mul(dim);
     ctx.budget
@@ -692,8 +765,13 @@ pub(super) fn eigenvector_call(
         return Err(semantic("tolerance must not be negative"));
     }
     let weight = text(&map, "weightAttribute")?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.eigenvectorCentrality", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.eigenvectorCentrality",
+        &map,
+        selection(ctx, &map)?,
+        weighing(weight.as_deref()),
+    )?;
     let w = weights(ctx, &net, weight.as_deref())?;
     let n = net.ids.len();
     ctx.budget.charge(n * 16)?;
@@ -707,9 +785,9 @@ pub(super) fn eigenvector_call(
     for _ in 0..rounds {
         ctx.budget.tick()?;
         y.copy_from_slice(&x);
-        for (e, w) in net.edges.iter().zip(&w) {
+        for (i, (from, to)) in net.pairs().enumerate() {
             ctx.budget.tick()?;
-            y[e.to] += w * x[e.from];
+            y[to as usize] += w.as_ref().map_or(1.0, |w| w[i]) * x[from as usize];
         }
         let norm = y.iter().map(|v| v * v).sum::<f64>().sqrt();
         y.iter_mut().for_each(|v| *v /= norm);

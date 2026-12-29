@@ -439,7 +439,7 @@ the catalog calls `db.createLabel` and `db.createRelationshipType`
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
-`graph.reachable`, `graph.shortestPath`, `knowledge.rank`,
+`graph.reachable`, `graph.shortestPath`, `graph.distances`, `knowledge.rank`,
 [`db.context.query`](context-query.md) and the
 [FalkorDB-named calls](#falkordb-procedure-names). See
 [sparse analytics](sparse-analytics.md) and
@@ -582,7 +582,7 @@ number of relationships; `maxCost` bounds the sum of `costProp`.
 query memory budget as they load, with the deadline checked: a graph that does not fit is
 refused with a message, and the server keeps running. `maxNodes` and `maxRelationships` in the
 config map (both are Brainwire additions) set a lower ceiling than the built-in 10 million nodes
-and 100 million relationships. Restrict with `nodeLabels` and `relationshipTypes` to use less.
+and 1 billion relationships. Restrict with `nodeLabels` and `relationshipTypes` to use less.
 BFS and the path searches load only what they reach. After a `MATCH`, whole-graph
 calls load the graph once while the labels, types and limits stay the same and the memory
 budget has room to keep it, but the algorithm still runs for each row: call them first or once.

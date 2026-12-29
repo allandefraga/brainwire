@@ -114,6 +114,13 @@ fn the_budget_covers_what_algorithms_allocate() {
     // Every node shares the neighbour 0: each is similar to all the others.
     let hub = "MATCH (a:P), (b:P {entity_id: '0'}) CREATE (a)-[:HUB {w: 1}]->(b)";
     execute(&db, hub, &BTreeMap::new()).unwrap();
+    // What the first call of a thread sets up for the ones after it is not part of any.
+    execute(
+        &db,
+        "CALL algo.WCC() YIELD node RETURN count(node)",
+        &BTreeMap::new(),
+    )
+    .unwrap();
     let mut short = vec![];
     for call in [
         "algo.WCC() YIELD node, componentId",

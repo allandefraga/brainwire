@@ -469,8 +469,8 @@ impl QueryAccess {
                 Clause::Call { name, .. } => match name.as_str() {
                     "db.schema" | "db.indexes" | "db.showIndexes" | "db.commitState"
                     | "db.counts" | "graph.project" | "graph.degree" | "graph.reachable"
-                    | "graph.shortestPath" | "graph.pagerank" | "graph.wcc" | "graph.scc"
-                    | "knowledge.rank" => {}
+                    | "graph.shortestPath" | "graph.distances" | "graph.pagerank" | "graph.wcc"
+                    | "graph.scc" | "knowledge.rank" => {}
                     "db.index.fulltext.queryNodes" | "db.index.fulltext.listAvailableAnalyzers" => {
                     }
                     // Refused with a hint by `procedures::fields`.

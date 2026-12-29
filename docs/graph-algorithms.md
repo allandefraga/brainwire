@@ -40,7 +40,7 @@ order and ties keep the first candidate.
 `communityId` is the id of the lowest-id node of the group; `modularity` is the same on every row,
 recomputed from scratch for the answer returned. It is never below the modularity of leaving
 every node alone. Finding the best partition is NP-hard: this is the usual greedy search, not a
-proof of the best one. Limit: the graph is held in memory; the query budget is charged about 250 bytes per
+proof of the best one. Limit: the graph is held in memory; the query budget is charged up to about 200 bytes per
 relationship and 300 per node.
 
 ## Node similarity
@@ -91,9 +91,13 @@ flowchart LR
 `triangles` is how many triangles the node is in; `coefficient` is the share of its neighbours'
 pairs that are themselves connected: `triangles / (d * (d - 1) / 2)` for `d` neighbours, 0 when
 `d < 2` (above, `c` has 3 neighbours and 1 triangle: 1/3). Direction, self loops and parallel
-relationships are ignored. Options: `nodeLabels`, `relationshipTypes`. Each triangle is found
+relationships are ignored. Options: `nodeLabels`, `relationshipTypes`, `directed`. Each triangle is found
 once, from its node of lowest degree, so the time is about the relationships times the square
 root of the relationships. Memory is linear.
+
+`directed: true` (experimental, default false) makes `coefficient` the relationships from one
+neighbour to another divided by `d * (d - 1)`, so a pair joined in both directions counts twice and
+one joined in a single direction once. `triangles` stays the same.
 
 ## K-core decomposition
 
@@ -208,6 +212,22 @@ the part with the largest eigenvalue and the others tend to 0.
 
 Parallel relationships add up and a self loop counts for its node. It does not report whether it
 converged: use a larger `maxIterations` and a smaller `tolerance` and compare. Memory is linear.
+
+## Memory
+
+An algorithm keeps only what it needs of the graph, in lists of 32-bit places. The query budget is
+charged for these before they are allocated:
+
+| Kept | Bytes per relationship | Algorithms |
+| --- | --- | --- |
+| where each node leads | 4 | `WCC`, `pageRank`, `closeness`, `HarmonicCentrality` |
+| the same in both directions | 8 | `labelPropagation`, `betweenness`, `kCore`, `nodeSimilarity` |
+| both directions, and each pair of neighbours once | 12 | `triangleCount` |
+| the relationships themselves | 96 or more | `MSF`, `maxFlow`, and `louvain` or `eigenvectorCentrality` with a weight |
+
+`louvain` and `fastRP` also build a weighted copy, 72 bytes per relationship. Lists may have up to a
+quarter of unused room. Each node adds 40 to 110 bytes, and each row returned costs memory too:
+aggregate or `LIMIT` when you do not need every node.
 
 ## Timings
 
