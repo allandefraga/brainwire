@@ -219,6 +219,22 @@ class Lake(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "needs a key"):
             lake.to_table(self.g, "RETURN 1 AS id", self.con, "k", mode="merge")
 
+    def test_the_first_merge_checks_its_keys_too(self):
+        for ids, why in (("[1, null]", "NULL"), ("[2, 2]", "more than once")):
+            with self.assertRaisesRegex(ValueError, why):
+                lake.to_table(self.g, f"UNWIND {ids} AS id RETURN id", self.con, "first", mode="merge", key="id")
+        self.assertEqual(self.rows("SELECT count(*) FROM information_schema.tables WHERE table_name = 'first'"), [(0,)])
+
+    def test_nothing_is_dropped_in_silence(self):
+        for value in ("{a: i, b: CASE i WHEN 1 THEN 1 END}", "[{a: [{b: 1}]}]"):
+            self.assertEqual(self.arrow(f"UNWIND [1, 2] AS i RETURN {value} AS m", batch_rows=1).read_all().num_rows, 2)
+        for one, two in (("{a: 1}", "{a: 1, b: 2}"), ("[{a: {b: 1}}]", "[{a: {c: 1}}]")):
+            with self.assertRaisesRegex(ValueError, "map key"):
+                self.arrow(f"UNWIND [{one}, {two}] AS m RETURN m", batch_rows=1).read_all()
+        for time in ("datetime('2026-01-01T00:00:00.000000001Z')", "duration({nanoseconds: 1})"):
+            with self.assertRaisesRegex(ValueError, "nanoseconds"):
+                self.arrow(f"RETURN {time} AS t")
+
     def test_failure_midway_leaves_the_old_table(self):
         for target, name in (("keep", "keep"), (("lake", "main", "keep"), "lake.main.keep")):
             lake.to_table(self.g, "RETURN 1 AS id", self.con, target)

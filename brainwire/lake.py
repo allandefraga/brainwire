@@ -33,6 +33,9 @@ def _py(v):
     if isinstance(v, (Node, Relationship, Path)):
         raise ValueError("a node, relationship or path cannot be a column: "
                          "return its properties, e.g. RETURN n.name AS name")
+    if isinstance(v, (DateTime, Time, Duration)) and (
+            v.nanoseconds if isinstance(v, Duration) else v.nanosecond) % 1000:
+        raise ValueError("a time has nanoseconds, which would be lost: return toString() of it")
     if isinstance(v, (Date, DateTime, Time)):
         return v.to_native()
     if isinstance(v, Duration):
@@ -40,6 +43,18 @@ def _py(v):
             raise ValueError("a duration with months has no fixed length: return days or seconds")
         return timedelta(days=v.days, seconds=v.seconds, microseconds=v.nanoseconds // 1000)
     return v  # Arrow reports what it cannot take
+
+
+def _loses(v, kind):
+    """A key of map ``v`` that the Arrow type ``kind`` has no place for: Arrow would drop it."""
+    from pyarrow import types
+    if types.is_struct(kind) and isinstance(v, dict):
+        places = {f.name: f.type for f in kind}
+        return next((lost for k, x in v.items()
+                     if (lost := _loses(x, places[k]) if k in places else k) is not None), None)
+    if isinstance(v, list) and types.is_nested(kind) and hasattr(kind, "value_type"):
+        return next((lost for x in v if (lost := _loses(x, kind.value_type)) is not None), None)
+    return None
 
 
 def _rows(client, query, parameters):
@@ -88,6 +103,8 @@ def _reader(client, query, parameters, batch_rows, schema, fallback=None):
             arrays = []
             for field, col in zip(schema, cols):
                 try:
+                    if pa.types.is_nested(field.type) and (lost := _loses(col, pa.list_(field.type))):
+                        raise pa.ArrowInvalid(f"the map key {lost!r} is not in the type")
                     arrays.append(pa.array(col, type=field.type))
                 except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
                     raise ValueError(
@@ -209,15 +226,15 @@ def to_table(client, query, connection, table, *, mode="replace", key=None, dele
         raise ValueError(f"key columns {missing} are not in the result")
     with _registered(connection, reader) as src, _transaction(connection):
         run = connection.execute
-        if existing is None or mode == "replace":
+        if mode == "merge":
+            _merge(connection, full, src, cols, keys, delete_missing, existing is None)
+        elif existing is None or mode == "replace":
             run(f"CREATE OR REPLACE TABLE {full} AS SELECT * FROM {src}")
-        elif mode == "append":
-            run(f"INSERT INTO {full} BY NAME SELECT * FROM {src}")
         else:
-            _merge(connection, full, src, cols, keys, delete_missing)
+            run(f"INSERT INTO {full} BY NAME SELECT * FROM {src}")
 
 
-def _merge(con, full, src, cols, keys, delete_missing):
+def _merge(con, full, src, cols, keys, delete_missing, new):
     run = con.execute
     stage = _q("_bw_stage_" + uuid.uuid4().hex)
     run(f"CREATE TEMP TABLE {stage} AS SELECT * FROM {src}")
@@ -228,6 +245,9 @@ def _merge(con, full, src, cols, keys, delete_missing):
         group = ", ".join(map(_q, keys))
         if run(f"SELECT count(*) FROM (SELECT 1 FROM {stage} GROUP BY {group} HAVING count(*) > 1)").fetchall()[0][0]:
             raise ValueError("the result has the same key more than once: merge needs one row per key")
+        if new:
+            run(f"CREATE TABLE {full} AS SELECT * FROM {stage}")
+            return
         rest = [c for c in cols if c not in keys]
         changed = " OR ".join(f"t.{_q(c)} IS DISTINCT FROM s.{_q(c)}" for c in rest) or "false"
         sets = ", ".join(f"{_q(c)} = s.{_q(c)}" for c in rest)

@@ -61,6 +61,9 @@ whole first batch has no type: pass `schema=` (a `pyarrow.Schema`) to set the ty
 A node, relationship or path cannot be a column. Return its properties
 (`RETURN n.name AS name`).
 
+**Nothing is lost in silence.** A map with a key the type does not have, and a time or duration
+with nanoseconds, raise an error: pass `schema=`, or return `toString()` of the time.
+
 **Zero rows.** The result then has no values to take types from. Pass `schema=`, or
 write to a table that exists (`append`, `merge`, or `replace`, which keeps its column
 types). Without either, you get an error that says so.
