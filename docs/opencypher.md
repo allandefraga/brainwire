@@ -21,20 +21,22 @@ flowchart LR
 | `wrong` | Another answer, or another class of error |
 | `lenient` | An answer where the TCK asks for a refusal, such as `range(0.0, 3)` |
 | `model` | The scenario needs a graph Brainwire does not model |
-| `driver` | The server sends the right value and the Python driver shows another |
 
-| Result | Scenarios |
-| --- | --- |
-| passes | 3,809 of 3,897 (97.7%) |
-| `unsupported` | 0 |
-| `wrong` | 0 |
-| `lenient` | 27 |
-| `model` | 57 |
-| `driver` | 4 |
+The suite runs twice: as Brainwire is, and with `CYPHER strict=true` before the query of each
+scenario ([strict mode](local-cypher.md#strict-opencypher)).
+
+| Result | Default | Strict |
+| --- | --- | --- |
+| passes | 3,813 of 3,897 (97.8%) | 3,840 of 3,897 (98.5%) |
+| `unsupported` | 0 | 0 |
+| `wrong` | 0 | 0 |
+| `lenient` | 27 | 0 |
+| `model` | 57 | 57 |
 
 The list is
 [opencypher_tck_known.tsv](../crates/server/tests/opencypher_tck_known.tsv): every scenario
-that does not pass, with its group.
+that does not pass by default, with its group. The strict run must pass the `lenient` ones and
+fail no other.
 
 The runner declares the labels and relationship types of a scenario before it runs,
 because a Brainwire graph is [schema first](online-catalog.md), and gives a label to the nodes a
@@ -61,7 +63,8 @@ procedure nobody has are answered by the server alone.
 
 ## What else does not pass
 
-Accepted (`lenient`). Each has one possible answer, and that is the answer given:
+Accepted (`lenient`). Each has one possible answer, and that is the answer given;
+`CYPHER strict=true` refuses them all:
 
 | Query | Scenarios | What it does here |
 | --- | --- | --- |
@@ -73,10 +76,9 @@ Accepted (`lenient`). Each has one possible answer, and that is the answer given
 | `MERGE (a)-[:T {x: null}]->(b)` | 1 | Writes the `T` without `x`, or takes `x` away: a load can send every column of a row |
 | `SET n.list = [{a: 1}]` | 1 | Properties hold maps and lists of maps |
 
-Shown otherwise by the driver (`driver`): an offset with seconds, `+02:05:59`. The server sends
-all of it; the Python driver 5.28 cuts it to minutes as it reads.
-[stored_temporals.py](../crates/server/tests/stored_temporals.py) checks the bytes on the wire,
-and `toString()` gives the whole offset.
+Four scenarios return an offset with seconds, `+02:05:59`. The server sends all of it and the
+Python driver 5.28 cuts it to minutes as it reads, so for these the runner compares the bytes on
+the wire with those the expected text makes. In a program, `toString()` gives the whole offset.
 
 ## Run it
 

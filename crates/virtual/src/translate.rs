@@ -3256,6 +3256,8 @@ impl<'a> Cx<'a> {
             }
             // Inclusive, as the stored engine, which refuses a null bound or step and a zero
             // step (DuckDB answers NULL and `[]`).
+            // What `CYPHER strict=true` puts around a bound of `range()`, which takes no float here.
+            "strict integer" => self.arg(args, 0),
             "range" => {
                 if !(2..=3).contains(&args.len()) {
                     return semantic("range() takes 2 to 3 arguments".into());

@@ -801,12 +801,15 @@ impl Planner<'_, '_, '_> {
                     Ok(())
                 }
             });
-            // The text alone is wrong, unless a parameter brought the value.
+            // The text alone is wrong, unless a parameter brought the value or the type is right
+            // for the expression and not for a property (`crate::strict`).
+            let stored = matches!(e, Expr::Call { name, .. }
+                if [crate::strict::PROPERTY, crate::strict::PROPERTIES].contains(&name.as_str()));
             return checked.map_err(|error| match error {
                 ExecError::Statement {
                     code: TYPE,
                     message,
-                } if !has_param(e) => semantic(message),
+                } if !has_param(e) && !stored => semantic(message),
                 error => error,
             });
         }

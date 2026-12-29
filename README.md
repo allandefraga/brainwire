@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/allandefraga/brainwire/actions/workflows/ci.yml"><img src="https://github.com/allandefraga/brainwire/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2255e6?style=flat-square" alt="Apache 2.0 license"></a>
-  <a href="docs/opencypher.md"><img src="https://img.shields.io/badge/openCypher%20TCK-97.7%25-2255e6?style=flat-square" alt="Passes 97.7% of the openCypher TCK"></a>
+  <a href="docs/opencypher.md"><img src="https://img.shields.io/badge/openCypher%20TCK-97.8%25-2255e6?style=flat-square" alt="Passes 97.8% of the openCypher TCK"></a>
 </p>
 
 <p align="center">
@@ -73,7 +73,7 @@ Each number links to how we got it, and to what it does not prove.
 | ---: | --- |
 | **1 GiB** | of memory was enough to serve a graph of 21 million nodes and 29 million relationships on a laptop. [What was fast, and what was not](docs/limits.md#little-memory-a-large-graph) |
 | **0** | confirmed writes lost in 400 forced kills and more than 900 simulated power cuts. [How we pulled the plug](docs/durability.md#which-disk-to-use) |
-| **97.7%** | of the openCypher conformance suite passes: 3,809 of 3,897 tests. [What does not pass](docs/opencypher.md) |
+| **97.8%** | of the openCypher conformance suite passes: 3,813 of 3,897 tests. [What does not pass](docs/opencypher.md) |
 
 ## Quickstart
 

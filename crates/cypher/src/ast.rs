@@ -322,9 +322,15 @@ pub enum SubqueryKind {
 
 /// Where a subquery or a pattern predicate stands in the query text: the key of what the
 /// planner found out about it. Two subqueries with the same
-/// content are equal wherever they stand.
-#[derive(Debug, Clone, Copy)]
+/// content are equal wherever they stand, and `Debug` shows them equal.
+#[derive(Clone, Copy)]
 pub struct SubqueryId(pub usize);
+
+impl std::fmt::Debug for SubqueryId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SubqueryId")
+    }
+}
 
 impl PartialEq for SubqueryId {
     fn eq(&self, _: &Self) -> bool {

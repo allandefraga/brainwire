@@ -309,6 +309,16 @@ fn functions_translate() {
     drop(t);
 }
 
+/// `CYPHER strict=true` changes no SQL: a float in `range()` is refused with and without it.
+#[test]
+fn strict_translates_to_the_same_sql() {
+    let q = "MATCH (o:Order) RETURN size(range($a, size(o.status))) AS n";
+    let a = [("a", Value::Int(1))];
+    let strict = ok(&format!("CYPHER strict=true {q}"), &a);
+    assert_eq!(strict.sql, ok(q, &a).sql);
+    refused("CYPHER strict=true MATCH (o:Order) RETURN range(0, 2.0)");
+}
+
 #[test]
 fn string_functions_refuse_a_non_string_argument_like_the_stored_engine() {
     // The stored engine raises a semantic (client) error: "trim does not accept Integer".

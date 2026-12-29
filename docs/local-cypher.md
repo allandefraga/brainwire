@@ -772,6 +772,31 @@ one (`inDegree(n, 'KNOWS')`): a count that could miss a virtual relationship is 
 **Not supported.** Points in 2D or 3D cartesian form, `point.withinBBox`,
 and `point.distance`.
 
+## Strict openCypher
+
+Experimental. Write `CYPHER strict=true` before a query and it refuses what openCypher refuses
+and Brainwire otherwise answers. It is off by default and holds for that query only. For a plan,
+write `EXPLAIN CYPHER strict=true MATCH ...`.
+
+```cypher
+CYPHER strict=true
+MATCH (n:Person) WHERE (n)-[:KNOWS]->(frend) RETURN n.name
+// SyntaxError: variable frend is not defined
+```
+
+| Refused | Write instead |
+|---|---|
+| A new variable in a pattern used as a condition | `EXISTS { (n)-[:KNOWS]->(friend) }` |
+| `RETURN (n)-->()` | `RETURN exists((n)-->())` |
+| `RETURN n.x + 1, n.x + 1 + count(*)` | `WITH n.x + 1 AS x RETURN x, x + count(*)` |
+| `ORDER BY` an aggregate that is not returned | Return it too |
+| A float in `range()`, even `3.0` | `range(0, 3)` |
+| A map, or a list with one, as a property. `point()` is accepted | One property for each value |
+| `MERGE (a)-[:T {x: null}]->(b)` | `MERGE (a)-[r:T]->(b) SET r.x = null` |
+
+The first four are decided from the text of the query. The others look at a value the query
+computed, so a restricted reader never gets an error about data it cannot see.
+
 ## Nullable values with coalesce
 
 `coalesce(expr, ...)` returns the first non-null argument, evaluated left-to-right.

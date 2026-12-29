@@ -3,7 +3,7 @@
 //! case-insensitive.
 //!
 //! ```text
-//! query     := part (UNION [ALL] part)* [';']
+//! query     := [CYPHER strict '=' (true | false)] part (UNION [ALL] part)* [';']
 //! part      := clause+
 //! clause    := [OPTIONAL] MATCH pattern (',' pattern)* [WHERE expr]
 //!            | MERGE pattern (ON (CREATE | MATCH) SET item (',' item)*)*
@@ -30,12 +30,14 @@
 //! derived `Drop`) into a stack overflow; the tokenizer itself never recurses
 //! regardless of input length (see `lexer`).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brainwire_core::value::Value;
 
 use crate::ast::*;
 use crate::lexer::{each_token, tokenize_within, Spanned, Tok};
+use crate::strict;
 
 mod subquery;
 pub use subquery::MAX_SUBQUERY_NESTING;
@@ -193,7 +195,9 @@ pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseEr
         alts: None,
         subqueries: 0,
         deepest: 0,
+        strict: None,
     };
+    p.parse_options();
     let Query { clauses, unions } = p.parse_union()?;
     if p.check(&Tok::Semicolon) {
         p.advance();
@@ -211,7 +215,13 @@ pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseEr
             "SHOW INDEXES cannot be combined with other query clauses",
         ));
     }
-    Ok(Query { clauses, unions })
+    let query = Query { clauses, unions };
+    if p.strict.is_some() {
+        // The names in scope, borrowed from the tree while they are looked at.
+        ask(p.room, 64 * p.toks.len(), false, 0)?;
+        strict::scopes(&query)?;
+    }
+    Ok(query)
 }
 
 /// The least that [`parse_within`] will ask for: what the finished query keeps, and what its
@@ -258,6 +268,8 @@ struct Parser<'a> {
     /// Depth of the deepest expression a clause or a pattern held so far: what a subquery
     /// adds to the depth of the expression around it.
     deepest: usize,
+    /// `CYPHER strict=true`: the places of the patterns written without `exists()`.
+    strict: Option<HashSet<usize>>,
 }
 
 impl<'a> Parser<'a> {
@@ -395,6 +407,64 @@ impl<'a> Parser<'a> {
     ) -> Result<ParsedExpr, ParseError> {
         let depth = self.checked_depth(children.iter().copied().max().unwrap_or(0), offset)?;
         Ok(ParsedExpr { expr, depth })
+    }
+
+    /// Takes `CYPHER strict=true` or `=false` from before the first clause; anything else is left
+    /// for the clauses to refuse.
+    fn parse_options(&mut self) {
+        let strict = self.check_keyword("CYPHER")
+            && self.keyword_at(1, "strict")
+            && self.peek_at(2) == Some(&Tok::Eq);
+        if strict && (self.keyword_at(3, "true") || self.keyword_at(3, "false")) {
+            self.strict = self.keyword_at(3, "true").then(HashSet::new);
+            self.toks.drain(..4);
+        }
+    }
+
+    /// `e` checked by `name`, a function of [`strict`], each time it is evaluated.
+    fn guard(&mut self, name: &str, e: Expr) -> Result<Expr, ParseError> {
+        let passes = match &e {
+            Expr::Literal(Value::Int(_)) => true,
+            Expr::Literal(Value::Null) => name != strict::NOT_NULL,
+            Expr::Literal(_) => name != strict::INTEGER,
+            _ => false,
+        };
+        if self.strict.is_none() || passes {
+            return Ok(e);
+        }
+        let at = self.current_span().0;
+        ask(self.room, 256, true, at)?;
+        Ok(Expr::Call {
+            name: name.into(),
+            distinct: false,
+            args: vec![e],
+        })
+    }
+
+    /// The values a written pattern gives to properties. An id is a text wherever it comes from.
+    fn guard_pattern(&mut self, mut pattern: Pattern, merge: bool) -> Result<Pattern, ParseError> {
+        if self.strict.is_none() {
+            return Ok(pattern);
+        }
+        let (rels, nodes): (Vec<_>, Vec<_>) = pattern
+            .hops
+            .iter_mut()
+            .map(|(rel, node)| (rel, node))
+            .unzip();
+        let nodes = std::iter::once(&mut pattern.start).chain(nodes);
+        let props = nodes.flat_map(|node| node.props.iter_mut().map(|prop| (prop, false)));
+        let rels = rels
+            .into_iter()
+            .flat_map(|rel| rel.props.iter_mut().map(|prop| (prop, merge)));
+        for ((_, value), not_null) in props.chain(rels).filter(|((key, _), _)| key != "entity_id") {
+            let mut e = std::mem::replace(value, Expr::CountStar);
+            e = self.guard(strict::PROPERTY, e)?;
+            if not_null {
+                e = self.guard(strict::NOT_NULL, e)?;
+            }
+            *value = e;
+        }
+        Ok(pattern)
     }
 
     // -- clauses ------------------------------------------------------------
@@ -681,6 +751,7 @@ impl<'a> Parser<'a> {
     fn parse_merge(&mut self) -> Result<Clause, ParseError> {
         self.advance(); // MERGE
         let pattern = self.parse_pattern()?;
+        let pattern = self.guard_pattern(pattern, true)?;
         let (mut on_create, mut on_match) = (vec![], vec![]);
         while self.check_keyword("ON") {
             self.advance();
@@ -708,7 +779,9 @@ impl<'a> Parser<'a> {
 
     fn parse_create(&mut self) -> Result<Clause, ParseError> {
         self.advance(); // CREATE
-        Ok(Clause::Create(self.parse_patterns()?))
+        let patterns = self.parse_patterns()?.into_iter();
+        let guarded = patterns.map(|pattern| self.guard_pattern(pattern, false));
+        Ok(Clause::Create(guarded.collect::<Result<_, _>>()?))
     }
 
     /// `CREATE INDEX [name] [IF NOT EXISTS] FOR (v:Label) ON (v.key)` or the
@@ -1009,21 +1082,20 @@ impl<'a> Parser<'a> {
                 let prop = self.expect_ident("a property key")?;
                 self.expect(Tok::Eq, "'='")?;
                 let value = self.parse_expr()?;
+                let value = self.guard(strict::PROPERTY, value)?;
                 Ok(SetItem::Prop { var, prop, value })
             }
             Tok::Eq => {
                 self.advance();
-                Ok(SetItem::Replace {
-                    var,
-                    value: self.parse_expr()?,
-                })
+                let value = self.parse_expr()?;
+                let value = self.guard(strict::PROPERTIES, value)?;
+                Ok(SetItem::Replace { var, value })
             }
             Tok::PlusEq => {
                 self.advance();
-                Ok(SetItem::Merge {
-                    var,
-                    value: self.parse_expr()?,
-                })
+                let value = self.parse_expr()?;
+                let value = self.guard(strict::PROPERTIES, value)?;
+                Ok(SetItem::Merge { var, value })
             }
             Tok::Colon => Ok(SetItem::Labels {
                 var,
@@ -1093,6 +1165,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_projection(&mut self, with: bool) -> Result<Projection, ParseError> {
+        let start = self.current_span().0;
         let distinct = self.eat_keyword("DISTINCT");
         let mut star = false;
         let mut items = vec![];
@@ -1146,7 +1219,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Projection {
+        let projection = Projection {
             distinct,
             star,
             items,
@@ -1154,7 +1227,11 @@ impl<'a> Parser<'a> {
             skip,
             limit,
             where_,
-        })
+        };
+        if let Some(bare) = &self.strict {
+            strict::projection(&projection, bare, start)?;
+        }
+        Ok(projection)
     }
 
     fn parse_return_item(&mut self) -> Result<ReturnItem, ParseError> {
@@ -1781,6 +1858,9 @@ impl<'a> Parser<'a> {
             }
             Tok::LParen => {
                 if let Some(pattern) = self.try_pattern_predicate()? {
+                    if let Some(bare) = &mut self.strict {
+                        bare.insert(start);
+                    }
                     return Ok(ParsedExpr::leaf(Expr::Exists(
                         Box::new(pattern),
                         SubqueryId(start),
@@ -2103,6 +2183,11 @@ impl<'a> Parser<'a> {
             let (min, max) = crate::functions::arity(&name);
             if args.len() < min || args.len() > max {
                 return Err(p.error_at(start, format!("wrong number of arguments for {name}")));
+            }
+            if name == "range" && p.strict.is_some() {
+                let guarded = args.into_iter().map(|e| p.guard(strict::INTEGER, e));
+                args = guarded.collect::<Result<_, _>>()?;
+                max_depth += 1;
             }
             p.wrap(
                 &[max_depth],

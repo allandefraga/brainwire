@@ -16,6 +16,7 @@ pub mod lexer;
 pub mod parser;
 pub mod procnames;
 pub mod shape;
+mod strict;
 #[cfg(debug_assertions)]
 mod tck;
 

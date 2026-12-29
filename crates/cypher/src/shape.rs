@@ -109,7 +109,11 @@ fn rank(toks: &[&Tok]) -> usize {
         }
         _ => String::new(),
     };
-    let first = usize::from(["EXPLAIN", "PROFILE"].contains(&word(0).as_str()));
+    let mut first = usize::from(["EXPLAIN", "PROFILE"].contains(&word(0).as_str()));
+    // `CYPHER strict=true`.
+    if word(first) == "CYPHER" {
+        first += 4;
+    }
     // `CREATE FULLTEXT INDEX`, but not `CREATE (index:Index)`.
     let ddl = || {
         (first + 1..first + 4)
@@ -227,6 +231,7 @@ mod tests {
             ("CREATE INDEX FOR (n:A) ON (n.x)", "schema"),
             ("CREATE FULLTEXT INDEX i FOR (n:A) ON EACH [n.x]", "schema"),
             ("DROP INDEX i", "schema"),
+            ("EXPLAIN CYPHER strict=true DROP INDEX i", "schema"),
             ("CALL db.createLabel('A')", "schema"),
             ("CREATE DATABASE sales", "database"),
             ("drop database `2024-old` IF EXISTS;", "database"),

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`CYPHER strict=true` before a query, experimental,** refuses what openCypher refuses and Brainwire otherwise
+  answers, such as a mistyped variable in a pattern condition. Off by default. See
+  [Strict openCypher](docs/local-cypher.md#strict-opencypher).
 - **Named metrics over a graph, experimental** (`brainwire.metrics`, and two MCP tools with `--metrics`). A catalog says
   what "revenue" is; a request splits it by what a path reaches, each record counted once in a group and
   once in the total. Replaces the `semantic_metrics` example and its catalog format. See

@@ -45,12 +45,12 @@ def same(got, want):
     assert str(getattr(got, "tzinfo", None)) == str(getattr(want, "tzinfo", None)), (got, want)
 
 
-def wire(port, query):
+def wire(port, query, database="demo"):
     """The bytes of the first row, over Bolt 5.4 without a driver."""
-    text = lambda t: b"\xd0" + bytes([len(t)]) + t.encode()
+    text = lambda t: b"\xd1" + struct.pack(">H", len(t.encode())) + t.encode()
     messages = [b"\xb1\x01\xa1" + text("user_agent") + text("wire/1"),
                 b"\xb1\x6a\xa1" + text("scheme") + text("none"),
-                b"\xb3\x10" + text(query) + b"\xa0\xa1" + text("db") + text("demo"),
+                b"\xb3\x10" + text(query) + b"\xa0\xa1" + text("db") + text(database),
                 b"\xb1\x3f\xa1" + text("n") + b"\xff"]
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rb") as answers:
         sock.sendall(b"\x60\x60\xb0\x17" + struct.pack(">4I", 0x0405, 0, 0, 0)

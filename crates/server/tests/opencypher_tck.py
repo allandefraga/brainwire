@@ -10,13 +10,19 @@ opencypher_tck_known.tsv lists every scenario that does not pass, by group: `uns
 answer where the TCK asks for a refusal), `model` (the scenario needs a graph Brainwire does
 not model, such as a node with two labels). The run
 fails when the list and the result differ, in either direction; `--update` rewrites it.
+
+The suite runs twice: as it is, and with `CYPHER strict=true` before the query of each scenario.
+The second run must pass what the first does and every `lenient` scenario.
 """
-import argparse, json, math, os, re, signal, socket, subprocess, sys, tempfile, time
+import argparse, datetime, json, math, os, re, signal, socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
+
+from stored_temporals import wire
 
 HERE = Path(__file__).resolve().parent
 KNOWN = HERE / "opencypher_tck_known.tsv"
-GROUPS = {"a": "unsupported", "b": "wrong", "l": "lenient", "c": "model", "d": "driver", "h": "runner"}
+GROUPS = {"a": "unsupported", "b": "wrong", "l": "lenient", "c": "model", "h": "runner"}
+STRICT = "CYPHER strict=true "
 TCK = None  # the `tck` directory of an openCypher checkout, from --tck
 
 # ---------------------------------------------------------------- gherkin
@@ -429,7 +435,7 @@ def procedure(step):
     rows = [[to_py(parse_value(c)) for c in row] for row in table_rows(step)[1:]]
     return {"name": name, "in": names(takes), "out": [n for n, _ in names(gives)], "rows": rows}
 
-def run_scenario(eng, feature, name, steps):
+def run_scenario(eng, feature, name, steps, strict):
     rec = {"feature": feature, "scenario": name, "status": "fail", "group": "", "query": "", "expected": "", "got": "", "kind": ""}
     text = " ".join(st.get("doc") or st["text"] for st in steps)
     if not re.search(r"\blabels\s*\(|\bREMOVE\s+\w+:|\bSET\s+\w+:", text, re.I):
@@ -494,7 +500,7 @@ def run_scenario(eng, feature, name, steps):
             except Exception as e:
                 rec.update(group="h", kind="snapshot failed", got=str(e)[:200]); return rec
             try:
-                keys, rows = eng.run(q, params)
+                keys, rows = eng.run(STRICT + q if strict and not control else q, params)
                 cur = ("ok", keys, rows)
                 if not control:
                     try: effects = diff_effects(before, eng.snapshot())
@@ -591,6 +597,29 @@ def check_rows(rec, cur, table, _, mode):
     return None
 
 # ---------------------------------------------------------------- main
+def packed(n):
+    """An integer as PackStream writes it, in the fewest bytes."""
+    if -16 <= n < 128: return struct.pack(">b", n)
+    return next(mark + struct.pack(kind, n) for mark, kind, bits in
+                ((b"\xc8", ">b", 7), (b"\xc9", ">h", 15), (b"\xca", ">i", 31), (b"\xcb", ">q", 63)) if -1 << bits <= n < 1 << bits)
+
+def offset_bytes(text):
+    """The Bolt 5 RECORD of one time or datetime whose offset has seconds, made from the text the
+    TCK expects. None when the text is something else."""
+    m = re.fullmatch(r"(?:(\d{4}-\d\d-\d\d)T)?(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?([+-])(\d\d):(\d\d):(\d\d)(?:\[([\w/]+)\])?", text)
+    if not m: return None
+    day, h, mi, s, part, sign, oh, om, os_, zone = m.groups()
+    clock, nanos = int(h) * 3600 + int(mi) * 60 + int(s), int((part or "").ljust(9, "0"))
+    offset = (int(oh) * 3600 + int(om) * 60 + int(os_)) * (-1 if sign == "-" else 1)
+    if day is None:
+        return b"\xb1\x71\x91\xb2T" + packed(clock * 10**9 + nanos) + packed(offset)
+    instant = (datetime.date.fromisoformat(day) - datetime.date(1970, 1, 1)).days * 86400 + clock - offset
+    if zone:
+        size = bytes([0x80 + len(zone)]) if len(zone) < 16 else b"\xd0" + bytes([len(zone)])
+        return b"\xb1\x71\x91\xb3i" + packed(instant) + packed(nanos) + size + zone.encode()
+    return b"\xb1\x71\x91\xb3I" + packed(instant) + packed(nanos) + packed(offset)
+
+
 class Server:
     """A server of our own, on a free port, over a directory that goes away with it."""
 
@@ -636,11 +665,11 @@ class Server:
             self.process.wait(30)
 
 
-def judge(server, eng, rel, name, steps):
+def judge(server, eng, rel, name, steps, strict=False):
     """The record of one scenario, and the connection to use next."""
     signal.alarm(30)
     try:
-        rec = run_scenario(eng, rel, name, steps)
+        rec = run_scenario(eng, rel, name, steps, strict)
     except Exception as e:
         crashed = server.process.poll() is not None
         kind = "server crash" if crashed else "timeout" if isinstance(e, Timeout) else ""
@@ -650,13 +679,11 @@ def judge(server, eng, rel, name, steps):
         eng = server.engine()
     finally:
         signal.alarm(0)
-    if rec["kind"] == "wrong-rows" and re.search(r"[+-]\d\d:\d\d:\d\d", rec["expected"]):
-        # Driver 5.28 rounds an offset down to a minute as it reads (stored_temporals.py looks at
-        # the bytes); the same value as text has it whole.
-        value = re.fullmatch(r"\s*RETURN (.+) AS result\s*", rec["query"], re.S)
-        text = value and eng.run(f"RETURN toString({value.group(1)})")[1][0][0]
-        if text and rec["expected"].endswith(f"rows=[[\"'{text}'\"]]"):
-            rec.update(group="d", kind="the driver drops the seconds of an offset")
+    if rec["kind"] == "wrong-rows" and "$" not in rec["query"] and (want := re.fullmatch(r"any: cols=\['\w+'\] rows=\[\[\"'([^'\"]+)'\"\]\]", rec["expected"])):
+        # Driver 5.28 rounds an offset down to a minute as it reads: the bytes on the wire decide.
+        right = offset_bytes(want[1])
+        if right is not None and wire(server.port, (STRICT if strict else "") + rec["query"], "tck") == right:
+            rec.update(status="pass", group="", kind="right on the wire; the driver drops the seconds of an offset")
     created = [int((re.search(r'"\+relationships": (\d+)', rec[k]) or [0, 0])[1]) for k in ("expected", "got")]
     if rec["kind"] == "side-effects differ" and created[1] < created[0]:
         rec["edge_collapse"] = True
@@ -678,27 +705,32 @@ def main():
     files = sorted(p for p in (TCK / "features").rglob("*.feature") if a.only in str(p))
     assert files, "no feature file matches"
     signal.signal(signal.SIGALRM, _alarm)
-    records, began = [], time.time()
+    modes, began = {False: [], True: []}, time.time()
     with tempfile.TemporaryDirectory(prefix="brainwire-tck-") as root:
         server = Server(a.binary, root)
         try:
             eng = server.engine()
-            for f in files:
-                rel = f.relative_to(TCK / "features").as_posix()
-                for name, steps, _ in parse_feature(f)[1]:
-                    rec, eng = judge(server, eng, rel, name, steps)
-                    records.append(rec)
+            for strict, records in modes.items():
+                for f in files:
+                    rel = f.relative_to(TCK / "features").as_posix()
+                    for name, steps, _ in parse_feature(f)[1]:
+                        rec, eng = judge(server, eng, rel, name, steps, strict)
+                        records.append(dict(rec, strict=strict))
         finally:
             server.stop()
     if a.out:
-        a.out.write_text("".join(json.dumps(r, ensure_ascii=False, default=str) + "\n" for r in records))
-    failing = {(r["feature"], r["scenario"]): GROUPS[r["group"]] for r in records if r["status"] == "fail"}
-    ran = {(r["feature"], r["scenario"]) for r in records}
-    assert len(ran) == len(records), "two scenarios share a name"
-    passed, total, model = len(ran) - len(failing), len(ran), sum(g == "model" for g in failing.values())
-    count = {g: sum(v == g for v in failing.values()) for g in GROUPS.values()}
-    print(f"openCypher TCK: {passed} of {total} scenarios pass ({passed / total:.1%}; "
-          f"{passed / max(1, total - model):.1%} of those the model allows) in {time.time() - began:.0f}s; not passing: {count}")
+        a.out.write_text("".join(json.dumps(r, ensure_ascii=False, default=str) + "\n" for records in modes.values() for r in records))
+    print(f"openCypher TCK, two runs in {time.time() - began:.0f}s")
+    failures = {}
+    for strict, records in modes.items():
+        failing = failures[strict] = {(r["feature"], r["scenario"]): GROUPS[r["group"]] for r in records if r["status"] == "fail"}
+        ran = {(r["feature"], r["scenario"]) for r in records}
+        assert len(ran) == len(records), "two scenarios share a name"
+        passed, total, model = len(ran) - len(failing), len(ran), sum(g == "model" for g in failing.values())
+        count = {g: sum(v == g for v in failing.values()) for g in GROUPS.values()}
+        print(f"  {'strict ' if strict else 'default'}: {passed} of {total} scenarios pass ({passed / total:.1%}; "
+              f"{passed / max(1, total - model):.1%} of those the model allows); not passing: {count}")
+    failing = failures[False]
     if a.update:
         assert not a.only, "--update needs the whole suite"
         KNOWN.write_text("".join(f"{group}\t{feature}\t{name}\n" for (feature, name), group in sorted(failing.items())), encoding="utf-8")
@@ -708,16 +740,19 @@ def main():
         group, feature, name = line.split("\t")
         if (feature, name) in ran or not a.only:
             known[feature, name] = group
-    details = {(r["feature"], r["scenario"]): r for r in records}
     bad = 0
-    for key in sorted(set(known) | set(failing)):
-        if known.get(key) == failing.get(key):
-            continue
-        bad += 1
-        if bad <= 20:
-            r = details.get(key, {})
-            print(f"  {key[0]} {key[1]}: was {known.get(key, 'passing')}, now {failing.get(key, 'passing')}"
-                  + (f"\n    {r['query']!r}\n    expected {r['expected'][:200]}\n    got {r['got'][:200]}" if key in failing and r else ""))
+    for strict, records in modes.items():
+        details = {(r["feature"], r["scenario"]): r for r in records}
+        failing = failures[strict]
+        listed = {key: group for key, group in known.items() if not (strict and group == "lenient")}
+        for key in sorted(set(listed) | set(failing)):
+            if listed.get(key) == failing.get(key):
+                continue
+            bad += 1
+            if bad <= 20:
+                r = details.get(key, {})
+                print(f"  {'strict: ' if strict else ''}{key[0]} {key[1]}: was {listed.get(key, 'passing')}, now {failing.get(key, 'passing')}"
+                      + (f"\n    {r['query']!r}\n    expected {r['expected'][:200]}\n    got {r['got'][:200]}" if key in failing and r else ""))
     if bad:
         sys.exit(f"{bad} scenarios differ from {KNOWN.name}; if that is the point of the change, run with --update")
 

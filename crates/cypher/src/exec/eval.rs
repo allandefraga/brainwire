@@ -1,6 +1,7 @@
 //! Expression evaluation over a slot row.
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
+use crate::strict;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -1314,9 +1315,44 @@ fn char_offset(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map_or(s.len(), |(at, _)| at)
 }
 
+const NO_MAPS: &str = "a property cannot hold a map or a list of maps";
+
+/// Whether a map is in `value`, other than the one that `point()` makes.
+fn holds_map(value: &Val) -> bool {
+    match value {
+        Val::Map(map) => {
+            !(map.len() == 2
+                && ["latitude", "longitude"]
+                    .iter()
+                    .all(|k| map.contains_key(*k)))
+        }
+        Val::List(items) => items.iter().any(holds_map),
+        _ => false,
+    }
+}
+
 fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
     let one = |args: &[Val]| arity(name, args, 1, 1);
     Ok(match name {
+        strict::INTEGER | strict::PROPERTY | strict::PROPERTIES | strict::NOT_NULL => {
+            let value = args.swap_remove(0);
+            let refused = match (name, &value) {
+                (strict::INTEGER, Val::Float(_)) => Some((ARGUMENT, "range() takes integers")),
+                (strict::NOT_NULL, Val::Null) => Some((
+                    SEMANTIC,
+                    "a relationship cannot be merged on a property that is null",
+                )),
+                (strict::PROPERTY, value) if holds_map(value) => Some((TYPE, NO_MAPS)),
+                (strict::PROPERTIES, Val::Map(map)) if map.values().any(holds_map) => {
+                    Some((TYPE, NO_MAPS))
+                }
+                _ => None,
+            };
+            if let Some((code, message)) = refused {
+                return Err(ExecError::statement(code, format!("{message} (strict)")));
+            }
+            value
+        }
         "nullif" => {
             arity(name, &args, 2, 2)?;
             if equals(&args[0], &args[1]) == Some(true) {
