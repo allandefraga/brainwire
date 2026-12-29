@@ -1,5 +1,7 @@
 # Connected evidence for a question
 
+> **Experimental.** Options, defaults and scores may still change.
+
 `db.context.query` answers "what should an agent read to answer this?" in one call. It finds the
 records that match the question and follows their relationships, because the record that links
 two facts often shares no word with the question.
@@ -114,7 +116,8 @@ At least one of `text` and `vector` is needed.
 
 Measured on an invented company of 50,000 records and 110,800 relationships, where many records
 share words with the questions. The evidence of each question is known by construction. The
-defaults were chosen on 30 questions; the tables show 30 others.
+defaults were chosen on 30 questions; the tables show 30 others. Those others are not fully
+unseen: the results of two earlier settings on them were known before the last choice.
 
 Recall of the evidence in 20 records, in %. In parentheses, questions with all of it found:
 

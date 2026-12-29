@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Connected evidence for a question in one call** (`db.context.query`). It searches the full-text
+- **Connected evidence for a question in one call, experimental** (`db.context.query`). It searches the full-text
   and vector indexes, spreads from the hits over their relationships and returns the best records
   with the path to each. See [Connected evidence](docs/context-query.md).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
