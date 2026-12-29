@@ -17,6 +17,18 @@ const RELIEVE_EVERY: Duration = Duration::from_secs(1);
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Read by jemalloc when the process starts. A buffer of 1 MiB or more goes back to the kernel as
+/// soon as it is freed. By default the allocator keeps what is under 8 MiB for some ten seconds,
+/// and a small server whose clients build long texts was killed for bytes nobody used any more.
+/// `MALLOC_CONF` in the environment still wins.
+#[cfg(not(target_env = "msvc"))]
+#[used]
+#[cfg_attr(target_vendor = "apple", unsafe(export_name = "_rjem_malloc_conf"))]
+#[cfg_attr(not(target_vendor = "apple"), unsafe(export_name = "malloc_conf"))]
+static ALLOCATOR_OPTIONS: Option<&'static std::ffi::c_char> =
+    // SAFETY: the pointer is to a C string that lives as long as the process.
+    Some(unsafe { &*c"oversize_threshold:1048576".as_ptr() });
+
 /// Servers up to this size run without transparent huge pages.
 const SMALL_PAGES_UP_TO: u64 = 4 << 30;
 
@@ -481,6 +493,14 @@ pub(crate) fn purge() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn the_allocator_reads_its_options() {
+        let threshold: usize =
+            unsafe { tikv_jemalloc_ctl::raw::read(b"opt.oversize_threshold\0") }.unwrap();
+        assert_eq!(threshold, 1 << 20);
+    }
 
     #[test]
     fn memory_above_the_warning_level_asks_for_relief_until_it_clears() {

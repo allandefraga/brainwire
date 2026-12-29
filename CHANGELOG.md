@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Memory a query frees goes back at once.** Buffers of 1 MiB or more used to stay with the process
+  for some seconds after they were freed. A container of 512 MB could be killed for them while many
+  clients built long texts. Loads peak lower too, and queries take the same time.
 - **A variable-length pattern whose end has an indexed property** (`-[:KNOWS*1..3]-(f:Person
   {firstName: $n})`) asks the index which nodes can match once it has reached a few hundred,
   instead of reading each one.
