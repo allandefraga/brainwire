@@ -700,3 +700,51 @@ fn checkpoint_cli_refuses_overwrite_and_reopens_independent_graph() {
         serde_json::json!([["one"]])
     );
 }
+
+#[test]
+fn acl_verify_tells_its_outcomes_apart_by_exit_code() {
+    use brainwire_store::db::{Database, Resources, StoreConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let db = Database::open(&dir.path().join("data/tickets"), &resources).unwrap();
+    let mapping = r#"{"version":"1","nodes":[{"label":"Ticket","properties":["title"]}]}"#;
+    db.apply_ontology(&serde_json::from_str(mapping).unwrap())
+        .unwrap();
+    // Without an ACL, so hidden from every restricted reader.
+    let create = "CREATE (:Ticket {entity_id: 'private-key', title: 'private title'})";
+    brainwire_cypher::execute(&db, create, &Default::default()).unwrap();
+    let policy = dir.path().join("policy.json");
+    let token = "c".repeat(64);
+    let login = serde_json::json!({"id": "ana", "token_sha256": token, "graphs": {"tickets": "read"},
+        "instance_admin": false, "node_visibility": {"principals": ["ana"]}});
+    std::fs::write(
+        &policy,
+        serde_json::json!({ "principals": [login] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("q.cypher"), "RETURN 1;").unwrap();
+    let verify = |more: &[&str]| {
+        let output = command(&dir)
+            .args(["acl", "verify", "tickets", "--as", "ana"])
+            .args(more)
+            .env("BRAINWIRE_SERVER_AUTH_FILE", &policy)
+            .output()
+            .unwrap();
+        let text = [&output.stdout[..], &output.stderr[..]].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            !text.contains("private") && !text.contains(&token),
+            "{text}"
+        );
+        (output.status.code().unwrap(), text)
+    };
+    let (code, text) = verify(&[]);
+    assert!(code == 1 && text.contains("error:"), "{text}");
+    drop(db);
+    let (code, text) = verify(&["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(code == 0 && report["different"] == 0, "{text}");
+    assert!(report["sensitive"].as_u64().unwrap() > 0, "{text}");
+    let (code, text) = verify(&["--queries", "q.cypher"]);
+    assert!(code == 4 && text.contains("NOTHING WAS TESTED"), "{text}");
+}

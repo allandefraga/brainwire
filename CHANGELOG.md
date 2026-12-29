@@ -6,6 +6,9 @@
   schema, copies nodes and relationships through a bulk session in bounded memory, recreates the indexes
   Brainwire supports, lists what does not carry over, and `--verify` compares counts and a digest of every
   property. See [Import a graph](docs/import-graph.md).
+- **`brainwire acl verify` tests a restricted login on your own graph.** It asks your queries as that
+  login and again on a copy without what the login may not see, and says which answers differ and
+  which would have noticed a missing check. See [Test it on your own graph](docs/node-acl.md#test-it-on-your-own-graph).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See

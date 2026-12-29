@@ -1918,6 +1918,11 @@ fn mutates(clause: &Clause) -> bool {
         || matches!(clause, Clause::Call { name, .. } if sets_acl(name) || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
 }
 
+/// Whether the query changes neither the graph, nor its schema, nor anything else.
+pub fn only_reads(query: &Query) -> bool {
+    kind(query) == "r"
+}
+
 /// The Bolt query type.
 fn kind(query: &Query) -> &'static str {
     let clauses = query.deep_clauses();
