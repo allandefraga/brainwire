@@ -3,7 +3,7 @@ use crate::cache::{Cache, Generation};
 use crate::discovery;
 use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
-use crate::mapping::{entity_id, AclColumns, VirtualMapping};
+use crate::mapping::{entity_id, AclColumns, SnapshotSpec, VirtualMapping};
 use crate::translate::{
     translate, ColumnTypes, OutputColumn, StoredKeys, TranslateError, TranslateOptions, Translation,
 };
@@ -35,12 +35,10 @@ struct Inner {
     /// serving instance closes first.
     cache: Option<Cache>,
     source: DuckSource,
-    column_types: ColumnTypes,
-    temporal: BTreeMap<String, BTreeSet<String>>,
-    /// The same, per cache table and limited to the columns that copy holds: a copy keeps only
+    types: Arc<Types>,
+    /// `Types::temporal`, per cache table and limited to the columns that copy holds: a copy keeps only
     /// the mapped columns, so a temporal column the mapping does not use is not in it.
     temporal_cached: BTreeMap<String, BTreeSet<String>>,
-    property_types: discovery::PropertyTypes,
     /// A warehouse source's tables: every reference to one is a scan (`pushdown`).
     warehouse: BTreeSet<String>,
     /// Per warehouse table, the columns an aggregate may be pushed over.
@@ -50,6 +48,37 @@ struct Inner {
     double_columns: BTreeMap<String, BTreeSet<String>>,
     /// Per warehouse table, the scale of each `DECIMAL` column with one.
     decimal_columns: BTreeMap<String, BTreeMap<String, u32>>,
+}
+
+/// What the mapped tables' columns are at one snapshot.
+#[derive(Default)]
+struct Types {
+    column_types: ColumnTypes,
+    temporal: BTreeMap<String, BTreeSet<String>>,
+    property_types: discovery::PropertyTypes,
+}
+
+impl Types {
+    fn insert(&mut self, table: &str, cols: Vec<(String, ColumnType)>) {
+        let dates: BTreeSet<String> = cols
+            .iter()
+            .filter(|(_, t)| *t == ColumnType::Temporal)
+            .map(|(c, _)| c.clone())
+            .collect();
+        self.property_types.insert(
+            table.into(),
+            cols.iter()
+                .filter_map(|(c, t)| Some((c.clone(), property_type(t)?)))
+                .collect(),
+        );
+        self.temporal.insert(table.into(), dates);
+        self.column_types.insert(
+            table.into(),
+            cols.into_iter()
+                .filter_map(|(c, t)| t.scalar_kind().map(|k| (c, k)))
+                .collect(),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -93,9 +122,7 @@ impl VirtualGraph {
         let mut array_columns = BTreeMap::new();
         let mut double_columns = BTreeMap::new();
         let mut decimal_columns = BTreeMap::new();
-        let mut column_types = ColumnTypes::new();
-        let mut temporal = BTreeMap::new();
-        let mut property_types = discovery::PropertyTypes::new();
+        let mut types = Types::default();
         let mut cache = None;
         {
             let txn = source.begin(None)?;
@@ -114,24 +141,7 @@ impl VirtualGraph {
                     double_columns.insert(table.clone(), r.double_columns(table)?);
                     decimal_columns.insert(table.clone(), r.decimal_columns(table)?);
                 }
-                let dates: BTreeSet<String> = cols
-                    .iter()
-                    .filter(|(_, t)| *t == ColumnType::Temporal)
-                    .map(|(c, _)| c.clone())
-                    .collect();
-                property_types.insert(
-                    table.clone(),
-                    cols.iter()
-                        .filter_map(|(c, t)| Some((c.clone(), property_type(t)?)))
-                        .collect(),
-                );
-                temporal.insert(table.clone(), dates);
-                column_types.insert(
-                    table.clone(),
-                    cols.into_iter()
-                        .filter_map(|(c, t)| t.scalar_kind().map(|k| (c, k)))
-                        .collect(),
-                );
+                types.insert(table, cols);
             }
             if let (true, Some(root)) = (mapping.cache, cache_root) {
                 let c = Cache::new(name, root, &mapping, options, &source)?;
@@ -143,7 +153,7 @@ impl VirtualGraph {
         let temporal_cached = crate::cache::copies(&mapping)
             .into_iter()
             .map(|(copy, table, cols, ..)| {
-                let kept = temporal.get(table).into_iter().flatten();
+                let kept = types.temporal.get(table).into_iter().flatten();
                 let kept = kept.filter(|c| cols.contains(c)).cloned().collect();
                 (copy, kept)
             })
@@ -153,10 +163,8 @@ impl VirtualGraph {
                 name: name.to_string(),
                 mapping,
                 source,
-                column_types,
-                temporal,
+                types: Arc::new(types),
                 temporal_cached,
-                property_types,
                 cache,
                 warehouse,
                 aggregate_columns,
@@ -177,7 +185,12 @@ impl VirtualGraph {
 
     /// The kind of a source column, as described when the graph opened.
     pub fn column_kind(&self, table: &str, column: &str) -> Option<crate::translate::ScalarKind> {
-        self.inner.column_types.get(table)?.get(column).copied()
+        self.inner
+            .types
+            .column_types
+            .get(table)?
+            .get(column)
+            .copied()
     }
 
     /// The columns of a source table, at the current snapshot.
@@ -186,16 +199,44 @@ impl VirtualGraph {
     }
 
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
+        self.begin_at(visibility, SnapshotSpec::Latest)
+    }
+
+    /// As [`Self::begin`], on a DuckLake source as it was at a version or a date. A restricted
+    /// reader then sees the nodes whose rows let them in both at that snapshot and now.
+    pub fn begin_at(
+        &self,
+        visibility: Option<&ReadVisibility>,
+        at: SnapshotSpec,
+    ) -> Result<VirtualTxn, VirtualError> {
         let settled = visibility
             .filter(|v| v.needs_recorded_writers())
             .map(|v| self.inner.mapping.settled(v).ok_or(CANNOT_SETTLE))
             .transpose()
             .map_err(|why| VirtualError::Procedure(ExecError::Forbidden(why)))?;
         let visibility = settled.as_ref().or(visibility);
-        let txn = self.inner.source.begin(visibility)?;
-        let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
+        let txn = self.inner.source.begin_at(visibility, at)?;
+        let (mut cache, mut types) = (None, self.inner.types.clone());
+        if at == SnapshotSpec::Latest {
+            cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
+        } else {
+            // Another snapshot than the cache's: neither read nor asked to be built. A table that
+            // did not exist yet has no columns; a query that reads it says so (`diagnose`).
+            let mut then = Types::default();
+            for table in self.inner.types.column_types.keys() {
+                match txn.columns(table) {
+                    Ok(cols) => then.insert(table, cols),
+                    Err(VirtualError::Source(m)) if m.starts_with("Catalog Error:") => {
+                        txn.reopen()?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            types = Arc::new(then);
+        }
         Ok(VirtualTxn {
             graph: self.inner.clone(),
+            types,
             txn,
             cache,
             visibility: visibility.cloned(),
@@ -209,6 +250,8 @@ impl VirtualGraph {
 
 pub struct VirtualTxn {
     graph: Arc<Inner>,
+    /// The columns at this transaction's snapshot.
+    types: Arc<Types>,
     txn: SourceTxn,
     /// The cache generation built from this transaction's snapshot, held until it ends (after
     /// `txn`, by field order); `None` reads the source.
@@ -296,12 +339,12 @@ impl VirtualTxn {
         stored_var: Option<&str>,
     ) -> TranslateOptions {
         let g = &self.graph;
-        let mut column_types = g.column_types.clone();
+        let mut column_types = self.types.column_types.clone();
         column_types.extend(extra.column_types.clone());
         let mut temporal = if cache.is_some() {
             g.temporal_cached.clone()
         } else {
-            g.temporal.clone()
+            self.types.temporal.clone()
         };
         temporal.extend(extra.temporal.clone());
         let keyless = keys.is_none();
@@ -309,6 +352,8 @@ impl VirtualTxn {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
             snapshot,
+            then_and_now: self.txn.now().is_some(),
+            now: self.txn.now().filter(|_| snapshot.is_some()),
             column_types,
             temporal,
             cache: cache.map(|c| c.alias.clone()),
@@ -868,7 +913,7 @@ impl VirtualTxn {
         if !explain && discovery::is_discovery(parsed) {
             let host = discovery::host()
                 .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
-            let mut catalog = discovery::catalog(&g.mapping, &g.property_types);
+            let mut catalog = discovery::catalog(&g.mapping, &self.types.property_types);
             catalog.virtual_source = Some(g.mapping.source.kind().to_string());
             return brainwire_cypher::run_catalog_query(
                 host.db(),
@@ -897,11 +942,13 @@ impl VirtualTxn {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
             snapshot,
-            column_types: g.column_types.clone(),
+            then_and_now: self.txn.now().is_some(),
+            now: self.txn.now().filter(|_| snapshot.is_some()),
+            column_types: self.types.column_types.clone(),
             temporal: if cache.is_some() {
                 g.temporal_cached.clone()
             } else {
-                g.temporal.clone()
+                self.types.temporal.clone()
             },
             cache: cache.map(|c| c.alias.clone()),
             warehouse: g.warehouse.clone(),
@@ -987,13 +1034,13 @@ impl VirtualTxn {
         let _ = self.txn.reopen();
         let m = &self.graph.mapping;
         let name = &self.graph.name;
-        let mut tables: Vec<(&String, BTreeSet<&String>)> = vec![];
+        let mut tables: Vec<(&String, &String, BTreeSet<&String>)> = vec![];
         for v in &m.nodes {
             let mut need: BTreeSet<&String> = v.key.iter().chain(v.properties.values()).collect();
             if let Some(a) = &v.acl {
                 need.extend(a.columns());
             }
-            tables.push((&v.table, need));
+            tables.push((&v.label, &v.table, need));
         }
         for e in &m.edges {
             let need = e
@@ -1003,10 +1050,21 @@ impl VirtualTxn {
                 .chain(&e.target.columns)
                 .chain(e.properties.values())
                 .collect();
-            tables.push((&e.table, need));
+            tables.push((&e.rel_type, &e.table, need));
         }
-        for (table, need) in tables {
+        // Reading an earlier snapshot, the mapping fits the table as it is now: not a source
+        // failure. Labels are the mapping's own names, which every reader has.
+        let then = |of: &str, what: &str, detail: String| {
+            let detail = if self.state_hidden() { "" } else { &detail };
+            crate::duck::refuse(format!(
+                "\"{of}\" {what} at the snapshot being read{detail}"
+            ))
+        };
+        for (of, table, need) in tables {
             match self.txn.columns(table) {
+                Err(_) if self.txn.now().is_some() => {
+                    return then(of, "did not exist", format!(" (table '{table}')"));
+                }
                 Err(_) => {
                     return VirtualError::Source(format!(
                         "graph '{name}': table '{table}' is missing from the source: {message}"
@@ -1015,6 +1073,13 @@ impl VirtualTxn {
                 Ok(cols) => {
                     let have: BTreeSet<_> = cols.iter().map(|(c, _)| c).collect();
                     if let Some(c) = need.into_iter().find(|c| !have.contains(*c)) {
+                        if self.txn.now().is_some() {
+                            return then(
+                                of,
+                                "lacked a column the mapping names",
+                                format!(" (table '{table}', column '{c}')"),
+                            );
+                        }
                         return VirtualError::Source(format!(
                             "graph '{name}': table '{table}' has no column '{c}': {message}"
                         ));

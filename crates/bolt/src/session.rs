@@ -257,6 +257,21 @@ fn property_scope_shape(value: &PackValue) -> bool {
         })
 }
 
+/// The snapshot this transaction reads (`tx_metadata.brainwire_snapshot`): a version or a date
+/// as text. The engine judges it.
+fn requested_snapshot(extra: &PackValue) -> Result<Option<&PackValue>, Response> {
+    let Some(PackValue::Map(fields)) = extra.get("tx_metadata") else {
+        return Ok(None);
+    };
+    let mut values = fields.iter().filter(|(key, _)| key == SNAPSHOT_KEY);
+    match (values.next(), values.next()) {
+        (_, Some(_)) => Err(invalid("duplicate brainwire_snapshot")),
+        (Some((_, value @ (PackValue::Int(_) | PackValue::String(_)))), None) => Ok(Some(value)),
+        (Some(_), None) => Err(invalid("brainwire_snapshot must be a version or a date")),
+        (None, None) => Ok(None),
+    }
+}
+
 fn transaction_timeout(extra: &PackValue) -> Result<Option<Duration>, Response> {
     if matches!(extra, PackValue::Map(fields) if fields.iter().filter(|(name, _)| name == "tx_timeout").count() > 1)
     {
@@ -272,6 +287,7 @@ fn transaction_timeout(extra: &PackValue) -> Result<Option<Duration>, Response> 
 }
 
 const VISIBILITY_KEY: &str = "brainwire_visibility";
+const SNAPSHOT_KEY: &str = "brainwire_snapshot";
 
 /// What ROUTE answers.
 pub struct Route {
@@ -342,6 +358,13 @@ pub trait QueryEngine {
         Err(EngineError {
             code: "Neo.ClientError.Security.Forbidden".into(),
             message: "engine does not support delegated visibility".into(),
+        })
+    }
+    /// The snapshot the next begun transaction reads. Engines without snapshots refuse it.
+    fn set_snapshot(&mut self, _snapshot: &PackValue) -> Result<(), EngineError> {
+        Err(EngineError {
+            code: "Neo.ClientError.Statement.NotSupported".into(),
+            message: "engine does not support reading an earlier snapshot".into(),
         })
     }
     /// Positive client timeout, bounded by the engine's server ceiling.
@@ -912,9 +935,15 @@ impl<E: QueryEngine> Session<E> {
         let request_id = durable_request_id(extra)?;
         let visibility = delegated_visibility(extra)?;
         let timeout = transaction_timeout(extra)?;
+        let snapshot = requested_snapshot(extra)?;
         self.lasts = false;
         // A failed begin may still own partially initialized engine state.
         self.pending = true;
+        if let Some(snapshot) = snapshot {
+            self.engine
+                .set_snapshot(snapshot)
+                .map_err(Self::engine_failure)?;
+        }
         let result = if autocommit {
             self.engine.begin_autocommit_with_timeout(
                 self.db.as_deref(),
@@ -3142,6 +3171,29 @@ mod delegated_visibility_tests {
             )]),
         ] {
             assert!(delegated_visibility(&scoped(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_requested_snapshot_is_a_version_or_text_sent_once() {
+        let extra = |fields: Vec<(&str, PackValue)>| {
+            let fields = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
+            PackValue::Map(vec![("tx_metadata".into(), PackValue::Map(fields))])
+        };
+        let one = extra(vec![(SNAPSHOT_KEY, PackValue::Int(4))]);
+        assert_eq!(requested_snapshot(&one).unwrap(), Some(&PackValue::Int(4)));
+        assert!(requested_snapshot(&PackValue::Map(vec![]))
+            .unwrap()
+            .is_none());
+        for bad in [
+            vec![(SNAPSHOT_KEY, PackValue::Null)],
+            vec![(SNAPSHOT_KEY, PackValue::Bool(true))],
+            vec![
+                (SNAPSHOT_KEY, PackValue::Int(4)),
+                (SNAPSHOT_KEY, PackValue::Int(5)),
+            ],
+        ] {
+            assert!(requested_snapshot(&extra(bad)).is_err());
         }
     }
 

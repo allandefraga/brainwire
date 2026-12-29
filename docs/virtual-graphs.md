@@ -138,7 +138,8 @@ graph LR
 
 - **DuckLake:**
   `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
-  (`snapshot` is `"latest"` or a number; it is resolved once per Bolt
+  (`snapshot` is `"latest"`, a version number or a date, see
+  [section 14](#14-read-the-past); the latest is resolved once per Bolt
   transaction). The catalog may be a SQLite or DuckDB file or a Postgres
   database, and the data may be on object storage:
 
@@ -1047,3 +1048,52 @@ every cache file and builds again: the cache is derived data.
 - A graph whose `files` tables include an `https://` path cannot set
   `"cache": true`: an https server need not send `Last-Modified`, so a file
   replaced under the same URL could not be told apart. The mapping is refused.
+
+## 14. Read the past
+
+A DuckLake keeps a snapshot of every commit, so a virtual graph over one can
+answer as it was at a version or at a date. Nothing is copied: DuckDB reads the
+tables at that snapshot.
+
+```mermaid
+flowchart LR
+  D["date or version"] --> R["snapshot in force<br/>at that instant"]
+  R --> S["every table read<br/>at that snapshot"]
+  S --> A["Cypher answer"]
+  N["reader's access now"] -. "restricted readers:<br/>allowed then and now" .-> A
+```
+
+**For one transaction**, send `brainwire_snapshot` in the transaction metadata,
+from any Neo4j driver:
+
+```python
+from neo4j import GraphDatabase
+
+with GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("reader", token)) as driver:
+    with driver.session(database="lake") as session:
+        with session.begin_transaction(metadata={"brainwire_snapshot": "2026-12-01"}) as tx:
+            print(tx.run("MATCH (c:Customer) RETURN count(c) AS n").single()["n"])
+```
+
+**For a graph**, fix it in the definition, for example to keep the state of a
+closed quarter under its own name: `"snapshot": 41` or
+`"snapshot": "2026-10-01T00:00:00-03:00"`. The version of a date is found when
+the graph opens. A fixed graph refuses `brainwire_snapshot`.
+
+- A date is an instant: `2026-12-01` is its midnight in UTC, and a time without a
+  zone is UTC. The snapshot read is the last one committed at or before it.
+- A version that never existed or was expired, a date before the oldest snapshot
+  or in the future, and a source that keeps no snapshots are refused with the
+  reason. So is a date whose snapshot cannot be known because the ones after the
+  last kept were expired.
+- The mapping is the one of today. A table that did not exist yet, or a mapped
+  column with another name then, is refused by name; the other labels answer.
+- The [local cache](#13-local-cache) serves only the snapshot it was built from,
+  so a transaction that chooses another one reads the lake.
+
+**Permissions.** A restricted reader sees a node only when its row lets them in
+**both at the snapshot read and now**, so the past never returns what was taken
+away since, and a node deleted since is hidden from them. The same holds for a
+graph fixed by its definition. They choose a snapshot by date only, because
+version numbers count every commit, and refusals do not name versions to them.
+Unrestricted readers see the snapshot as it was.

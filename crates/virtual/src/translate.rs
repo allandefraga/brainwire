@@ -57,6 +57,11 @@ pub struct TranslateOptions {
     pub visibility: Option<ReadVisibility>,
     /// `AT (VERSION => n)` on every table reference.
     pub snapshot: Option<u64>,
+    /// `snapshot` is an earlier one than the source's latest, `now`: a restricted reader sees a
+    /// node only when its row lets them in at both. `now` is absent in an `EXPLAIN` that hides
+    /// versions.
+    pub then_and_now: bool,
+    pub now: Option<u64>,
     /// A column missing here compares plainly (no type-compatibility folding).
     pub column_types: ColumnTypes,
     /// `table -> DATE / TIMESTAMP / TIMESTAMPTZ columns`. Each is read through `bw_iso` at the
@@ -1083,6 +1088,8 @@ struct Cx<'a> {
     /// One CTE per `WITH` (and the one-row `dual`, and each union of table combinations),
     /// shared by every `UNION` branch.
     ctes: Vec<(String, Vec<Select>)>,
+    /// Per vertex table, the CTE of the keys the reader may read now (`then_and_now`).
+    now_keys: BTreeMap<&'a str, String>,
     /// CTEs read more than once whose rows must be the same each time (`late_fetch`).
     materialized: Vec<String>,
     dual: bool,
@@ -1204,6 +1211,7 @@ pub fn translate(
         wh: vec![],
         clause_rels: vec![],
         ctes: vec![],
+        now_keys: BTreeMap::new(),
         materialized: vec![],
         dual: false,
         outer: vec![],
@@ -1929,7 +1937,7 @@ impl<'a> Cx<'a> {
     /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
     /// `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge survives only
     /// when both endpoints are visible.
-    fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
+    fn vertex_ref(&mut self, v: &'a VertexTable, alias: &str) -> TableRef {
         match self.label_visible(v) {
             None => {}
             Some(true) => {
@@ -1937,9 +1945,75 @@ impl<'a> Cx<'a> {
             }
             Some(false) => return self.empty_ref(v, alias),
         }
-        let args = self.visible_args(v, &|n| SqlExpr::Column(None, n.to_string()));
+        let column = |n: &str| SqlExpr::Column(None, n.to_string());
+        let args = self.visible_args(v, &column);
+        let visible = self.visible(v, args, true, &column);
         let cached = cache_node_table(&v.table);
-        self.source_ref(&v.table, cached, alias, Some(call("bw_visible", args)))
+        self.source_ref(&v.table, cached, alias, Some(visible))
+    }
+
+    /// Whether the reader may read a row of `v`, its columns read through `column` and `args` its
+    /// [`Self::visible_args`]: at the
+    /// snapshot read, and now too when that is an earlier one. `raw`: `column` reads the table
+    /// itself, whose temporal columns are not text yet.
+    fn visible(
+        &mut self,
+        v: &'a VertexTable,
+        args: Vec<SqlExpr>,
+        raw: bool,
+        column: &dyn Fn(&str) -> SqlExpr,
+    ) -> SqlExpr {
+        let then = call("bw_visible", args);
+        if !self.opts.then_and_now {
+            return then;
+        }
+        let temporal = &self.opts.temporal;
+        let dates = temporal
+            .get(&v.table)
+            .or_else(|| temporal.get(&cache_node_table(&v.table)));
+        let key = |column: &dyn Fn(&str) -> SqlExpr, raw: bool| {
+            let mut parts: Vec<SqlExpr> = v
+                .key
+                .iter()
+                .map(|k| match raw && dates.is_some_and(|d| d.contains(k)) {
+                    true => call("bw_iso", vec![column(k)]),
+                    false => column(k),
+                })
+                .collect();
+            match parts.len() {
+                1 => parts.remove(0),
+                _ => call("row", parts),
+            }
+        };
+        let keys = match self.now_keys.get(v.table.as_str()) {
+            Some(cte) => cte.clone(),
+            None => {
+                let col = |n: &str| SqlExpr::Column(None, n.to_string());
+                // The source, never the cache: that holds the earlier snapshot.
+                let from = TableRef {
+                    name: v.table.clone(),
+                    alias: String::new(),
+                    at_version: self.opts.now,
+                };
+                let args = self.visible_args(v, &col);
+                let select = Select {
+                    where_: Some(call("bw_visible", args)),
+                    ..select_of(
+                        vec![SelectItem::Expr(key(&col, true), Some("key".into()))],
+                        Some(from),
+                    )
+                };
+                let cte = self.cte("n");
+                self.ctes.push((cte.clone(), vec![select]));
+                self.now_keys.insert(&v.table, cte.clone());
+                cte
+            }
+        };
+        bin(
+            BinOp::And,
+            then,
+            SqlExpr::InKeys(bx(key(column, raw)), keys),
+        )
     }
 
     /// The `bw_visible` arguments of a row of `v`, its columns read through `column`.
@@ -2008,7 +2082,7 @@ impl<'a> Cx<'a> {
                     let nulls = nulls.map(|c| SqlExpr::IsNull(bx(c), false)).collect();
                     fold(BinOp::And, true, nulls)
                 });
-                let visible = call("bw_visible", args);
+                let visible = self.visible(v, args, false, &|n| vcol(&alias, carried.as_ref(), n));
                 parts.push(match absent {
                     Some(absent) => bin(BinOp::Or, visible, absent),
                     None => visible,

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A virtual graph over DuckLake answers as it was** at a snapshot or a date, for one transaction
+  (`brainwire_snapshot` in its metadata) or fixed in its definition. A restricted reader needs access
+  both then and now, also on a graph already fixed at a version. See
+  [Read the past](docs/virtual-graphs.md#14-read-the-past).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See
