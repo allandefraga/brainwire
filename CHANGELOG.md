@@ -8,6 +8,8 @@
 - **A variable-length pattern whose end has an indexed property** (`-[:KNOWS*1..3]-(f:Person
   {firstName: $n})`) asks the index which nodes can match once it has reached a few hundred,
   instead of reading each one. Closing a circle on the way no longer builds the path of each.
+- **Nodes at the end of a hop are read in groups.** When a query uses a property of the nodes a hop
+  leads to, up to 32 of them are read in one call, except those already in memory. Same order.
 - **Reading a node no longer reads the clock.** RocksDB timed each read for a statistic nobody saw.
 - **`shortestPath` and `allShortestPaths` search from both ends**, the smaller side first, and stop
   where they meet, instead of reading everything around the first node. Between several shortest

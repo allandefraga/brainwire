@@ -2599,7 +2599,7 @@ fn scan_relationship_index(
                     other,
                     id,
                 };
-                try_edge(ctx, expand, &row, from, edge, cf, &mut |row| {
+                try_edge(ctx, expand, &row, from, edge, cf, None, &mut |row| {
                     if filters_pass(ctx, expand_step, &row)? {
                         steps(ctx, after, row, emit)
                     } else {
@@ -2700,7 +2700,7 @@ fn scan_edges(
         }
         let mut row = row.clone();
         row[node.slot] = Val::Node(owner);
-        try_edge(ctx, expand, &row, owner, edge, cf, &mut |row| {
+        try_edge(ctx, expand, &row, owner, edge, cf, None, &mut |row| {
             if filters_pass(ctx, expand_step, &row)? {
                 steps(ctx, after, row, emit)
             } else {
@@ -3534,6 +3534,8 @@ fn hop_ok(
 }
 
 /// Try one adjacency entry of `from`; binds the relationship and target.
+/// `value` is the stored row of the target when the caller has it.
+#[allow(clippy::too_many_arguments)]
 fn try_edge(
     ctx: &Context<'_, '_>,
     expand: &Expand,
@@ -3541,6 +3543,7 @@ fn try_edge(
     from: NodeId,
     edge: EdgeRef,
     cf: Cf,
+    value: Option<&[u8]>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     let rel = relationship(from, &edge, cf);
@@ -3569,8 +3572,46 @@ fn try_edge(
     if expand.to.bound {
         rest()
     } else {
-        bind_node(ctx, &expand.to, edge.other, None, rest)
+        bind_node(ctx, &expand.to, edge.other, value, rest)
     }
+}
+
+/// Edges whose targets are read together, and the bytes of rows above which that stops: they are
+/// held while the pipeline runs.
+const HOP_BATCH: usize = 32;
+const HOP_BATCH_FROM: usize = 4;
+const HOP_BATCH_BYTES: usize = 128 << 10;
+
+/// [`try_edge`] for `held` in order, with the rows of its targets read in one call. Leaves it empty.
+fn try_edges(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    row: &[Val],
+    from: NodeId,
+    held: &mut Vec<(EdgeRef, Cf)>,
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = 0;
+    let mut each = |(edge, cf): (EdgeRef, Cf), value: Option<&[u8]>| {
+        bytes += value.map_or(0, <[u8]>::len);
+        let _scope = ctx.budget.scope();
+        try_edge(ctx, expand, row, from, edge, cf, value, next)
+    };
+    if held.len() < HOP_BATCH_FROM {
+        held.iter().try_for_each(|edge| each(*edge, None))?;
+    } else {
+        let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
+        ctx.txn
+            .with_node_rows::<Flow>(&ids, |i, value| each(held[i], value))?;
+    }
+    held.clear();
+    if bytes > HOP_BATCH_BYTES {
+        expand.to.batch.set(false);
+    }
+    Ok(())
 }
 
 /// Run the rest of the pipeline for one binding of `step`'s node. With the
@@ -3591,6 +3632,7 @@ fn bind_node(
         if value.is_none() && reads >= 2 {
             step.prefetch.set(true);
         }
+        step.batch.set(reads > 0);
         return result;
     }
     let (result, reads) = ctx
@@ -3782,17 +3824,29 @@ fn expand_from(
         if expand.no_matching_types {
             return Ok(());
         }
-        return adjacency(
+        let mut held: Vec<(EdgeRef, Cf)> = vec![];
+        adjacency(
             ctx,
             from,
             end,
             expand.direction,
             &expand.types,
             &mut |edge, cf| {
+                if end.is_none() && expand.to.batch.get() && !super::hybrid::is_virtual(edge.other)
+                {
+                    held.push((edge, cf));
+                    if held.len() == HOP_BATCH {
+                        try_edges(ctx, expand, &row, from, &mut held, next)?;
+                    }
+                    return Ok(());
+                }
+                // Edges are tried in the order they are stored.
+                try_edges(ctx, expand, &row, from, &mut held, next)?;
                 let _scope = ctx.budget.scope();
-                try_edge(ctx, expand, &row, from, edge, cf, next)
+                try_edge(ctx, expand, &row, from, edge, cf, None, next)
             },
-        );
+        )?;
+        return try_edges(ctx, expand, &row, from, &mut held, next);
     };
     if expand.nearest {
         return reach(ctx, expand, &row, from, (min, max), next);
@@ -4662,6 +4716,7 @@ mod merge_budget_tests {
                 props: vec![("title".into(), Expr::Literal(Value::Str("A".into())))],
                 access: Access::Scan,
                 prefetch: Default::default(),
+                batch: Default::default(),
             };
             node_ok(&context, &step, id, &[])
         };
@@ -4737,6 +4792,7 @@ mod merge_budget_tests {
             props: vec![],
             access: Access::Scan,
             prefetch: Default::default(),
+            batch: Default::default(),
         };
         let mut emitted = 0;
         finish(anchor(

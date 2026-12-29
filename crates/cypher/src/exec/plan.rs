@@ -184,6 +184,8 @@ pub(super) struct NodeStep {
     /// Set while this step's recent bindings read their node's row more than
     /// once: a binding then reads the row once up front and decodes from it.
     pub prefetch: RowHint,
+    /// The nodes a hop ends on are read, so their rows are fetched a batch at a time.
+    pub batch: RowHint,
 }
 
 /// A per-step hint shared by parallel workers; it only changes speed.
@@ -2271,6 +2273,7 @@ impl Planner<'_, '_, '_> {
                 props: chain[anchor].props.clone(),
                 access,
                 prefetch: RowHint::default(),
+                batch: RowHint::default(),
             }),
             filters: vec![],
         });
@@ -2320,6 +2323,7 @@ impl Planner<'_, '_, '_> {
                         props: node.props.clone(),
                         access: to_access,
                         prefetch: RowHint::default(),
+                        batch: RowHint::default(),
                     },
                     rel_props: rel.props.clone(),
                     length: rel.length,

@@ -956,6 +956,64 @@ impl<'db> Txn<'db> {
         visit(value.as_deref())
     }
 
+    /// [`Self::with_get`] for each of `ids` in order. The rows no record holds are read in one call.
+    pub fn with_node_rows<E: From<StoreError>>(
+        &self,
+        ids: &[u64],
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // The commits a snapshot holds do not depend on the key.
+        let known = self
+            .record(Cf::Node, &[0; 8])
+            .filter(|_| self.writes.is_empty());
+        let Some((records, seq, _)) = known else {
+            return ids.iter().enumerate().try_for_each(|(i, id)| {
+                self.with_get(Cf::Node, &id.to_be_bytes(), |row| visit(i, row))
+            });
+        };
+        let kept: Vec<_> = ids
+            .iter()
+            .map(|id| records.get((*id, Cf::Node, 0), seq))
+            .collect();
+        let missing: Vec<[u8; 8]> = ids
+            .iter()
+            .zip(&kept)
+            .filter(|(_, row)| row.is_none())
+            .map(|(id, _)| id.to_be_bytes())
+            .collect();
+        let mut read = if missing.is_empty() {
+            vec![]
+        } else {
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_snapshot(&self.snapshot);
+            self.db.db.batched_multi_get_cf_opt(
+                &self.db.cf(Cf::Node.name())?,
+                &missing,
+                missing.is_sorted(),
+                &options,
+            )
+        }
+        .into_iter();
+        for (i, row) in kept.into_iter().enumerate() {
+            if let Some(row) = row {
+                visit(i, row.as_deref())?;
+                continue;
+            }
+            let row = read
+                .next()
+                .expect("one result per key")
+                .map_err(StoreError::from)?;
+            if row
+                .as_ref()
+                .is_none_or(|row| row.len() <= records.longest())
+            {
+                records.put((ids[i], Cf::Node, 0), seq, row.as_deref().map(Into::into));
+            }
+            visit(i, row.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// Where this snapshot's committed rows under `key` are kept, with its commit sequence:
     /// nowhere when the store cannot say which commits the snapshot holds.
     fn record(&self, cf: Cf, key: &[u8]) -> Option<(&'db Records, u64, RecordKey)> {

@@ -91,6 +91,7 @@ pub(super) fn exists(
                 props: node.props.clone(),
                 access: Access::Bound,
                 prefetch: Default::default(),
+                batch: Default::default(),
             },
             id,
         });

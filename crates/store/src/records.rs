@@ -314,6 +314,18 @@ mod tests {
                 .unwrap();
                 assert_eq!(txn.with_get(cf, &key, read).unwrap(), plain);
             }
+            let ids = [node, node + 1, node];
+            txn.with_node_rows::<StoreError>(&ids, |i, row| {
+                let mut plain = None;
+                let key = ids[i].to_be_bytes();
+                txn.with_multi_get::<StoreError>(Cf::Node, &[key], true, |_, row| {
+                    plain = row.map(<[u8]>::to_vec);
+                    Ok(())
+                })?;
+                assert_eq!(row, plain.as_deref());
+                Ok(())
+            })
+            .unwrap();
             // Reading the page keeps it (these ACLs only look like one, so it judges nothing);
             // what was kept is what the rows say.
             for (documents, policy) in [(None, &policy), (Some(catalog), &grants)] {
