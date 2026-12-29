@@ -6,6 +6,7 @@ use brainwire_store::graph::{
 };
 mod algo;
 pub(super) use algo::KeptNet;
+mod context;
 mod falkor;
 mod fulltext;
 mod knowledge;

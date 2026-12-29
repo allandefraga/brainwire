@@ -25,9 +25,10 @@ pub const ALGO: &[&str] = &[
     "algo.eigenvectorCentrality",
 ];
 
-/// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,
-/// which takes its arguments from the row like them.
+/// Catalog and search procedures with FalkorDB names, and Neo4j's vector query and
+/// `db.context.query`, which take their arguments from the row like them.
 pub const CATALOG: &[&str] = &[
+    "db.context.query",
     "db.constraints",
     "db.showConstraints",
     "db.meta.stats",
@@ -99,6 +100,7 @@ pub fn arguments(name: &str) -> Option<&'static [Argument]> {
         return Some(table.arguments);
     }
     Some(match name {
+        "db.context.query" => &[("options", Any)],
         "db.createLabel" => &[("newLabel", String)],
         "db.idx.fulltext.queryNodes" => &[("label", String), ("query", String)],
         "db.idx.vector.queryNodes" => &[

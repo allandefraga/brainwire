@@ -439,7 +439,8 @@ the catalog calls `db.createLabel` and `db.createRelationshipType`
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
-`graph.reachable`, `graph.shortestPath`, `knowledge.rank` and the
+`graph.reachable`, `graph.shortestPath`, `knowledge.rank`,
+[`db.context.query`](context-query.md) and the
 [FalkorDB-named calls](#falkordb-procedure-names). See
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
