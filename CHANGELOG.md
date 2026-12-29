@@ -9,6 +9,9 @@
 - **`brainwire acl verify` tests a restricted login on your own graph.** It asks your queries as that
   login and again on a copy without what the login may not see, and says which answers differ and
   which would have noticed a missing check. See [Test it on your own graph](docs/node-acl.md#test-it-on-your-own-graph).
+- **Connected evidence for a question in one call, experimental** (`db.context.query`). It searches the full-text
+  and vector indexes, spreads from the hits over their relationships and returns the best records
+  with the path to each. See [Connected evidence](docs/context-query.md).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See
