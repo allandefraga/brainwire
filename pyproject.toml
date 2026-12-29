@@ -13,6 +13,7 @@ dependencies = ["neo4j>=5.28,<7"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=2.3,<3"]
+lake = ["duckdb>=1.1", "pyarrow>=15"]
 
 [project.scripts]
 brainwire-mcp = "brainwire.mcp_server:main"

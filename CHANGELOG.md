@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
+  `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
+  writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See
+  [Export to the lake](docs/lake-export.md).
 - **Memory a query frees goes back at once.** Buffers of 1 MiB or more used to stay with the process
   for some seconds after they were freed. A container of 512 MB could be killed for them while many
   clients built long texts. Loads peak lower too, and queries take the same time.

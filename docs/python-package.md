@@ -51,6 +51,7 @@ The helper uses the Python Bolt driver; it is a synchronous client.
 - [Connect an MCP client using read-only tools](agent-mcp.md).
 - [Build a graph from Python code](code-graph.md).
 - [Import application data](source-ingestion.md).
+- [Send a query result to DuckDB, DuckLake, Arrow or Parquet](lake-export.md).
 
 Each batch commits separately. `None` removes a property; omitted properties
 stay unchanged. A lost commit response has an unknown outcome: reconcile before
