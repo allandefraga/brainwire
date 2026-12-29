@@ -1,0 +1,66 @@
+{
+  "version": 2,
+  "entities": {
+    "order": {
+      "label": "Order", "time": "placed_at",
+      "dimensions": {
+        "status": {"property": "status"},
+        "placed_at": {"property": "placed_at", "type": "time"},
+        "customer": {"property": "entity_id", "via": "-[:PLACED_BY]->(:Customer)"},
+        "region": {"property": "region", "via": "-[:PLACED_BY]->(:Customer)"},
+        "segment": {"property": "segment", "via": "-[:PLACED_BY]->(:Customer)"},
+        "team": {"property": "team", "via": "-[:PLACED_BY]->(:Customer)-[:MANAGED_BY]->(:Employee)"},
+        "category": {"property": "category", "via": "-[:CONTAINS]->(:Product)"},
+        "supplier_country": {"property": "country", "via": "-[:CONTAINS]->(:Product)-[:SUPPLIED_BY]->(:Supplier)"},
+        "channel": {"property": "channel", "via": "-[:USED]->(:Campaign)"}
+      }
+    },
+    "line": {
+      "relationship": "CONTAINS", "source": "Order", "target": "Product", "time": "placed_at",
+      "dimensions": {
+        "placed_at": {"property": "placed_at", "type": "time", "from": "source"},
+        "region": {"property": "region", "from": "source", "via": "-[:PLACED_BY]->(:Customer)"},
+        "category": {"property": "category", "from": "target"},
+        "channel": {"property": "channel", "from": "source", "via": "-[:USED]->(:Campaign)"}
+      }
+    },
+    "customer": {
+      "label": "Customer",
+      "dimensions": {
+        "region": {"property": "region"},
+        "segment": {"property": "segment"},
+        "team": {"property": "team", "via": "-[:MANAGED_BY]->(:Employee)"},
+        "category": {"property": "category", "via": "<-[:PLACED_BY]-(:Order)-[:CONTAINS]->(:Product)"}
+      }
+    },
+    "ticket": {
+      "label": "Ticket", "time": "opened_at",
+      "dimensions": {
+        "severity": {"property": "severity"},
+        "opened_at": {"property": "opened_at", "type": "time"},
+        "region": {"property": "region", "via": "-[:OPENED_BY]->(:Customer)"},
+        "segment": {"property": "segment", "via": "-[:OPENED_BY]->(:Customer)"},
+        "team": {"property": "team", "via": "-[:OPENED_BY]->(:Customer)-[:MANAGED_BY]->(:Employee)"},
+        "category": {"property": "category", "via": "-[:ABOUT]->(:Product)"}
+      }
+    }
+  },
+  "metrics": {
+    "orders": {"entity": "order", "aggregation": "count"},
+    "revenue": {"entity": "order", "aggregation": "sum", "property": "amount"},
+    "average_order": {"entity": "order", "aggregation": "avg", "property": "amount"},
+    "largest_order": {"entity": "order", "aggregation": "max", "property": "amount"},
+    "late_orders": {"entity": "order", "aggregation": "count", "filters": [{"dimension": "status", "value": "late"}]},
+    "late_share": {"numerator": "late_orders", "denominator": "orders"},
+    "units": {"entity": "line", "aggregation": "sum", "property": "qty"},
+    "lines": {"entity": "line", "aggregation": "count"},
+    "customers": {"entity": "customer", "aggregation": "count"},
+    "credit": {"entity": "customer", "aggregation": "sum", "property": "credit"},
+    "revenue_per_customer": {"numerator": "revenue", "denominator": "customers"},
+    "units_per_order": {"numerator": "units", "denominator": "orders"},
+    "tickets": {"entity": "ticket", "aggregation": "count"},
+    "hours": {"entity": "ticket", "aggregation": "sum", "property": "hours"},
+    "average_hours": {"entity": "ticket", "aggregation": "avg", "property": "hours"},
+    "tickets_per_customer": {"numerator": "tickets", "denominator": "customers"}
+  }
+}

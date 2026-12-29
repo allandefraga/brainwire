@@ -51,6 +51,8 @@ confiável.
 | `brainwire_schema` | Comece aqui. Labels, propriedades, descrições, relações e índices de texto que o leitor pode ver. Com um `label`, só aquele tipo e as propriedades que os 100 primeiros registros visíveis têm. Um esquema grande demais volta como lista de labels. |
 | `brainwire_search` | Busca por palavras em um índice full-text, melhor resultado primeiro. |
 | `brainwire_cypher` | Roda uma consulta Cypher só de leitura. Existe apenas com `--allow-cypher`. |
+| `brainwire_metrics` | Lista as [métricas com nome](semantic-metrics.md): significado e dimensões. Existe apenas com `--metrics ARQUIVO`. |
+| `brainwire_metric_query` | Responde com essas métricas, por grupo, período e filtro. Existe apenas com `--metrics ARQUIVO`. |
 | `brainwire_nodes` | Lê nós visíveis por label e IDs explícitos. |
 | `brainwire_search_text` | Filtra até 100 IDs explícitos por um trecho de texto em um campo, sem diferenciar maiúsculas. |
 | `brainwire_neighbors` | Lê vizinhos visíveis por um tipo de relação explícito. |

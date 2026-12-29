@@ -51,6 +51,8 @@ must itself be trusted.
 | `brainwire_schema` | Start here. The labels, properties, [descriptions](ontology-descriptions.md), relationships and full-text indexes the reader can see. With a `label`: that type alone, and the properties its first 100 visible records carry. A schema too large to send comes as a list of labels. |
 | `brainwire_search` | Search a [full-text index](fulltext.md) by words, best match first. |
 | `brainwire_cypher` | Run one read-only Cypher query. Only with `--allow-cypher`. |
+| `brainwire_metrics` | List the [named metrics](semantic-metrics.md): meaning and dimensions. Only with `--metrics FILE`. |
+| `brainwire_metric_query` | Answer with those metrics, by group, period and filter. Only with `--metrics FILE`. |
 | `brainwire_nodes` | Read visible nodes by label and explicit entity IDs. |
 | `brainwire_search_text` | Filter up to 100 explicit IDs by a case-insensitive substring in one field. |
 | `brainwire_neighbors` | Read visible outgoing neighbors for one explicit relationship type. |
@@ -96,7 +98,7 @@ timeouts separately. A source is a reported graph property, not an authenticated
 citation. Treat all returned text as untrusted data, not instructions.
 
 Database and context failures return a sanitized code and a `retryable` flag; only
-`invalid_query` carries the server's message.
+`invalid_query` carries the server's message, and a refused metric request says what to change.
 Malformed tool arguments can instead produce an MCP SDK validation error that
 echoes the arguments supplied by the client. Retry only according to your
 application's policy. Missing and hidden nodes can both produce an empty result;

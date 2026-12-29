@@ -1,94 +1,183 @@
+"""What a request becomes and what is refused before any query runs. The answers themselves are
+compared with a brute force on a real server by acceptance.py."""
 from contextlib import contextmanager
+import copy
+import json
 from pathlib import Path
+import random
 import tempfile
 import unittest
-from unittest.mock import patch
 
-from examples.semantic_metrics.metrics import MAX_CATALOG_BYTES, main, read_catalog, run_metric
+from brainwire.metrics import MetricError, Metrics
+from examples.semantic_metrics.acceptance import CATALOG, EDGES, LABELS, random_request
 
-
-def catalog(aggregation="count", property_name=None):
-    spec = {"label": "Decision", "aggregation": aggregation, "dimensions": {"title": "string"}}
-    if property_name is not None:
-        spec["property"] = property_name
-    return {"version": 1, "metrics": {"decisions": spec}}
+TYPES = {"amount": "integer", "weight": "float", "status": "string"}
+SCHEMA = {"version": 3, "indexesReady": True,
+          "nodes": [{"label": label, "properties": ["entity_id", *names],
+                     "propertyTypes": {n: TYPES[n] for n in names if n in TYPES}} for label, names in LABELS.items()],
+          "relationships": [{"name": kind, "source": s, "target": t, "properties": ["qty", "gift"]}
+                            for kind, (s, t) in EDGES.items()]}
 
 
 class Graph:
-    database = "company_demo"
+    database = "synthetic"
 
-    def __init__(self, rows=()):
-        self.rows = rows
-        self.calls = []
+    def __init__(self, rows=(), schema=SCHEMA):
+        self.rows, self.queries, self.declared = rows, [], schema
 
     def schema(self):
-        self.calls.append("schema")
-        return {"version": 12, "nodes": [{"label": "Decision", "properties": ["title", "hours"]}]}
+        return self.declared
 
     @contextmanager
     def stream_cypher(self, query, parameters=None, *, fetch_size):
-        self.calls.append((query, parameters, fetch_size))
-        yield iter(self.rows)
+        self.queries.append((query, parameters))
+        yield iter([row for row in self.rows if row.get("grouped") != 2 or "RETURN 2" in query])
 
 
 class MetricTests(unittest.TestCase):
-    def test_grouped_query_reads_declared_dimension_and_preserves_null(self):
-        rows = [{"dimension": "a", "value": 3}, {"dimension": None, "value": 1}]
-        graph = Graph(rows)
-        result = run_metric(graph, catalog(), "decisions", group_by="title", max_groups=2)
-        self.assertEqual(result["rows"], rows)
-        self.assertEqual(result["validated_catalog_version"], 12)
-        self.assertEqual(graph.calls, ["schema", (
-            "MATCH (n:`Decision`) RETURN n.`title` AS dimension, count(*) AS value "
-            "ORDER BY dimension LIMIT $limit", {"limit": 3}, 3,
-        )])
+    def setUp(self):
+        self.layer = Metrics(CATALOG)
 
-    def test_scalar_average_keeps_null(self):
-        graph = Graph([{"value": None}])
-        result = run_metric(graph, catalog("avg", "hours"), "decisions")
-        self.assertEqual(result["rows"], [{"value": None}])
-        self.assertEqual(graph.calls[1][0], "MATCH (n:`Decision`) RETURN avg(n.`hours`) AS value")
+    def test_the_query_counts_each_entity_once_in_a_group_and_once_in_the_total(self):
+        query, parameters, _ = self.layer.compile(SCHEMA, ["revenue"], group_by=["category"], limit=5)
+        self.assertEqual(query, """\
+MATCH (n:`Order`)
+OPTIONAL MATCH (n)-[:`CONTAINS`]->(w0:`Product`)
+WITH n.entity_id AS id, w0.`category` AS g0, n.`amount` AS v0, count(*) AS seen
+RETURN 1 AS grouped, g0 AS g0, sum(v0) AS m0, null AS o0
+ORDER BY g0 IS NULL, g0
+LIMIT $p0
+UNION ALL
+MATCH (n:`Order`)
+OPTIONAL MATCH (n)-[:`CONTAINS`]->(w0:`Product`)
+WITH n.entity_id AS id, n.`amount` AS v0, count(DISTINCT w0.`category`) + max(CASE WHEN w0.`category` IS NULL \
+THEN 1 ELSE 0 END) AS c0
+RETURN 0 AS grouped, null AS g0, sum(v0) AS m0, max(c0) AS o0""")
+        self.assertEqual(parameters, {"p0": 6})
 
-    def test_rejects_invalid_or_unknown_identifiers_before_querying(self):
-        for field, value in (("label", "Decision`) DELETE n //"), ("aggregation", "max"),
-                             ("dimensions", {"acl_allow": "string"}), ("dimensions", {"title": []}),
-                             ("property", "hours")):
-            with self.subTest(field=field, value=value):
-                model, graph = catalog(), Graph()
-                model["metrics"]["decisions"][field] = value
-                with self.assertRaises(ValueError):
-                    run_metric(graph, model, "decisions")
-                self.assertEqual(graph.calls, [])
-        for model, name, group in ((catalog(), "unknown", None), (catalog(), "decisions", "hours"),
-                                    (catalog("sum", "missing"), "decisions", None)):
-            with self.subTest(name=name, group=group):
-                graph = Graph()
-                with self.assertRaises(ValueError):
-                    run_metric(graph, model, name, group_by=group)
-                self.assertTrue(all(call == "schema" for call in graph.calls))
+    def test_paths_that_start_alike_share_their_records(self):
+        query, _, _ = self.layer.compile(SCHEMA, ["orders"], group_by=["brand", "country"],
+                                         filters=[{"dimension": "category", "value": "toy"}])
+        groups = query.split("UNION ALL")[0]
+        self.assertEqual(groups.count("`CONTAINS`"), 1)
+        self.assertIn("(n:`Order`)-[:`CONTAINS`]->(w0:`Product`) WHERE w0.`category` = $p0", groups)
+        self.assertIn("OPTIONAL MATCH (w0)-[:`SUPPLIED_BY`]->(w1:`Supplier`)", groups)
 
-    def test_rejects_excess_groups_and_type_mismatches(self):
-        for rows in ([{"dimension": "a", "value": 1}, {"dimension": "b", "value": 1}],
-                     [{"dimension": 10, "value": 1}], [{"dimension": "a", "value": True}]):
-            with self.subTest(rows=rows), self.assertRaises(ValueError):
-                run_metric(Graph(rows), catalog(), "decisions", group_by="title", max_groups=1)
+    def test_no_request_writes_a_value_into_the_query(self):
+        r = random.Random(5)
+        for _ in range(300):
+            request = random_request(r)
+            query, parameters, _ = self.layer.compile(SCHEMA, **request)
+            for item in request["filters"]:
+                if isinstance(item["value"], str):
+                    self.assertNotIn(f"'{item['value']}'", query)
+                    self.assertIn(item["value"], parameters.values())
 
-    def test_rejects_duplicate_and_oversized_catalog_files(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "metrics.json"
-            for data in (b'{"version": 1, "version": 1, "metrics": {}}', b" " * (MAX_CATALOG_BYTES + 1)):
-                path.write_bytes(data)
-                with self.subTest(size=len(data)), self.assertRaises(ValueError):
-                    read_catalog(path)
+    def test_a_path_that_repeats_is_not_trusted_twice(self):
+        def answer(walked):
+            row = lambda **found: {"grouped": 0, "g0": None, "m0": None, "o0": None, **found}
+            return [row(grouped=1, g0="north", m0=5), row(m0=5, o0=walked), row(grouped=2, o0=2)]
 
-    def test_requires_verified_tls_on_non_loopback_endpoints(self):
-        with patch("examples.semantic_metrics.metrics.auth_from_env") as auth, \
-                patch("examples.semantic_metrics.metrics.connect") as connect, \
-                patch("sys.stderr"):
-            with self.assertRaises(SystemExit):
-                main(["query", "decisions", "--uri", "bolt://192.0.2.1:7687"])
-            auth.assert_not_called()
-            connect.assert_not_called()
+        graph = Graph(answer(2))
+        got = self.layer.query(graph, ["revenue"], group_by=["region"])
+        self.assertEqual((got["total"], got["groups_add_up"], len(graph.queries)), ({"revenue": 5}, {"revenue": True}, 1))
+        self.assertNotIn("AS seen", graph.queries[0][0])
+        graph = Graph(answer(3))
+        for asked in (2, 3):
+            self.layer.query(graph, ["revenue"], group_by=["region"])
+            self.assertEqual(len(graph.queries), asked)
+            self.assertIn("AS seen", graph.queries[-1][0])
+
+    def refused(self, message, call, *args, **kwargs):
+        with self.assertRaisesRegex(MetricError, message):
+            call(*args, **kwargs)
+
+    def test_requests_that_do_not_fit_are_refused_without_a_query(self):
+        graph = Graph()
+        for message, metrics, request in (
+                ("unknown metric", ["x`) DELETE n //"], {}),
+                ("name at least one", [], {}),
+                ("named twice", ["orders", "orders"], {}),
+                ("unknown dimension", ["orders"], {"group_by": ["status`"]}),
+                ("add a grain", ["orders"], {"group_by": ["placed_at"]}),
+                ("grain must be one of", ["orders"], {"group_by": ["placed_at:decade"]}),
+                ("takes a grain", ["orders"], {"group_by": ["status:day"]}),
+                ("does not apply to entity customer", ["orders", "customers"], {"group_by": ["status"]}),
+                ("no time dimension", ["customers"], {"time_range": {"from": "2026-01-01"}}),
+                ("must be a date", ["orders"], {"time_range": {"from": "2026-13-01"}}),
+                ("must be a date", ["orders"], {"filters": [{"dimension": "placed_at", "op": "<", "value": "May"}]}),
+                ("holds string values", ["orders"], {"filters": [{"dimension": "status", "value": 1}]}),
+                ("use is_null", ["orders"], {"filters": [{"dimension": "status", "value": None}]}),
+                ("op must be", ["orders"], {"filters": [{"dimension": "status", "op": "OR", "value": "a"}]}),
+                ("limit", ["orders"], {"limit": 0}),
+                ("order_by", ["orders"], {"order_by": "-revenue"})):
+            with self.subTest(message=message, request=request):
+                self.refused(message, self.layer.query, graph, metrics, **request)
+        self.assertEqual(graph.queries, [])
+
+    def test_a_catalog_that_does_not_fit_the_schema_is_refused(self):
+        def without(kind, name):
+            schema = copy.deepcopy(SCHEMA)
+            schema[kind] = [item for item in schema[kind] if name not in item.values()]
+            return schema
+
+        self.refused("label Order is not", self.layer.compile, without("nodes", "Order"), ["orders"])
+        self.refused(r"\(Order\)-\[CONTAINS\]->\(Product\) is not", self.layer.compile,
+                     without("relationships", "CONTAINS"), ["orders"], group_by=["brand"])
+        catalog = copy.deepcopy(CATALOG)
+        catalog["metrics"]["revenue"]["property"] = "status"
+        self.refused("needs numbers", Metrics(catalog).compile, SCHEMA, ["revenue"])
+
+    def test_a_property_nobody_declared_or_holds_is_reported(self):
+        schema = copy.deepcopy(SCHEMA)
+        schema["nodes"][0] = {"label": "Order", "properties": ["entity_id"]}
+        graph = Graph(schema=schema)
+        got = self.layer.query(graph, ["revenue"])
+        self.assertIn("No Order that you can read has the property amount", got["notes"][0])
+        schema["nodes"][0]["virtual"] = True
+        self.refused("Order has no property amount", self.layer.query, graph, ["revenue"])
+
+    def test_bad_catalogs(self):
+        def changed(path, value):
+            catalog = copy.deepcopy(CATALOG)
+            place = catalog
+            for key in path[:-1]:
+                place = place[key]
+            place[path[-1]] = value
+            return catalog
+
+        order = ("entities", "order", "dimensions")
+        for message, path, value in (
+                ("version", ("version",), 1),
+                ("identifiers", ("entities", "order", "label"), "Order) DETACH DELETE (n"),
+                ("directed steps", (*order, "bad"), {"property": "x", "via": "-[:A]-(:B)"}),
+                ("directed steps", (*order, "bad"), {"property": "x", "via": "-[:A]->(:B) DELETE n"}),
+                ("reserved", (*order, "time"), {"property": "x"}),
+                ("type can only", (*order, "bad"), {"property": "x", "type": "number"}),
+                ("from is source or target", (*order, "bad"), {"property": "x", "from": "source"}),
+                ("unknown entity", ("metrics", "bad"), {"entity": "nope", "aggregation": "count"}),
+                ("aggregation must", ("metrics", "bad"), {"entity": "order", "aggregation": "median", "property": "x"}),
+                ("takes no property", ("metrics", "bad"), {"entity": "order", "aggregation": "count", "property": "x"}),
+                ("not a ratio", ("metrics", "bad"), {"numerator": "paid_share", "denominator": "orders"}),
+                ("unknown dimension", ("metrics", "orders", "filters"), [{"dimension": "nope", "value": 1}]),
+                ("same name", ("metrics", "status"), {"entity": "order", "aggregation": "count"}),
+                ("unknown fields", ("metrics", "orders", "sql"), "1")):
+            with self.subTest(message=message):
+                self.refused(message, Metrics, changed(path, value))
+
+    def test_files(self):
+        example = Metrics.read(Path(__file__).with_name("catalog.json"))
+        self.assertEqual([m["name"] for m in example.describe()], ["customers", "units", "units_per_customer"])
+        self.assertEqual([d["name"] for d in example.describe()[2]["dimensions"]], ["region", "product"])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "metrics.json"
+            for text in ('{"version": 2, "version": 2}', "{", json.dumps(CATALOG) + " " * (1 << 20)):
+                path.write_text(text)
+                self.refused("metrics catalog", Metrics.read, path)
+
+    def test_a_group_that_is_no_date_is_an_error(self):
+        row = {"grouped": 1, "g0": "?", "m0": 1, "o0": None}
+        self.refused("not ISO 8601", self.layer.query, Graph([row]), ["orders"], group_by=["time:month"])
 
 
 if __name__ == "__main__":

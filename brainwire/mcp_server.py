@@ -8,8 +8,9 @@ import stat
 from urllib.parse import urlsplit
 
 from .connection import connect
-from .context import ContextClient, ContextLimitError
+from .context import ContextClient, ContextLimitError, _check_json_size
 from .client import MemoryPressureError
+from .metrics import MetricError, Metrics
 
 
 def _error(code, retryable=False):
@@ -21,6 +22,11 @@ def _read(operation, *args, **kwargs):
         return {"ok": True, "context": operation(*args, **kwargs)}
     except ContextLimitError:
         return _error("context_limit")
+    except MetricError as error:
+        # Written here from the catalog's names and the caller's words, never from data.
+        result = _error("invalid_request")
+        result["error"]["message"] = str(error)[:1000]
+        return result
     except (ValueError, TypeError):
         return _error("invalid_request")
     except MemoryPressureError:
@@ -64,7 +70,7 @@ def _query(operation, *args, **kwargs):
     return result
 
 
-def create_server(graph, cypher=False):
+def create_server(graph, cypher=False, metrics=None):
     """Build tools; the caller owns the connected graph and its credentials."""
     try:
         from mcp.server import MCPServer
@@ -132,6 +138,31 @@ def create_server(graph, cypher=False):
         return _read(context.evidence, label, entity_ids, source_fields=source_fields,
                      properties=properties, limit=limit, max_bytes=max_bytes)
 
+    if metrics:
+        layer = metrics
+
+        def bounded(value, max_bytes=1 << 20):
+            _check_json_size(value, max_bytes, "metrics exceed max_bytes")
+            return value
+
+        @server.tool(annotations=annotations)
+        def brainwire_metrics() -> dict:
+            """List the named metrics: what each means and the dimensions that split or filter it.
+            Prefer them to counting records yourself."""
+            return _read(lambda: bounded({"metrics": metrics.describe()}))
+
+        @server.tool(annotations=annotations)
+        def brainwire_metric_query(metrics: list[str], group_by: list[str] = (), filters: list[dict] = (),
+                                   time_range: dict | None = None, order_by: str | None = None,
+                                   limit: int = 50, max_bytes: int = 65536) -> dict:
+            """Answer with metrics from brainwire_metrics. group_by takes dimensions; a time one needs a
+            grain, as in "time:month" (day, week, month, quarter, year). filters: {dimension, op, value},
+            op one of = != < <= > >= in is_null. time_range: {from, to}, to is not included. order_by:
+            "-revenue" for largest first. Use total, not the sum of the groups."""
+            return _read(lambda: bounded(layer.query(
+                graph, metrics, group_by=group_by, filters=filters, time_range=time_range,
+                order_by=order_by, limit=limit), max_bytes))
+
     return server
 
 
@@ -197,6 +228,7 @@ def main(argv=None):
     parser.add_argument("--auth-file", default=os.environ.get("BRAINWIRE_BOLT_AUTH_FILE"))
     parser.add_argument("--allow-cypher", action="store_true",
                         help="add a tool that runs read-only Cypher written by the agent")
+    parser.add_argument("--metrics", help="JSON file of named metrics; adds the tools that list and query them")
     parser.add_argument("--tls-ca", help="PEM CA file for a verified bolt:// connection")
     args = parser.parse_args(argv)
     try:
@@ -208,12 +240,15 @@ def main(argv=None):
             raise ValueError("set --auth-file or BRAINWIRE_BOLT_AUTH_FILE")
         uri, options = _transport(args.uri, args.tls_ca)
         auth = _auth(args.auth_file)
+        metrics = Metrics.read(args.metrics) if args.metrics else None
         with connect(uri, args.database, auth=auth, connection_timeout=5,
                      connection_acquisition_timeout=5, max_connection_pool_size=4,
                      max_transaction_retry_time=0, **options) as graph:
-            create_server(graph, args.allow_cypher).run(transport="stdio")
+            create_server(graph, args.allow_cypher, metrics).run(transport="stdio")
     except KeyboardInterrupt:
         return 0
+    except MetricError as error:
+        parser.exit(1, f"{error}\n")
     except Exception:
         parser.exit(1, "Brainwire MCP could not start or the session failed; check operator configuration.\n")
     return 0

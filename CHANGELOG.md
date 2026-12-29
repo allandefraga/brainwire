@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Named metrics over a graph** (`brainwire.metrics`, and two MCP tools with `--metrics`). A catalog says
+  what "revenue" is; a request splits it by what a path reaches, each record counted once in a group and
+  once in the total. Replaces the `semantic_metrics` example and its catalog format. See
+  [Named metrics](docs/semantic-metrics.md).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See

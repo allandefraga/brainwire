@@ -57,7 +57,7 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | --- | --- |
 | Knowledge graph | Connect projects to decisions and supporting records in the [company graph](../examples/company_brain/README.md). |
 | Event timeline | Model events and query their connections in order. [Temporal data](temporal-data.md) |
-| Semantic metrics | Define a named, read-only calculation over a node type. [Semantic metrics example](semantic-metrics.md) |
+| Semantic metrics | Define a metric once and split it by what a path reaches, without counting twice. [Named metrics](semantic-metrics.md) |
 | Code exploration | Explore links across code symbols and files. [Code graph](code-graph.md) |
 | Agent context | Retrieve connected records and their sources for an agent. [Agent quickstart](agent-quickstart.md) · [MCP adapter](agent-mcp.md) · [MCP em português](agent-mcp.pt-BR.md) · [Context and reranking](context-api.md) |
 
