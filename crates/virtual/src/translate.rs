@@ -3035,9 +3035,9 @@ impl<'a> Cx<'a> {
                 let a = self.arg(args, 0)?;
                 Self::want_string(name, &a)?;
                 let f = if matches!(name, "tolower" | "lower") {
-                    "lower"
+                    "bw_lower"
                 } else {
-                    "upper"
+                    "bw_upper"
                 };
                 let n = a.nullable;
                 let e = self.sx(a.e);
@@ -3353,57 +3353,20 @@ impl<'a> Cx<'a> {
                 Self::want_number(name, &a)?;
                 let mut n = a.nullable;
                 let x = SqlExpr::Cast(bx(self.sx(a.e)), "DOUBLE".into());
-                let floor = call("floor", vec![x.clone()]);
-                let half = self.bind(Value::Float(0.5));
-                let one = self.bind(Value::Float(1.0));
-                let up = SqlExpr::Case {
-                    operand: None,
-                    whens: vec![(
-                        bin(BinOp::Ge, bin(BinOp::Sub, x.clone(), floor.clone()), half),
-                        bin(BinOp::Add, floor.clone(), one),
-                    )],
-                    else_: Some(bx(floor)),
+                let p = match args.get(1) {
+                    Some(p) => {
+                        let p = self.expr(p)?;
+                        if matches!(p.ty, Ty::Known(k) if k != Integer) {
+                            return semantic(
+                                "round does not accept a non-integer precision".into(),
+                            );
+                        }
+                        n |= p.nullable;
+                        self.sx(p.e)
+                    }
+                    None => self.bind(Value::Int(0)),
                 };
-                let Some(p) = args.get(1) else {
-                    return Ok(Tx::sql(up, k(Float), n));
-                };
-                let p = self.expr(p)?;
-                if matches!(p.ty, Ty::Known(k) if k != Integer) {
-                    return semantic("round does not accept a non-integer precision".into());
-                }
-                n |= p.nullable;
-                let p = self.sx(p.e);
-                let zero = self.bind(Value::Int(0));
-                let max = self.bind(Value::Int(308));
-                let msg = self.bind(Value::Str(
-                    "round precision must be between 0 and 2147483647".into(),
-                ));
-                // ponytail: past 308 decimals x is returned as is; the stored engine still
-                // rounds subnormals up to 324.
-                let e = SqlExpr::Case {
-                    operand: None,
-                    whens: vec![
-                        (
-                            bin(
-                                BinOp::And,
-                                SqlExpr::IsNull(bx(x.clone()), true),
-                                bin(BinOp::Lt, p.clone(), zero.clone()),
-                            ),
-                            call("error", vec![msg]),
-                        ),
-                        (SqlExpr::IsNull(bx(p.clone()), false), SqlExpr::Null),
-                        (bin(BinOp::Eq, p.clone(), zero), up),
-                        (bin(BinOp::Gt, p.clone(), max.clone()), x.clone()),
-                    ],
-                    // Capped first: DuckDB may fold the cast of a constant before the CASE.
-                    else_: Some(bx(call(
-                        "round",
-                        vec![
-                            x,
-                            SqlExpr::Cast(bx(call("least", vec![p, max])), "INTEGER".into()),
-                        ],
-                    ))),
-                };
+                let e = call("bw_round", vec![x, SqlExpr::Cast(bx(p), "BIGINT".into())]);
                 Ok(Tx::sql(e, k(Float), n))
             }
             "coalesce" => {

@@ -58,6 +58,8 @@
 - **A key is looked up in every label when the pattern does not name one.**
   `MATCH (n:Post|Comment {entity_id: $id})` and `MATCH (n {entity_id: $id})`, with `=` or `IN`,
   read the whole graph and now read only the nodes with that key. Same answers, in the same order.
+- **`toUpper`, `toLower` and `round` answer the same on a virtual graph as on a stored one.** `toUpper('ß')`
+  is `SS` and `round(0.15, 1)` is `0.2` on both: they are now the same code, not the source's own function.
 - **Conversions and aggregates that differed from Neo4j.** Found by running 110,000 random
   statements on both, 8,000 of them writes compared by the whole graph they left. `stdev` and
   `stdevp` of no value are `null`, not 0, and of equal values exactly 0. `trim`, `ltrim`, `rtrim`

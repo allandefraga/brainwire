@@ -137,11 +137,14 @@ graph LR
   ```
 
 - **DuckLake:**
-  `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
+  `{"kind":"ducklake","catalog":"sqlite:/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
   (`snapshot` is `"latest"`, a version number or a date, see
   [section 14](#14-read-the-past); the latest is resolved once per Bolt
-  transaction). The catalog may be a SQLite or DuckDB file or a Postgres
-  database, and the data may be on object storage:
+  transaction). The catalog may be a SQLite file (`sqlite:` and its path), a
+  DuckDB file (the path alone) or a Postgres database, and the data may be on
+  object storage. Keep a SQLite catalog on a disk of the machine or a Docker
+  volume: over a folder that Docker Desktop shares from a Mac, each read of it
+  is slow.
 
   ```json
   {"kind": "ducklake", "snapshot": "latest",
@@ -582,7 +585,8 @@ calls one of these functions is evaluated locally, never in a warehouse.
 
 The numeric functions also answer as the stored engine: `round`, `ceil`,
 `floor` and `sqrt` return a float (an integer argument too), `round(x)` rounds
-half up (`round(-2.5)` is `-2.0`), `round(x, precision)` refuses a negative
+half up (`round(-2.5)` is `-2.0`), `round(x, precision)` rounds the decimal
+half away from zero (`round(0.15, 1)` is `0.2`) and refuses a negative
 precision, `sqrt` of a negative number is NaN and `sign` returns an integer (0
 for NaN). They apply over aggregates too: `round(sum(g.valor) * 100) / 100`.
 

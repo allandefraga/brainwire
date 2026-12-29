@@ -365,6 +365,97 @@ impl VScalar for FloatText {
     }
 }
 
+/// `bw_lower(text)` and `bw_upper(text)`: the stored engine's case mapping (`ß` to `SS`), where
+/// DuckDB maps one character to one character.
+struct CaseText<const UPPER: bool>;
+
+impl<const UPPER: bool> VScalar for CaseText<UPPER> {
+    type State = ();
+
+    fn invoke(
+        _: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let n = input.len();
+        let column = input.flat_vector(0);
+        // SAFETY: the signature is VARCHAR; the slice covers `n` rows.
+        let values = unsafe { column.as_slice_with_len::<duckdb_string_t>(n) };
+        let mut out = output.flat_vector();
+        for (row, v) in values.iter().enumerate() {
+            if column.row_is_null(row as u64) {
+                out.set_null(row);
+                continue;
+            }
+            let mut v = *v;
+            let mut text = DuckString::new(&mut v);
+            let text = text.as_str();
+            let mapped = if UPPER {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            };
+            out.insert(row, mapped.as_str());
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        vec![ScalarFunctionSignature::exact(
+            vec![LogicalTypeId::Varchar.into()],
+            LogicalTypeId::Varchar.into(),
+        )]
+    }
+}
+
+/// `bw_round(x, precision)`: the stored engine's `round`, where DuckDB rounds the binary value
+/// (0.15 to 0.1). NULL when either argument is.
+struct Round;
+
+impl VScalar for Round {
+    type State = ();
+
+    fn invoke(
+        _: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let n = input.len();
+        let (x, precision) = (input.flat_vector(0), input.flat_vector(1));
+        // SAFETY: the signature is (DOUBLE, BIGINT) -> DOUBLE; each slice covers `n` rows.
+        let (xs, ps) = unsafe {
+            (
+                x.as_slice_with_len::<f64>(n),
+                precision.as_slice_with_len::<i64>(n),
+            )
+        };
+        let mut out = output.flat_vector();
+        for row in 0..n {
+            if x.row_is_null(row as u64) || precision.row_is_null(row as u64) {
+                out.set_null(row);
+                continue;
+            }
+            let p = i32::try_from(ps[row])
+                .ok()
+                .and_then(|p| u32::try_from(p).ok())
+                .ok_or("round precision must be between 0 and 2147483647")?;
+            // SAFETY: as above.
+            unsafe {
+                out.as_mut_slice_with_len::<f64>(n)[row] =
+                    brainwire_cypher::round_number(xs[row], p)
+            };
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        vec![ScalarFunctionSignature::exact(
+            vec![LogicalTypeId::Double.into(), LogicalTypeId::Bigint.into()],
+            LogicalTypeId::Double.into(),
+        )]
+    }
+}
+
 pub struct DuckSource {
     base: Mutex<Connection>,
     registry: Registry,
@@ -1342,6 +1433,12 @@ impl DuckSource {
         conn.register_scalar_function::<IsoText>("bw_iso")
             .map_err(src)?;
         conn.register_scalar_function::<FloatText>("bw_float_text")
+            .map_err(src)?;
+        conn.register_scalar_function::<CaseText<false>>("bw_lower")
+            .map_err(src)?;
+        conn.register_scalar_function::<CaseText<true>>("bw_upper")
+            .map_err(src)?;
+        conn.register_scalar_function::<Round>("bw_round")
             .map_err(src)?;
         conn.register_scalar_function::<UtcText>("bw_utc")
             .map_err(src)?;

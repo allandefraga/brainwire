@@ -886,7 +886,7 @@ fn fits_integer(value: f64) -> bool {
 
 // Cypher keeps ties towards +infinity at precision zero, and away from zero
 // at positive precision. Splitting the scale avoids overflowing 10^precision.
-fn round_number(x: f64, precision: u32) -> f64 {
+pub fn round_number(x: f64, precision: u32) -> f64 {
     if !x.is_finite() || precision > 324 {
         return x;
     }

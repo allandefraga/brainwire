@@ -407,10 +407,13 @@ fn refs(s: &mut Select) -> Vec<&mut TableRef> {
 
 /// Scalar functions the translator emits (labels, keys, properties, conversions): one value
 /// per row. Any other name may aggregate or multiply rows.
-const ROW_FUNCTIONS: [&str; 30] = [
+const ROW_FUNCTIONS: [&str; 33] = [
     "abs",
     "bw_float_text",
     "bw_iso",
+    "bw_lower",
+    "bw_round",
+    "bw_upper",
     "bw_utc",
     "bw_visible",
     "coalesce",

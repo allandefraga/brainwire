@@ -12,7 +12,7 @@ mod eval;
 mod fair;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
-pub use eval::float_text;
+pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
 mod parallel;
