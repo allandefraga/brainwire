@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Import a Neo4j or FalkorDB graph with one command** (`python -m brainwire.graph_import`). It reads the
+  schema, copies nodes and relationships through a bulk session in bounded memory, recreates the indexes
+  Brainwire supports, lists what does not carry over, and `--verify` compares counts and a digest of every
+  property. See [Import a graph](docs/import-graph.md).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See
