@@ -9,7 +9,7 @@ RUN find crates -type f ! -name Cargo.toml -delete && find crates -type d -empty
     for c in crates/*; do mkdir -p "$c/src" && touch "$c/src/lib.rs"; done && \
     rm crates/server/src/lib.rs && echo 'fn main() {}' > crates/server/src/main.rs && \
     mkdir crates/cypher/benches && echo 'fn main() {}' > crates/cypher/benches/baseline.rs && \
-    sed -i 's/^version = .*/version = "0.0.0"/' crates/*/Cargo.toml && \
+    sed -i 's/^version = .*/version = "0.0.0"/' Cargo.toml && \
     sed -i '/^name = "brainwire-/{n;s/.*/version = "0.0.0"/}' Cargo.lock
 
 FROM rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546 AS builder
