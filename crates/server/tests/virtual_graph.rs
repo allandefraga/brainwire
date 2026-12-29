@@ -269,6 +269,38 @@ fn create_status_drop_round_trip() {
 }
 
 #[test]
+fn a_draft_is_what_create_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    source(
+        &root.join("crm.duckdb"),
+        "CREATE TABLE customers AS SELECT i AS id, 'n' || i AS name, 's' AS api_token
+           FROM range(5) t(i);
+         CREATE TABLE orders AS SELECT i AS id, i % 5 AS customer_id FROM range(20) t(i);",
+    );
+    let out = run(root, &["vgraph", "draft", "crm.duckdb"]);
+    let notes = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        notes.contains("high confidence: (:Order)-[:CUSTOMER]->(:Customer)"),
+        "{notes}"
+    );
+    assert!(notes.contains("skipped customers.api_token"), "{notes}");
+    std::fs::write(root.join("crm.json"), ok(out)).unwrap();
+    // Nothing was stored.
+    assert!(!root.join("data/.vgraphs").join("crm.json").exists());
+    assert!(!ok(run(root, &["vgraph", "list"])).contains("crm"));
+    ok(run(
+        root,
+        &["vgraph", "create", "crm", "--mapping", "crm.json"],
+    ));
+    let status = ok(run(root, &["vgraph", "status", "crm", "--json"]));
+    assert!(
+        status.contains("\"CUSTOMER\":0") || status.contains("\"CUSTOMER\": 0"),
+        "{status}"
+    );
+}
+
+#[test]
 fn create_refuses_invalid_mapping_and_name_clash() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

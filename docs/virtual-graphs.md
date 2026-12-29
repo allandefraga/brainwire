@@ -358,6 +358,47 @@ ungoverned graph must declare none (see [permissions](#6-permissions)). Each
 `acl` field but `document_id` is a column name or a constant the same for every
 row, `{"const": ...}` (a list of strings; a string for `source_table`).
 
+### Draft it from the source
+
+`vgraph draft` reads the tables and prints a first mapping, with the reasons on
+stderr. It creates nothing.
+
+```sh
+brainwire vgraph draft /data/shop.duckdb > shop.json
+brainwire vgraph draft ducklake:/data/lake.ducklake --data-path /data/lake > lake.json
+brainwire vgraph draft source.json > files.json   # any duckdb, ducklake or files "source" object
+```
+
+```mermaid
+flowchart LR
+  T["tables and columns"] --> K["keys: declared, or named<br/>like one and unique"]
+  K --> N["links: declared, or named<br/>after a table or its key"]
+  N --> C["values looked up<br/>in that table"]
+  C --> M["mapping JSON"]
+  C --> W["reason and confidence<br/>of each link"]
+```
+
+```text
+high confidence: (:Order)-[:CUSTOMER]->(:Customer) by orders(customer_id): it is named after the table; 100 of 100 values are there
+left out imported_notes(customer_id) -> customers: it is named after the table, but only 0 of 50 values are there
+undecided tasks(owner_id): its values are all keys of employees, customers; no name says which
+```
+
+- **Confidence.** `high`: a declared foreign key, or a clear name whose values are
+  (nearly) all there. `medium`: a partial name, or a text column whose every value
+  is a key of one table only. `low`: some values are missing, or there are none to
+  check. Under half of them present, the link is left out.
+- A table without a declared key takes a unique column that is named like one,
+  then any unique one, then a pair of identifiers. A table whose key is just two
+  links becomes a relationship; one without a key is skipped.
+- Columns with names like a secret (`password`, `token`, `api_key`) are never read
+  nor mapped, and no value is printed. The name is all it goes by: check the rest.
+- The graph is not `governed`: readers under row permissions see nothing of it
+  until you map the [access columns](#6-permissions).
+- It is a proposal. Integers match any table numbered from one, so a link nobody
+  named (`owner_id`) is listed as undecided, not drawn. Above 1 million rows the
+  values are checked on a sample; keys never are.
+
 ## 3. Create and check
 
 ```sh

@@ -340,6 +340,18 @@ enum VgraphCommands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Print a proposed mapping for a source, with the reason for each key and relationship.
+    /// Nothing is created: review it and give it to `vgraph create`.
+    Draft {
+        /// A DuckDB file, a DuckLake catalog (`ducklake:<catalog>`), or a JSON file that holds a
+        /// mapping's `source` object.
+        source: String,
+        /// The DuckLake's data directory, when the catalog does not record it.
+        #[arg(long)]
+        data_path: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// List the defined virtual graphs (source kind, governed, cache) without opening any source.
     List {
         #[arg(long)]
@@ -780,6 +792,11 @@ fn main() {
                 ddl,
                 config,
             } => admin::vgraph_create(&name, &mapping, ddl.as_deref(), config.as_deref()),
+            VgraphCommands::Draft {
+                source,
+                data_path,
+                config,
+            } => admin::vgraph_draft(&source, data_path, config.as_deref()),
             VgraphCommands::List { json, config } => admin::vgraph_list(json, config.as_deref()),
             VgraphCommands::Show { name, config } => admin::vgraph_show(&name, config.as_deref()),
             VgraphCommands::Status { name, json, config } => {

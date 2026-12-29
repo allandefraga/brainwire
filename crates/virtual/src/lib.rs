@@ -15,6 +15,8 @@ pub mod ddl;
 #[cfg(feature = "duckdb-engine")]
 pub mod discovery;
 #[cfg(feature = "duckdb-engine")]
+pub mod draft;
+#[cfg(feature = "duckdb-engine")]
 pub mod duck;
 pub mod error;
 mod expand;

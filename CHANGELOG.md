@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`brainwire vgraph draft` proposes a mapping** for a DuckDB file, a DuckLake or files: keys and
+  relationships from what the source declares, otherwise from names checked against the data, each
+  with a reason and a confidence. It creates nothing. See
+  [Draft it from the source](docs/virtual-graphs.md#draft-it-from-the-source).
 - **`CALL db.changes(from, to)` lists what changed** on a virtual graph over DuckLake between two
   versions or dates: nodes and relationships added, changed and removed, with the names of the
   changed properties, as the reader may see them. See

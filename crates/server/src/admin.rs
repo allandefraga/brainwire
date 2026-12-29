@@ -814,6 +814,46 @@ pub fn vgraph_create(
     Ok(())
 }
 
+/// `brainwire vgraph draft`: a proposed mapping on stdout, the reasons on stderr. Creates nothing.
+#[cfg(feature = "virtual-duckdb-engine")]
+pub fn vgraph_draft(
+    source: &str,
+    data_path: Option<String>,
+    config: Option<&Path>,
+) -> Result<(), String> {
+    use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec};
+    let config = load_config(config)?;
+    let spec = if let Some(catalog) = source.strip_prefix("ducklake:") {
+        SourceSpec::DuckLake {
+            catalog: catalog.into(),
+            data_path,
+            snapshot: SnapshotSpec::Latest,
+            s3: None,
+        }
+    } else if source.ends_with(".json") {
+        let text =
+            std::fs::read_to_string(source).map_err(|e| format!("cannot read {source}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("{source} is not a source object: {e}"))?
+    } else {
+        SourceSpec::DuckDb {
+            path: source.into(),
+        }
+    };
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let spec = spec.resolve_paths(&cwd).map_err(|e| e.to_string())?;
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let draft = brainwire_virtual::draft::draft(&spec, &options).map_err(|e| e.to_string())?;
+    for note in &draft.notes {
+        eprintln!("{note}");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&draft.mapping).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 #[cfg(feature = "virtual-duckdb-engine")]
 /// A mapping as it is stored: parsed (from JSON or the DDL form), validated, paths absolute.
 pub(crate) fn normalized_mapping(
@@ -1436,6 +1476,10 @@ pub fn hgraph_detach(_: &str, _: Option<&Path>) -> Result<(), String> {
 
 #[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb-engine"))]
+pub fn vgraph_draft(_: &str, _: Option<String>, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
 #[cfg(not(feature = "virtual-duckdb-engine"))]
