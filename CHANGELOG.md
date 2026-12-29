@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`CALL db.changes(from, to)` lists what changed** on a virtual graph over DuckLake between two
+  versions or dates: nodes and relationships added, changed and removed, with the names of the
+  changed properties, as the reader may see them. See
+  [What changed](docs/virtual-graphs.md#15-what-changed).
 - **A virtual graph over DuckLake answers as it was** at a snapshot or a date, for one transaction
   (`brainwire_snapshot` in its metadata) or fixed in its definition. A restricted reader needs access
   both then and now, also on a graph already fixed at a version. See

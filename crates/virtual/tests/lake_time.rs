@@ -328,7 +328,7 @@ fn governed(lake: &Lake) -> (u64, i64) {
     lake.exec(
         "CREATE TABLE docs(org INT, day DATE, name VARCHAR, allow VARCHAR[]);
          CREATE TABLE tags(id INT); CREATE TABLE has(id INT, org INT, day DATE, tag INT);
-         INSERT INTO tags VALUES (1);
+         INSERT INTO tags VALUES (1), (2);
          INSERT INTO docs SELECT 1, DATE '2026-01-01' + i::INT, n, [a] FROM (VALUES
            (0,'yes-yes','u'),(1,'yes-no','u'),(2,'no-yes','x'),(3,'no-no','x'),
            (4,'yes-gone','u')) t(i,n,a);",
@@ -337,7 +337,7 @@ fn governed(lake: &Lake) -> (u64, i64) {
     lake.exec(
         "UPDATE docs SET allow=['x'] WHERE name='yes-no';
          UPDATE docs SET allow=['u'] WHERE name='no-yes';
-         DELETE FROM docs WHERE name='yes-gone';",
+         DELETE FROM docs WHERE name='yes-gone'; DELETE FROM tags WHERE id=2;",
     );
     then
 }
@@ -368,6 +368,8 @@ fn a_restricted_reader_needs_access_then_and_now() {
             ),
             ("MATCH (d:Doc)-[:HAS]->(t:Tag) RETURN d.name", "yes-yes"),
             ("MATCH ()-[r:HAS]->() RETURN count(r)", "1"),
+            // A constant grant is one answer for the whole table, then and now.
+            ("MATCH (t:Tag) RETURN count(t)", "2"),
             (
                 "MATCH (t:Tag) OPTIONAL MATCH (d:Doc)-[:HAS]->(t) RETURN count(d)",
                 "1",
@@ -431,4 +433,219 @@ fn a_source_opens_at_a_date() {
         .begin(None)
         .unwrap();
     assert_eq!(txn.snapshot(), Some(v));
+}
+
+const SHOP: &str = r#""nodes":[
+  {"label":"Person","table":"people","key":["id"],"properties":{"name":"name","city":"city"}},
+  {"label":"Item","table":"items","key":["sku","day"],"properties":{"title":"title"}}],
+ "edges":[{"type":"BOUGHT","table":"sales","key":["id"],
+   "source":{"label":"Person","columns":["person"]},
+   "target":{"label":"Item","columns":["sku","day"]},"properties":{"qty":"qty"}}]"#;
+
+/// `CALL db.changes` between two versions, one `change|kind|type|key|properties` per row.
+fn changes(g: &VirtualGraph, from: u64, to: u64) -> Vec<String> {
+    let q = format!(
+        "CALL db.changes({from}, {to}) YIELD change, kind, type, key, properties
+         RETURN change, kind, type, key, properties"
+    );
+    at(g, None, Latest, &q)
+}
+
+#[test]
+fn what_changed_between_two_versions() {
+    let Some(lake) = lake() else { return };
+    lake.exec(
+        "CREATE TABLE people(id INT, name VARCHAR, city VARCHAR);
+         CREATE TABLE items(sku VARCHAR, day DATE, title VARCHAR);
+         CREATE TABLE sales(id INT, person INT, sku VARCHAR, day DATE, qty INT);",
+    );
+    lake.exec("INSERT INTO people VALUES (1,'ana','rio'),(2,'bo','rio'),(3,'cy',NULL)");
+    lake.exec("INSERT INTO items VALUES ('a','2026-01-01','A'),('b','2026-01-02','B')");
+    let (v1, t1) = lake.exec(
+        "INSERT INTO sales VALUES (10,1,'a','2026-01-01',1),(11,2,'b','2026-01-02',1),
+         (12,3,'a','2026-01-01',1),(13,9,'a','2026-01-01',1)",
+    );
+    lake.exec("INSERT INTO people VALUES (4,'di','ube')");
+    lake.exec("UPDATE people SET name='bob', city=NULL WHERE id=2");
+    lake.exec("UPDATE people SET name='ana' WHERE id=1");
+    let (v2, _) = lake.exec("DELETE FROM people WHERE id=3");
+    lake.exec("UPDATE sales SET qty=2 WHERE id=10");
+    lake.exec("UPDATE sales SET sku='b', day='2026-01-02' WHERE id=10");
+    let (v3, t3) = lake.exec("INSERT INTO people VALUES (9,'zed','sp')");
+    let g = lake.open("\"latest\"", SHOP);
+    let first = [
+        "added|node|Person|4|",
+        "changed|node|Person|2|city,name",
+        // Its person is gone: the row is still there, the relationship is not.
+        "removed|node|Person|3|",
+        "removed|relationship|BOUGHT|12|",
+    ];
+    assert_eq!(changes(&g, v1, v2), first);
+    let second = [
+        "added|node|Person|9|",
+        "added|relationship|BOUGHT|13|",
+        "changed|relationship|BOUGHT|10|endNode,qty",
+    ];
+    assert_eq!(changes(&g, v2, v3), second);
+    assert_eq!(changes(&g, v2, v2), Vec::<String>::new());
+    // A change undone in between is none; inserted and deleted in between neither.
+    let (v4, _) =
+        lake.exec("UPDATE people SET name='x' WHERE id=1; INSERT INTO people VALUES (50,'t','t')");
+    let (v5, _) =
+        lake.exec("UPDATE people SET name='ana' WHERE id=1; DELETE FROM people WHERE id=50");
+    assert_eq!(changes(&g, v3, v5), Vec::<String>::new());
+    assert_eq!(changes(&g, v3, v4).len(), 2);
+
+    // Dates, the default end, the clauses after it, the total under a limit.
+    let run = |q: &str| at(&g, None, Latest, q);
+    let day = |us: i64| brainwire_virtual::instant::from_micros(us.into()).unwrap();
+    let q = format!(
+        "CALL db.changes('{}', '{}') YIELD key RETURN count(*)",
+        day(t1),
+        day(t3)
+    );
+    assert_eq!(run(&q), ["7"]);
+    let q = format!(
+        "CALL db.changes({v1}) YIELD change AS c, type, total WHERE type = 'Person'
+         RETURN c, count(*) AS n, max(total) ORDER BY c"
+    );
+    assert_eq!(run(&q), ["added|2|7", "changed|1|7", "removed|1|7"]);
+    let q = format!("CALL db.changes({v1}, null, 2)");
+    assert_eq!(
+        run(&q),
+        [
+            "changed|node|Person|2|city,name|7",
+            "removed|node|Person|3||7"
+        ]
+    );
+    assert_eq!(
+        run(&format!("CALL db.changes({v1}, null, 0) YIELD key")),
+        Vec::<String>::new()
+    );
+    // The procedure belongs to the snapshot the transaction reads.
+    let seen = at(
+        &g,
+        None,
+        Version(v2),
+        &format!("CALL db.changes({v1}) YIELD key"),
+    );
+    assert_eq!(seen.len(), 4);
+    let no = |s, q: String| refused(&g, None, s, &q);
+    assert!(no(Version(v2), format!("CALL db.changes({v1}, {v3})")).contains("cannot look past"));
+    assert!(no(Latest, format!("CALL db.changes({v2}, {v1})")).contains("from is after to"));
+    assert!(no(Latest, "CALL db.changes(99)".into()).contains("does not exist"));
+    assert!(no(Latest, "CALL db.changes()".into()).contains("from is a snapshot"));
+    assert!(no(Latest, "CALL db.changes(1, 2, -1)".into()).contains("between 0 and"));
+    assert!(no(Latest, "CALL db.changes(1) YIELD who RETURN who".into()).contains("yields"));
+    assert!(no(
+        Latest,
+        "CALL db.changes(1) YIELD key MATCH (n) RETURN n".into()
+    )
+    .contains("only YIELD"));
+    // The transaction answers after a refusal.
+    let mut t = g.begin(None).unwrap();
+    assert!(try_run(&mut t, "CALL db.changes(99)").is_err());
+    assert_eq!(
+        try_run(&mut t, "MATCH (p:Person) RETURN count(p)").unwrap(),
+        ["4"]
+    );
+
+    drop(t); // a SQLite catalog commits only while nobody reads it
+             // Snapshots expired in between: compared whole, the same answer.
+    lake.exec(&format!(
+        "CALL ducklake_expire_snapshots('lk', versions => [{}])",
+        v1 + 1
+    ));
+    assert_eq!(changes(&g, v1, v2), first);
+    lake.exec("CALL ducklake_merge_adjacent_files('lk')");
+    assert_eq!(changes(&g, v1, v2), first);
+    assert_eq!(changes(&g, v2, v3), second);
+}
+
+#[test]
+fn what_changed_across_a_schema_change() {
+    let Some(lake) = lake() else { return };
+    lake.exec(
+        "CREATE TABLE people(pid INT, name VARCHAR);
+         CREATE TABLE sales(id INT, person INT, sku VARCHAR, day DATE, qty INT);",
+    );
+    lake.exec("INSERT INTO sales VALUES (1,1,'a','2026-01-01',1)");
+    let (v1, _) = lake.exec("INSERT INTO people VALUES (1,'ana'),(2,'bo')");
+    lake.exec("ALTER TABLE people RENAME COLUMN pid TO id");
+    let (v2, _) = lake.exec("UPDATE people SET name='bob' WHERE id=2");
+    lake.exec("ALTER TABLE people ADD COLUMN city VARCHAR DEFAULT 'rio'");
+    lake.exec("CREATE TABLE items(sku VARCHAR, day DATE, title VARCHAR)");
+    let (v3, _) = lake.exec("INSERT INTO items VALUES ('a','2026-01-01','A')");
+    let g = lake.open("\"latest\"", SHOP);
+    // A renamed column is the same one.
+    assert_eq!(changes(&g, v1, v2), ["changed|node|Person|2|name"]);
+    // A column added with a default changes every row; a table created later adds its rows and
+    // the relationships that needed them.
+    let later = [
+        "added|node|Item|[\"a\",\"2026-01-01\"]|",
+        "added|relationship|BOUGHT|1|",
+        "changed|node|Person|1|city",
+        "changed|node|Person|2|city",
+    ];
+    assert_eq!(changes(&g, v2, v3), later);
+    // A table that had another name is refused, not reported as all new.
+    lake.exec("ALTER TABLE people RENAME TO folks");
+    let renamed = SHOP.replace("\"people\"", "\"folks\"");
+    let g = lake.open("\"latest\"", &renamed);
+    let e = refused(&g, None, Latest, &format!("CALL db.changes({v3})"));
+    assert!(e.contains("another name"), "{e}");
+    // Dropped and created again under its name: other rows.
+    lake.exec("DROP TABLE items; CREATE TABLE items(sku VARCHAR, day DATE, title VARCHAR)");
+    let (v4, _) = lake.exec("INSERT INTO items VALUES ('a','2026-01-01','B')");
+    let only = r#""nodes":[{"label":"Item","table":"items","key":["sku","day"],
+      "properties":{"title":"title"}}]"#;
+    let g = lake.open("\"latest\"", only);
+    let one = ["changed|node|Item|[\"a\",\"2026-01-01\"]|title"];
+    assert_eq!(changes(&g, v3, v4), one);
+}
+
+#[test]
+fn a_restricted_reader_sees_only_changes_of_what_they_read() {
+    let Some(lake) = lake() else { return };
+    let (_, t) = governed(&lake);
+    lake.exec(
+        "UPDATE docs SET name = name || '!';
+         INSERT INTO docs VALUES (2,'2026-02-01','new-yes',['u']),(2,'2026-02-02','new-no',['x']);
+         INSERT INTO has VALUES (90,2,'2026-02-01',1),(91,2,'2026-02-02',1);",
+    );
+    let g = lake.open("\"latest\"", GOVERNED);
+    let day = brainwire_virtual::instant::from_micros(t.into()).unwrap();
+    let q = format!("CALL db.changes('{day}') YIELD change, type, key, properties, total");
+    // docs then|now: yes-yes changed; yes-no and yes-gone are hidden now; no-yes and the new one
+    // are new to this reader. Their relationships follow.
+    assert_eq!(
+        at(&g, Some(&reader("u")), Latest, &q),
+        [
+            "added|Doc|[1,\"2026-01-03\"]||6",
+            "added|Doc|[2,\"2026-02-01\"]||6",
+            "added|HAS|3||6",
+            "added|HAS|90||6",
+            "changed|Doc|[1,\"2026-01-01\"]|name|6",
+            "removed|Tag|2||6",
+        ]
+    );
+    assert_eq!(at(&g, Some(&reader("z")), Latest, &q), Vec::<String>::new());
+    let all = at(&g, None, Latest, &q);
+    assert_eq!(all.len(), 4 + 1 + 2 + 2 + 1 + 1, "{all:#?}");
+    let e = refused(&g, Some(&reader("u")), Latest, "CALL db.changes(3)");
+    assert!(e.contains("by date"), "{e}");
+
+    // The answer is the difference of the two graphs the reader can read, for both.
+    let u = reader("u");
+    for who in [None, Some(&u)] {
+        let q = "MATCH (d:Doc) RETURN d.entity_id, d.name";
+        let (a, b) = (at(&g, who, Time(t), q), at(&g, who, Latest, q));
+        let differ = a.iter().filter(|r| !b.contains(r)).count()
+            + b.iter().filter(|r| !a.contains(r)).count();
+        let q = format!(
+            "CALL db.changes('{day}') YIELD change, type WHERE type = 'Doc'
+             RETURN sum(CASE change WHEN 'changed' THEN 2 ELSE 1 END)"
+        );
+        assert_eq!(at(&g, who, Latest, &q), [differ.to_string()]);
+    }
 }

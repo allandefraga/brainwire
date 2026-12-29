@@ -7,6 +7,8 @@ mod cache;
 pub use cache::sweep as sweep_cache;
 pub mod catalog;
 #[cfg(feature = "duckdb-engine")]
+mod changes;
+#[cfg(feature = "duckdb-engine")]
 pub mod check;
 pub mod credentials;
 pub mod ddl;

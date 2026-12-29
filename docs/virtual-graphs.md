@@ -610,7 +610,9 @@ errors as a stored graph:
 `CALL db.propertyKeys()`, `CALL db.schema()`, `CALL db.indexes()`,
 `CALL db.showIndexes()` and `SHOW INDEXES`. `CALL db.memory()` reports the
 server's query memory pool, which virtual queries share with stored ones; as on
-a stored graph, only instance administrators may call it.
+a stored graph, only instance administrators may call it. `CALL db.changes(...)`
+lists what changed between two snapshots of a DuckLake ([section
+15](#15-what-changed)).
 
 A virtual graph has no indexes, so the index calls return no rows. A graph
 reading expression inside a procedure call is refused. Every other `CALL` is
@@ -1093,7 +1095,62 @@ the graph opens. A fixed graph refuses `brainwire_snapshot`.
 
 **Permissions.** A restricted reader sees a node only when its row lets them in
 **both at the snapshot read and now**, so the past never returns what was taken
-away since, and a node deleted since is hidden from them. The same holds for a
+away since, and a node deleted since is hidden from them. A label whose access
+is all [constants](#table-level-acl-constants) has one answer for the whole
+table: a reader it lets in sees its deleted rows too. The same rule holds for a
 graph fixed by its definition. They choose a snapshot by date only, because
 version numbers count every commit, and refusals do not name versions to them.
 Unrestricted readers see the snapshot as it was.
+
+## 15. What changed
+
+`CALL db.changes(from[, to[, limit]])` lists the nodes and relationships added,
+changed and removed between two snapshots of a DuckLake, each a version or a date
+as in [section 14](#14-read-the-past). It answers "what changed this week?"
+without a history table.
+
+```cypher
+CALL db.changes('2026-12-21', '2026-12-28')
+YIELD change, kind, type, key, properties
+RETURN type, change, count(*) AS n ORDER BY n DESC
+```
+
+```mermaid
+flowchart LR
+  A["graph at from<br/>as this reader reads it"] --> D["compared by key<br/>inside DuckDB"]
+  B["graph at to<br/>as this reader reads it"] --> D
+  D --> R["added, changed, removed"]
+```
+
+| Column | Value |
+| --- | --- |
+| `change` | `added`, `changed` or `removed` |
+| `kind` | `node` or `relationship` |
+| `type` | the label or relationship type |
+| `key` | the element's `entity_id` |
+| `properties` | for `changed`, the names of the properties that differ, with `startNode` and `endNode` when a relationship moved; never their values |
+| `total` | how many changes there are, listed or not |
+
+- `to` defaults to the snapshot the transaction reads, and `limit` to 1,000 (at
+  most 100,000). Rows come by kind, type, key and change. Read `total` to know
+  whether the list is whole.
+- The two ends are compared: a value changed and changed back is not listed. A
+  relationship is there only while both its nodes are, so removing a node removes
+  its relationships.
+- A mapped column renamed in between is the same property. One added in between
+  counts as a change where it holds a value. A table that did not exist yet
+  gives only added elements. A table that had another name is refused.
+- Only the two ends must still be in the lake; snapshots in between may be expired.
+- The mapped tables are read whole at both ends, whatever changed: about a second
+  for a million rows. Ask once and keep the answer rather than poll.
+- After `YIELD`, only `WHERE`, `WITH` and `RETURN` may follow. To read the
+  elements, match the keys in a second query.
+
+**Permissions.** The list is exactly the difference between the two graphs the
+reader could read at those snapshots under the rule of section 14: access then
+and now. Hidden records are in neither, so they appear nowhere, `total`
+included. Two consequences for a restricted reader: a node they were given
+access to in between is `added`, and one deleted since is not listed at all,
+because nothing is left to say whether they may still know of it. Removals from a
+table whose access is constant are listed. An unrestricted reader gets every
+removal.

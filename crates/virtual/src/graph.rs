@@ -1,5 +1,6 @@
 //! Runs a Cypher query on a virtual graph: translate, execute on the source, rebuild `Out`s.
 use crate::cache::{Cache, Generation};
+use crate::changes;
 use crate::discovery;
 use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
@@ -52,14 +53,14 @@ struct Inner {
 
 /// What the mapped tables' columns are at one snapshot.
 #[derive(Default)]
-struct Types {
-    column_types: ColumnTypes,
-    temporal: BTreeMap<String, BTreeSet<String>>,
+pub(crate) struct Types {
+    pub(crate) column_types: ColumnTypes,
+    pub(crate) temporal: BTreeMap<String, BTreeSet<String>>,
     property_types: discovery::PropertyTypes,
 }
 
 impl Types {
-    fn insert(&mut self, table: &str, cols: Vec<(String, ColumnType)>) {
+    pub(crate) fn insert(&mut self, table: &str, cols: Vec<(String, ColumnType)>) {
         let dates: BTreeSet<String> = cols
             .iter()
             .filter(|(_, t)| *t == ColumnType::Temporal)
@@ -937,6 +938,31 @@ impl VirtualTxn {
                 e => VirtualError::Procedure(e),
             });
         }
+        if !explain && clauses().any(changes::is_changes) {
+            let request = changes::parse(parsed, params)?;
+            let deadline = budget.deadline();
+            let rows = changes::rows(
+                &mut self.txn,
+                &g.mapping,
+                self.visibility.as_ref(),
+                &request,
+                budget,
+            );
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(e) => {
+                    self.restart_source();
+                    return Err(self.source_error(e, deadline));
+                }
+            };
+            let host = discovery::host()
+                .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
+            let mut params = params.clone();
+            params.insert(changes::ROWS.into(), rows);
+            return brainwire_cypher::run_without_graph(host.db(), &request.query, &params, budget)
+                .map(Plan::Done)
+                .map_err(exec);
+        }
         let (snapshot, cache) = self.state(explain);
         let mut options = TranslateOptions {
             visibility_filter: self.visibility.is_some(),
@@ -1229,7 +1255,7 @@ fn convert(
     })
 }
 
-fn translate_error(e: TranslateError) -> VirtualError {
+pub(crate) fn translate_error(e: TranslateError) -> VirtualError {
     match e {
         TranslateError::Unsupported { construct } => VirtualError::Unsupported {
             construct: construct.into(),

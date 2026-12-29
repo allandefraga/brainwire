@@ -1794,6 +1794,11 @@ impl SourceTxn {
         self.now.filter(|n| Some(*n) != self.snapshot)
     }
 
+    /// The lake's latest snapshot, whichever this transaction reads.
+    pub(crate) fn latest(&self) -> Option<u64> {
+        self.now.or(self.snapshot)
+    }
+
     /// The version `at` names, as [`resolve`]. A version number tells how many commits the lake
     /// had, hidden rows included, so a restricted reader chooses by date.
     pub(crate) fn resolve(&self, at: SnapshotSpec) -> Result<u64, VirtualError> {
@@ -2265,6 +2270,14 @@ impl SourceTxn {
 
     /// The columns of `table` at this transaction's snapshot.
     pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
+        self.columns_at(table, self.now.and(self.snapshot))
+    }
+
+    pub(crate) fn columns_at(
+        &self,
+        table: &str,
+        version: Option<u64>,
+    ) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         if let Some(r) = &self.remote {
             if r.remote().tables().contains(table) {
                 return r.remote().remote_columns(table);
@@ -2275,10 +2288,7 @@ impl SourceTxn {
             .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(".");
-        let at = self
-            .now
-            .and(self.snapshot)
-            .map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
+        let at = version.map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
         let mut stmt = self
             .conn
             .prepare(&format!("DESCRIBE SELECT * FROM {name}{at}"))
