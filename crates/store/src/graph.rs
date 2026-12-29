@@ -3102,6 +3102,32 @@ pub fn visit_edges<E: From<GraphError> + From<StoreError>>(
     visit_edge_prefix(txn, cf, &node.0.to_be_bytes(), visit)
 }
 
+/// [`visit_edges`] from relationship type `first` on: a caller that has had enough of one type
+/// goes on with the next without reading the rest.
+pub fn visit_edges_from<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    cf: Cf,
+    node: NodeId,
+    first: EdgeTypeId,
+    mut visit: impl FnMut(EdgeRef) -> Result<(), E>,
+) -> Result<(), E> {
+    if first.0 == 0 {
+        return visit_edges(txn, cf, node, visit);
+    }
+    let (mut from, mut to) = (Vec::with_capacity(10), Vec::with_capacity(8));
+    put_u64(&mut from, node.0);
+    put_u16(&mut from, first.0);
+    put_u64(&mut to, node.0 + 1);
+    txn.visit_range::<E>(cf, &from, &to, |key, _| {
+        let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
+        visit(EdgeRef {
+            edge_type,
+            other,
+            id,
+        })
+    })
+}
+
 /// Stream one relationship type using the exact node/type key prefix.
 /// Snapshot visibility, pending writes and callback errors follow `visit_edges`.
 pub fn visit_edges_of_type<E: From<GraphError> + From<StoreError>>(

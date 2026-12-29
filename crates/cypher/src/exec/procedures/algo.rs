@@ -17,9 +17,9 @@ use val::{PathVal, Val};
 
 mod more;
 
-type Map = BTreeMap<String, Val>;
+pub(super) type Map = BTreeMap<String, Val>;
 type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
-type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
+pub(super) type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
 const EPS: f64 = 1e-12;
 const NO_LIMIT: usize = usize::MAX >> 1;
 /// Ceilings of one loaded projection. What really bounds a call is the query memory budget,
@@ -74,7 +74,7 @@ fn config(name: &str, args: &[Val], allowed: &[&str]) -> Result<Map, ExecError> 
     Ok(map)
 }
 
-fn names(map: &Map, key: &str) -> Result<Option<Vec<String>>, ExecError> {
+pub(super) fn names(map: &Map, key: &str) -> Result<Option<Vec<String>>, ExecError> {
     match map.get(key) {
         None | Some(Val::Null) => Ok(None),
         Some(Val::List(items)) => items
@@ -97,7 +97,7 @@ fn text(map: &Map, key: &str) -> Result<Option<String>, ExecError> {
     }
 }
 
-fn count(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, ExecError> {
+pub(super) fn count(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, ExecError> {
     match map.get(key) {
         None | Some(Val::Null) => Ok(default),
         Some(Val::Int(n)) if *n >= 0 && (*n as u64) <= max as u64 => Ok(*n as usize),

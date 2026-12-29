@@ -73,6 +73,19 @@ pub(crate) struct Spanned {
     pub end: usize,
 }
 
+/// The statements of `src`, which `;` separates, without the comments around them.
+pub fn statements(src: &str) -> Result<Vec<&str>, ParseError> {
+    let (mut all, mut open) = (vec![], None);
+    for token in tokenize(src)? {
+        if !matches!(token.tok, Tok::Semicolon | Tok::Eof) {
+            open = Some((open.map_or(token.start, |(from, _)| from), token.end));
+        } else if let Some((from, to)) = open.take() {
+            all.push(&src[from..to]);
+        }
+    }
+    Ok(all)
+}
+
 /// Scans `src` into a flat token stream, always ending with one `Tok::Eof`.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Spanned>, ParseError> {
     tokenize_within(src, &mut |_, _| true)

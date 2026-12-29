@@ -1897,7 +1897,7 @@ fn set_values(items: &[SetItem]) -> impl Iterator<Item = &Expr> {
 
 /// Every expression a query evaluates: clause expressions, pattern property values, `SET`
 /// values, projections, `ORDER BY`, `SKIP`, `LIMIT` and `WHERE`.
-fn query_exprs(query: &Query) -> Vec<&Expr> {
+pub fn query_exprs(query: &Query) -> Vec<&Expr> {
     let mut out = vec![];
     for c in query
         .clauses

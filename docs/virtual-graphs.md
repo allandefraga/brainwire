@@ -1094,6 +1094,8 @@ every cache file and builds again: the cache is derived data.
 
 ## 14. Read the past
 
+> **Experimental.** Names and limits may still change.
+
 A DuckLake keeps a snapshot of every commit, so a virtual graph over one can
 answer as it was at a version or at a date. Nothing is copied: DuckDB reads the
 tables at that snapshot.
@@ -1144,6 +1146,9 @@ version numbers count every commit, and refusals do not name versions to them.
 Unrestricted readers see the snapshot as it was.
 
 ## 15. What changed
+
+> **Experimental.** Names and limits may still change. The call compares the mapped tables whole,
+> so its cost follows their size, not the number of changes.
 
 `CALL db.changes(from[, to[, limit]])` lists the nodes and relationships added,
 changed and removed between two snapshots of a DuckLake, each a version or a date

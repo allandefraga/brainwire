@@ -50,6 +50,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "dbms.procedures" => Some(&["name", "mode"]),
         "dbms.functions" => Some(&["name"]),
         "db.idx.fulltext.queryNodes" | vector::NEO4J | vector::FALKORDB => Some(&["node", "score"]),
+        context::NAME => Some(&["node", "score", "via", "capped"]),
         _ => None,
     })
 }
@@ -248,6 +249,7 @@ pub(super) fn run(
             .collect(),
         "db.idx.fulltext.queryNodes" => fulltext_by_label(ctx, &values, &bind),
         vector::NEO4J | vector::FALKORDB => vector::run(name, &values, ctx, &bind),
+        context::NAME => context::run(&values, ctx, &bind),
         _ => algo::run(name, &values, ctx, &bind),
     }
 }

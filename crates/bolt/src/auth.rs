@@ -330,6 +330,13 @@ impl AuthPolicy {
         self.version.fetch_add(1, Ordering::Release);
     }
 
+    /// The login named `id`, without logging in.
+    pub fn principal(&self, id: &str) -> Option<Principal> {
+        let principals = self.principals();
+        let verifier = principals.iter().find(|v| v.principal.id == id)?;
+        Some(verifier.principal.clone())
+    }
+
     fn principals(&self) -> Arc<Vec<Arc<Verifier>>> {
         Arc::clone(
             &self
