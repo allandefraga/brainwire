@@ -272,3 +272,20 @@ def test_falkor_result_cap_never_truncates_silently(falk, dst, capsys):
     assert rc == 0, out
     assert q(dst, "MATCH (n:U) RETURN count(n) AS c")[0]["c"] == 40
     assert q(dst, "MATCH ()-[r:R]->() RETURN count(r) AS c")[0]["c"] == 40
+
+
+def test_falkor_graph_of_one_node_is_copied(falk, dst, capsys):
+    name, run = falk
+    run("CREATE (:Only {v: 1})")  # its id is 0
+    code, out = imp(capsys, dst, falk_uri(), "--verify", source_db=name)
+    assert code == 0, out
+    assert "published: 1 nodes" in out
+
+
+def test_a_source_that_gives_fewer_rows_than_it_counted_is_not_published(neo, dst, capsys, monkeypatch):
+    neo("UNWIND range(1, 5) AS i CREATE (:A {i: i})")
+    real = gi.Plan.src_nodes
+    monkeypatch.setattr(gi.Plan, "src_nodes", lambda self, only=None: itertools.islice(real(self, only), 4))
+    code, out = imp(capsys, dst, neo_uri())
+    assert code == 1 and "counted 5 and gave 4" in out
+    assert q(dst, "MATCH (n) RETURN count(n) AS c") == [{"c": 0}]

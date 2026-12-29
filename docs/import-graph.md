@@ -12,6 +12,12 @@ flowchart LR
   I -.-> B
 ```
 
+> **Experimental.** Options and output may still change.
+
+> **Permissions are not copied.** The source's roles are not read, and no node gets an
+> [`acl`](node-acl.md): an unrestricted login reads all of the copy, a restricted one no ordinary row
+> until you write the ACLs.
+
 ## Run it
 
 Passwords come from the environment, never from arguments, and are never printed.

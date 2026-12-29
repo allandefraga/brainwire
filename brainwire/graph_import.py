@@ -144,7 +144,8 @@ class FalkorSource:
         # one big result can exceed memory, and the server cuts one at RESULTSET_SIZE rows:
         # read by ranges of the ids of the first node (var), halving a range that comes back full
         top = self.run("MATCH (n) RETURN max(ID(n)) AS m")[0]["m"]
-        todo = [(lo, min(lo + ID_PAGE, top + 1)) for lo in range(0, (top or -1) + 1, ID_PAGE)][::-1]
+        end = 0 if top is None else top + 1  # the id of an only node is 0
+        todo = [(lo, min(lo + ID_PAGE, end)) for lo in range(0, end, ID_PAGE)][::-1]
         while todo:
             lo, hi = todo.pop()
             try:
@@ -421,6 +422,16 @@ def batches(rows, size):
 
 # ---------------------------------------------------------------- copy and verify
 
+def counted(rows, want, what):
+    """The rows, and an error when there are not as many as the source counted: a cut read is not an end."""
+    n = 0
+    for r in rows:
+        n += 1
+        yield r
+    if n != want:
+        raise RuntimeError(f"{what}: the source counted {want} and gave {n}; was it written to meanwhile?")
+
+
 def copy(plan, g, say):
     if g.run_cypher("MATCH (n) RETURN count(n) AS c")[0]["c"]:
         raise Refused("the target graph is not empty; import into an empty graph (a new database name)")
@@ -437,7 +448,7 @@ def copy(plan, g, say):
     try:
         for l in plan.nodes:
             L = plan.labelname(l)
-            rows = ({"key": k, "props": p} for (_, k, p) in plan.src_nodes(l))
+            rows = ({"key": k, "props": p} for (_, k, p) in counted(plan.src_nodes(l), plan.nodes[l], f"nodes {L}"))
             for batch in batches(rows, NODE_BATCH):
                 g.run_cypher("CALL db.bulk.nodes($s, $l, $rows)", {"s": sid, "l": L, "rows": batch})
             say(f"nodes {L}: {plan.nodes[l]}")
@@ -446,7 +457,7 @@ def copy(plan, g, say):
             T, A, B = plan.typename(t), plan.labelname(a), plan.labelname(b)
             rep = t in plan.parallel
             rows = ({"src": s, "dst": d, "props": p, **({"repeated": True} if rep else {})}
-                    for (_, s, d, p) in plan.src_edges((t, a, b)))
+                    for (_, s, d, p) in counted(plan.src_edges((t, a, b)), c, f"relationships {T}"))
             for batch in batches(rows, EDGE_BATCH):
                 r = g.run_cypher("CALL db.bulk.edges($s, $t, $a, $b, $rows)",
                                  {"s": sid, "t": T, "a": A, "b": B, "rows": batch})[0]
@@ -480,10 +491,10 @@ def copy(plan, g, say):
 
 def verify(plan, g, say):
     bad = []
-    for name, a, b in (("nodes", plan.src_nodes(), plan.dst_nodes(g)),
-                       ("relationships", plan.src_edges(), plan.dst_edges(g))):
+    for name, a, b, want in (("nodes", plan.src_nodes(), plan.dst_nodes(g), sum(plan.nodes.values())),
+                             ("relationships", plan.src_edges(), plan.dst_edges(g), sum(plan.edges.values()))):
         da, db = Digest(), Digest()
-        for grp, *rest in a:
+        for grp, *rest in counted(a, want, f"verify {name}"):
             da.add(grp, *rest)
         for grp, *rest in b:
             db.add(grp, *rest)
