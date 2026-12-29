@@ -19,7 +19,8 @@ from urllib.parse import urlparse
 from .client import GraphClient, identifier
 
 NODE_BATCH, EDGE_BATCH, WEIGHT = 2000, 5000, 400_000
-ID_PAGE = 100_000  # FalkorDB: ids per query
+ID_PAGE = 5_000  # FalkorDB: ids per query
+TIMEOUT_MS = 3_600_000  # FalkorDB cuts a query at one second unless told otherwise
 KEY_PROP = "rel_id"  # added to a relationship type that has parallel relationships
 LABELS_PROP = "_labels"  # the labels a node has besides its main one
 
@@ -109,6 +110,10 @@ class Neo4jSource:
         return idx, uniq, other
 
 
+class TooMany(RuntimeError):
+    pass
+
+
 class FalkorSource:
     name, kind = "FalkorDB", "falkor"
 
@@ -123,20 +128,34 @@ class FalkorSource:
             kw.update(username=auth[0] or None, password=auth[1])
         self.db = falkordb.FalkorDB(**kw)
         self.graph = self.db.select_graph(database)
+        size = self.db.connection.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE")[1]
+        self.cap = size if size and size > 0 else None  # the server silently cuts a result at this many rows
 
     def close(self):
         self.db.connection.close()
 
     def run(self, query, params=None):
-        res = self.graph.query(query.replace("{rng}", "true"), params)
+        res = self.graph.query(query.replace("{rng}", "true"), params, timeout=TIMEOUT_MS)
+        if self.cap and len(res.result_set) >= self.cap:
+            raise TooMany(f"FalkorDB cut a result at {self.cap} rows (RESULTSET_SIZE); raise it or ask for less")
         return [dict(zip(res.header and [h[1] for h in res.header], row)) for row in res.result_set]
 
     def stream(self, query, params, var):
-        # one big result can exceed memory: read ids range by range
-        top = self.run(f"MATCH {'()-[r]->()' if var == 'r' else '(n)'} RETURN max(ID({var})) AS m")[0]["m"]
-        for lo in range(0, (top or -1) + 1, ID_PAGE):
-            sql = query.replace("{rng}", f"ID({var}) >= {lo} AND ID({var}) < {lo + ID_PAGE}")
-            yield from self.run(sql, params)
+        # one big result can exceed memory, and the server cuts one at RESULTSET_SIZE rows:
+        # read by ranges of the ids of the first node (var), halving a range that comes back full
+        top = self.run("MATCH (n) RETURN max(ID(n)) AS m")[0]["m"]
+        todo = [(lo, min(lo + ID_PAGE, top + 1)) for lo in range(0, (top or -1) + 1, ID_PAGE)][::-1]
+        while todo:
+            lo, hi = todo.pop()
+            try:
+                rows = self.run(query.replace("{rng}", f"ID({var}) >= {lo} AND ID({var}) < {hi}"), params)
+            except TooMany:
+                if hi - lo < 2:
+                    raise RuntimeError(f"FalkorDB cuts a result at {self.cap} rows and one node has more") from None
+                mid = (lo + hi) // 2
+                todo += [(mid, hi), (lo, mid)]
+                continue
+            yield from rows
 
     def ident(self, v):
         return f"toString(ID({v}))"
@@ -361,7 +380,7 @@ class Plan:
             rows = self.src.stream(
                 f"MATCH (a)-[r:{q(t)}]->(b) WHERE {{rng}} AND {self.main('a')} = {lit(a)} AND "
                 f"{self.main('b')} = {lit(b)} RETURN {self.key('a')} AS s, {self.key('b')} AS d, "
-                f"properties(r) AS p, {self.src.ident('r')} AS i", {}, "r")
+                f"properties(r) AS p, {self.src.ident('r')} AS i", {}, "a")
             for r in rows:
                 extra = {KEY_PROP: str(r["i"])} if t in self.parallel else None
                 yield (self.typename(t), self.labelname(a), self.labelname(b)), r["s"], r["d"], \

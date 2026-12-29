@@ -72,6 +72,11 @@ Nothing is dropped silently: the plan lists it, and the copy reports how many ro
 - Users, roles, database settings, procedures.
 - Source node ids: only the keys above survive.
 
+FalkorDB cuts every result at `RESULTSET_SIZE` rows (10,000 by default) without an error, so the
+importer reads a FalkorDB graph by ranges of node ids and halves a range whose result comes back
+full. It sets a long query timeout (FalkorDB's own is one second). It fails, never truncates, if one
+node alone has more relationships than the limit.
+
 ## When it fails
 
 The load is one bulk session. If anything fails before the final publish, the session is aborted and

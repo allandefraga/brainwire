@@ -257,3 +257,18 @@ def test_falkor_unique_constraint_is_the_key(falk, dst, capsys):
 def test_falkor_needs_graph_name(capsys):
     with pytest.raises(SystemExit):
         gi.main(["--from", "falkor://127.0.0.1:1", "--to", "bolt://127.0.0.1:1", "--database", "x"])
+
+
+def test_falkor_result_cap_never_truncates_silently(falk, dst, capsys):
+    import falkordb
+    name, run = falk
+    conn = falkordb.FalkorDB(port=int(FALK)).connection
+    run("UNWIND range(1, 40) AS i CREATE (a:U {i:i})-[:R]->(:V {i:i})")
+    conn.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", "10")
+    try:
+        rc, out = imp(capsys, dst, falk_uri(), "--verify", source_db=name)
+    finally:
+        conn.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", "10000")
+    assert rc == 0, out
+    assert q(dst, "MATCH (n:U) RETURN count(n) AS c")[0]["c"] == 40
+    assert q(dst, "MATCH ()-[r:R]->() RETURN count(r) AS c")[0]["c"] == 40
