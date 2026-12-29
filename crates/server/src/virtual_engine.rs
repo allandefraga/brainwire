@@ -19,6 +19,7 @@ use brainwire_cypher::exec::QueryOutputLease;
 use brainwire_cypher::{explain_prefix, ExternalQueryBudget, QueryAccess, QueryOutput};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
+use brainwire_virtual::mapping::SnapshotSpec;
 
 use super::{
     already_active, described, error, execution_error, expired_transaction, forbidden,
@@ -449,13 +450,20 @@ fn interruption(by_command: bool) -> EngineError {
     }
 }
 
+/// `tx_metadata.brainwire_snapshot`: a version or a date.
+pub(super) fn snapshot(value: PackValue) -> Result<SnapshotSpec, EngineError> {
+    SnapshotSpec::from_value(&super::value_from_pack(value, 0)?)
+        .map_err(|e| error("Neo.ClientError.Statement.ArgumentError", e))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
     receiver: &mpsc::Receiver<Command>,
     databases: &Databases,
     graph: &VirtualGraph,
     query_access: QueryAccess,
-    visibility: Option<ReadVisibility>,
+    // Who reads, and the snapshot of a DuckLake source.
+    (visibility, at): (Option<ReadVisibility>, SnapshotSpec),
     deadline: Option<Instant>,
     name: &str,
     access: &mut AccessContext,
@@ -467,7 +475,7 @@ pub(super) fn serve(
         return;
     }
     let restricted = visibility.is_some();
-    let txn = match graph.begin(visibility.as_ref()) {
+    let txn = match graph.begin_at(visibility.as_ref(), at) {
         Ok(txn) => txn.with_access(query_access),
         Err(e) => {
             let _ = reply.send(Err(for_reader(virtual_error(e), restricted)));
@@ -579,7 +587,7 @@ pub(super) fn serve(
                 let _ = reply.send(Ok(()));
                 return;
             }
-            Command::Begin(_, _, _, _, _, _, reply) => {
+            Command::Begin(_, _, _, _, _, _, reply) | Command::At(_, reply) => {
                 let _ = reply.send(Err(already_active()));
             }
             Command::Route(_, reply) => {
@@ -708,6 +716,76 @@ mod tests {
             super::expired(None).message,
             "transaction deadline exceeded"
         );
+    }
+
+    #[test]
+    fn a_transaction_chooses_the_snapshot_it_reads() {
+        let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
+            // CI must never turn a missing extension directory into a silent pass.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR must be set in CI"
+            );
+            eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+            return;
+        };
+        let (dir, databases) = fixture_with(3, 4096, |config| {
+            config.server.virtual_duckdb_extension_dir = Some(ext.clone().into());
+            let root = config.server.data_dir.parent().unwrap().to_path_buf();
+            let (meta, data) = (root.join("meta.sqlite"), root.join("lake"));
+            std::fs::create_dir_all(&data).unwrap();
+            duckdb::Connection::open_in_memory()
+                .unwrap()
+                .execute_batch(&format!(
+                    "SET extension_directory='{ext}'; LOAD ducklake; LOAD sqlite;
+                     ATTACH 'ducklake:sqlite:{}' AS lk (DATA_PATH '{}'); USE lk;
+                     CREATE TABLE customers(customer_id BIGINT, name VARCHAR);
+                     INSERT INTO customers VALUES (1, 'old');
+                     UPDATE customers SET name = 'new';",
+                    meta.display(),
+                    data.display()
+                ))
+                .unwrap();
+            let mapping = format!(
+                r#"{{"version":"1","source":{{"kind":"ducklake","catalog":"sqlite:{}",
+                "data_path":"{}"}},"nodes":[{{"label":"Customer","table":"customers",
+                "key":["customer_id"],"properties":{{"name":"name"}}}}]}}"#,
+                meta.display(),
+                data.display()
+            );
+            brainwire_virtual::catalog::save(
+                &config.server.data_dir,
+                "lake",
+                &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+            )
+            .unwrap();
+        });
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        let mut names = |db: &str, at: Option<PackValue>| -> Result<Vec<Vec<PackValue>>, String> {
+            if let Some(at) = at {
+                engine.set_snapshot(&at).unwrap();
+            }
+            engine.begin(Some(db)).map_err(|e| e.message)?;
+            let q = "MATCH (c:Customer) RETURN c.name";
+            let rows = engine.run(Some(db), q, &PackValue::Map(vec![]));
+            engine.abort().unwrap();
+            rows.map(|r| r.rows).map_err(|e| e.message)
+        };
+        let name = |s: &str| Ok(vec![vec![PackValue::String(s.into())]]);
+        assert_eq!(names("lake", None), name("new"));
+        assert_eq!(names("lake", Some(PackValue::Int(2))), name("old"));
+        // One transaction only: the next one reads the latest.
+        assert_eq!(names("lake", None), name("new"));
+        let refused = |r: Result<Vec<Vec<PackValue>>, String>| r.unwrap_err();
+        let date = |s: &str| Some(PackValue::String(s.into()));
+        assert!(refused(names("lake", date("2001-01-01"))).contains("no snapshot"));
+        assert!(refused(names("lake", date("last week"))).contains("a version number"));
+        assert!(refused(names("shop", Some(PackValue::Int(1)))).contains("keeps no snapshots"));
+        assert!(refused(names("default", Some(PackValue::Int(1)))).contains("a stored graph"));
+        assert_eq!(names("lake", None), name("new"));
+        drop(engine);
+        settle(databases);
+        drop(dir);
     }
 
     fn reserved(databases: &Databases) -> usize {

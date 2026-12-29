@@ -2,10 +2,32 @@
 
 ## Unreleased
 
-- **Named metrics over a graph** (`brainwire.metrics`, and two MCP tools with `--metrics`). A catalog says
+- **Named metrics over a graph, experimental** (`brainwire.metrics`, and two MCP tools with `--metrics`). A catalog says
   what "revenue" is; a request splits it by what a path reaches, each record counted once in a group and
   once in the total. Replaces the `semantic_metrics` example and its catalog format. See
   [Named metrics](docs/semantic-metrics.md).
+- **`brainwire vgraph draft` proposes a mapping, experimental** for a DuckDB file, a DuckLake or files: keys and
+  relationships from what the source declares, otherwise from names checked against the data, each
+  with a reason and a confidence. It creates nothing. See
+  [Draft it from the source](docs/virtual-graphs.md#draft-it-from-the-source).
+- **`CALL db.changes(from, to)` lists what changed, experimental** on a virtual graph over DuckLake between two
+  versions or dates: nodes and relationships added, changed and removed, with the names of the
+  changed properties, as the reader may see them. See
+  [What changed](docs/virtual-graphs.md#15-what-changed).
+- **A virtual graph over DuckLake answers as it was, experimental,** at a snapshot or a date, for one transaction
+  (`brainwire_snapshot` in its metadata) or fixed in its definition. A restricted reader needs access
+  both then and now, also on a graph already fixed at a version. See
+  [Read the past](docs/virtual-graphs.md#14-read-the-past).
+- **Import a Neo4j or FalkorDB graph with one command, experimental** (`python -m brainwire.graph_import`). It reads the
+  schema, copies nodes and relationships through a bulk session in bounded memory, recreates the indexes
+  Brainwire supports, lists what does not carry over, and `--verify` compares counts and a digest of every
+  property. See [Import a graph](docs/import-graph.md).
+- **`brainwire acl verify` tests a restricted login on your own graph.** It asks your queries as that
+  login and again on a copy without what the login may not see, and says which answers differ and
+  which would have noticed a missing check. See [Test it on your own graph](docs/node-acl.md#test-it-on-your-own-graph).
+- **Connected evidence for a question in one call, experimental** (`db.context.query`). It searches the full-text
+  and vector indexes, spreads from the hits over their relationships and returns the best records
+  with the path to each. See [Connected evidence](docs/context-query.md).
 - **Take a Cypher result to DuckDB, DuckLake, Arrow and Parquet from Python** (`brainwire.lake`, extra
   `lake`). A query streams in batches; `to_table` replaces, appends or merges in one transaction and
   writes nothing when a merge finds no change; `cypher_table` lets SQL join it with lake tables. See

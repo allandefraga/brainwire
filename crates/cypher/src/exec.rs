@@ -1751,6 +1751,34 @@ pub fn run_catalog_query(
     })
 }
 
+/// Runs an already parsed `query` that reads no graph data (its rows come in `params`) on the empty
+/// store `db`, under `budget`'s limits, pool, deadline and cancellation.
+pub fn run_without_graph(
+    db: &Database,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    budget: &ExternalQueryBudget,
+) -> Result<QueryOutput, ExecError> {
+    let mut transaction = QueryTransaction::begin_with_pool(db, budget.limits(), budget.pool())?;
+    if let Some(deadline) = budget.deadline() {
+        transaction = transaction.with_deadline(deadline);
+    }
+    let cancellation = budget.cancellation();
+    let output = transaction.run_parsed_with(
+        query,
+        params,
+        0,
+        (false, std::time::Instant::now()),
+        &mut None,
+        &mut |txn, env, plan| {
+            env.budget
+                .set_cancellation(std::sync::Arc::clone(&cancellation));
+            run::execute(txn, env, plan)
+        },
+    )?;
+    output.ok_or(ExecError::TimedOut)
+}
+
 /// A parsed query, and its place in the memory of queries until it is dropped.
 pub struct Parsed {
     pub query: Query,
@@ -1916,6 +1944,11 @@ fn sets_acl(procedure: &str) -> bool {
 fn mutates(clause: &Clause) -> bool {
     clause.writes()
         || matches!(clause, Clause::Call { name, .. } if sets_acl(name) || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+}
+
+/// Whether the query changes neither the graph, nor its schema, nor anything else.
+pub fn only_reads(query: &Query) -> bool {
+    kind(query) == "r"
 }
 
 /// The Bolt query type.

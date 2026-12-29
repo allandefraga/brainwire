@@ -283,7 +283,7 @@ fn parse_keys(contents: Contents) -> Result<Keys, String> {
 }
 
 /// One byte more than the 1 MiB a policy or key file may have, for its reader to refuse.
-fn read_file(path: &Path, what: &str) -> Result<Contents, String> {
+pub(crate) fn read_file(path: &Path, what: &str) -> Result<Contents, String> {
     let file = std::fs::File::open(path).map_err(|_| format!("cannot open {what} file"))?;
     let mut bytes = Vec::new();
     file.take(1_048_577)
@@ -292,7 +292,7 @@ fn read_file(path: &Path, what: &str) -> Result<Contents, String> {
     Ok(vec![bytes])
 }
 
-fn parse_policy(contents: Contents) -> Result<AuthPolicy, String> {
+pub(crate) fn parse_policy(contents: Contents) -> Result<AuthPolicy, String> {
     AuthPolicy::from_json(&contents.concat())
         .map_err(|_| "invalid authentication policy file".into())
 }

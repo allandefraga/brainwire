@@ -504,6 +504,42 @@ pub fn check_prefix(name: &str, path: &str) -> Result<(), MappingError> {
 pub enum SnapshotSpec {
     Latest,
     Version(u64),
+    /// The snapshot in force at an instant: microseconds since the epoch, UTC.
+    Time(i64),
+}
+
+impl SnapshotSpec {
+    /// `latest`, or an ISO-8601 date (its midnight, UTC) or date-time (UTC unless it has a zone).
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        let t = text.trim();
+        if t == "latest" {
+            return Ok(Self::Latest);
+        }
+        // `YYYY-…` only: digits alone would read as a date or as a version.
+        (t.is_ascii() && t.as_bytes().get(4) == Some(&b'-'))
+            .then(|| crate::instant::iso_micros(t))
+            .flatten()
+            .and_then(|us| i64::try_from(us).ok())
+            .map(Self::Time)
+            .ok_or_else(|| {
+                format!(
+                    "a snapshot is a version number, \"latest\", or a date such as \
+                     \"2026-12-01\" or \"2026-12-01T09:00:00-03:00\"; got {text:?}"
+                )
+            })
+    }
+
+    /// As a query value: an integer version, or [`Self::from_text`].
+    pub fn from_value(v: &brainwire_core::value::Value) -> Result<Self, String> {
+        use brainwire_core::value::Value;
+        match v {
+            Value::Int(n) => u64::try_from(*n)
+                .map(Self::Version)
+                .map_err(|_| format!("a snapshot version is not negative; got {n}")),
+            Value::Str(s) => Self::from_text(s),
+            _ => Err("a snapshot is a version number or a date as text".into()),
+        }
+    }
 }
 
 impl Serialize for SnapshotSpec {
@@ -511,6 +547,11 @@ impl Serialize for SnapshotSpec {
         match self {
             Self::Latest => s.serialize_str("latest"),
             Self::Version(v) => s.serialize_u64(*v),
+            Self::Time(us) => {
+                s.serialize_str(&crate::instant::from_micros((*us).into()).ok_or_else(|| {
+                    serde::ser::Error::custom("snapshot date outside years 1 to 9999")
+                })?)
+            }
         }
     }
 }
@@ -525,10 +566,7 @@ impl<'de> Deserialize<'de> for SnapshotSpec {
         }
         match Raw::deserialize(d)? {
             Raw::Version(v) => Ok(Self::Version(v)),
-            Raw::Word(w) if w == "latest" => Ok(Self::Latest),
-            Raw::Word(w) => Err(serde::de::Error::custom(format!(
-                "snapshot must be \"latest\" or a version number, got \"{w}\""
-            ))),
+            Raw::Word(w) => Self::from_text(&w).map_err(serde::de::Error::custom),
         }
     }
 }
@@ -823,7 +861,7 @@ fn err<T>(msg: String) -> Result<T, MappingError> {
     Err(MappingError(msg))
 }
 
-fn is_ident(s: &str) -> bool {
+pub(crate) fn is_ident(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
         && c.all(|c| c.is_ascii_alphanumeric() || c == '_')

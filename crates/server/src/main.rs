@@ -3,6 +3,7 @@
 #[macro_use(eprintln)]
 extern crate brainwire_core;
 
+mod acl_verify;
 mod admin;
 mod auth_setup;
 mod availability;
@@ -204,6 +205,11 @@ enum Commands {
         #[command(subcommand)]
         command: HgraphCommands,
     },
+    /// Test what a restricted login reads (stop the server first).
+    Acl {
+        #[command(subcommand)]
+        command: AclCommands,
+    },
     /// Inspect or create the config file.
     Config {
         #[command(subcommand)]
@@ -340,6 +346,18 @@ enum VgraphCommands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Print a proposed mapping for a source, with the reason for each key and relationship.
+    /// Nothing is created: review it and give it to `vgraph create`.
+    Draft {
+        /// A DuckDB file, a DuckLake catalog (`ducklake:<catalog>`), or a JSON file that holds a
+        /// mapping's `source` object.
+        source: String,
+        /// The DuckLake's data directory, when the catalog does not record it.
+        #[arg(long)]
+        data_path: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// List the defined virtual graphs (source kind, governed, cache) without opening any source.
     List {
         #[arg(long)]
@@ -416,6 +434,28 @@ enum HgraphCommands {
     /// Remove the attachment; both graphs are untouched.
     Detach {
         name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AclCommands {
+    /// Ask queries as a login, and again on a copy of the graph without what that login may not
+    /// see: the answers have to be the same. A test, not a proof.
+    #[command(
+        long_about = "Ask queries as a login of server.auth_file, and again on a copy of the graph from which everything hidden from that login was deleted: the answers have to be the same. A test of the queries asked, not a proof for the others. The graph is only read; the copies are made in the data directory with hard links and removed at the end. Values are never printed.\n\nExit code: 0 every answer that can be compared is the same and at least one query depends on hidden data; 1 the test could not run; 3 an answer differs; 4 no query depends on hidden data, so nothing was tested."
+    )]
+    Verify {
+        name: String,
+        /// The login to test: the `id` of a principal in the policy file.
+        #[arg(long = "as", value_name = "LOGIN")]
+        login: String,
+        /// Cypher queries that only read, separated by `;`. Without it, some made from the schema.
+        #[arg(long, value_name = "FILE")]
+        queries: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -780,6 +820,11 @@ fn main() {
                 ddl,
                 config,
             } => admin::vgraph_create(&name, &mapping, ddl.as_deref(), config.as_deref()),
+            VgraphCommands::Draft {
+                source,
+                data_path,
+                config,
+            } => admin::vgraph_draft(&source, data_path, config.as_deref()),
             VgraphCommands::List { json, config } => admin::vgraph_list(json, config.as_deref()),
             VgraphCommands::Show { name, config } => admin::vgraph_show(&name, config.as_deref()),
             VgraphCommands::Status { name, json, config } => {
@@ -848,6 +893,20 @@ fn main() {
                 dry_run,
                 config,
             } => admin::apply_ontology(&name, &file, dry_run, config.as_deref()),
+        },
+        Commands::Acl {
+            command:
+                AclCommands::Verify {
+                    name,
+                    login,
+                    queries,
+                    json,
+                    config,
+                },
+        } => match acl_verify::run(&name, &login, queries.as_deref(), json, config.as_deref()) {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(message) => Err(message),
         },
         Commands::Config { command } => match command {
             ConfigCommands::Init { path, force } => run_config_init(&path, force),

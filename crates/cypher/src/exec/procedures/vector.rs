@@ -6,7 +6,7 @@
 //! are then scored exactly from the stored property.
 //! See docs/design/2026-12-23-vector-index.md.
 use super::*;
-use brainwire_core::schema::VectorIndex;
+use brainwire_core::schema::{NodeType, VectorIndex};
 use brainwire_core::vector::{code_bytes, coordinate, Probe, Similarity, MAX_DIMENSIONS};
 use brainwire_store::graph::{decode_node_field_with_control, node_seq_bound};
 use brainwire_store::txn::Cf;
@@ -31,9 +31,20 @@ const CHUNK: u64 = 16_000;
 
 /// A candidate; the greatest is the worst: the lowest rank, then the highest node id.
 #[derive(Clone, Copy)]
-struct Hit {
+pub(super) struct Hit {
     rank: f64,
-    node: NodeId,
+    pub node: NodeId,
+}
+
+impl Hit {
+    /// Neo4j's score: 1 for the same vector, near 0 for the farthest.
+    pub fn similarity(&self, index: &VectorIndex) -> f64 {
+        let distance = -self.rank;
+        match index.similarity {
+            Similarity::Cosine => 1.0 - distance / 2.0,
+            Similarity::Euclidean => 1.0 / (1.0 + distance),
+        }
+    }
 }
 
 impl Ord for Hit {
@@ -115,26 +126,35 @@ pub(super) fn run(
             )))
         }
     };
-    ctx.budget.charge(8 * index.dimensions)?;
-    let query = query_vector(index, vector)?;
-    if index.populating {
-        let percent = population_percent(ctx.txn, label.id, index)?;
-        return Err(populating(ctx, &index.name, percent));
-    }
-    let column = label.column(&index.property);
-    nearest(ctx, label.id, index, column, &query, k)?
+    search(ctx, label, index, vector, k)?
         .into_iter()
         .map(|hit| {
             let distance = -hit.rank;
             let score = match (name, index.similarity) {
                 (FALKORDB, Similarity::Cosine) => distance,
                 (FALKORDB, Similarity::Euclidean) => distance.sqrt(),
-                (_, Similarity::Cosine) => 1.0 - distance / 2.0,
-                (_, Similarity::Euclidean) => 1.0 / (1.0 + distance),
+                _ => hit.similarity(index),
             };
             bind(vec![Binding::Node(hit.node), value(Value::Float(score))])
         })
         .collect()
+}
+
+/// The `k` nodes of a ready index nearest to `vector`, as [`nearest`] ranks them.
+pub(super) fn search(
+    ctx: &Context<'_, '_>,
+    ty: &NodeType,
+    index: &VectorIndex,
+    vector: &Val,
+    k: usize,
+) -> Result<Vec<Hit>, ExecError> {
+    ctx.budget.charge(8 * index.dimensions)?;
+    let query = query_vector(index, vector)?;
+    if index.populating {
+        let percent = population_percent(ctx.txn, ty.id, index)?;
+        return Err(populating(ctx, &index.name, percent));
+    }
+    nearest(ctx, ty.id, index, ty.column(&index.property), &query, k)
 }
 
 /// The `k` nearest visible nodes, best first, ranked by minus the exact distance.

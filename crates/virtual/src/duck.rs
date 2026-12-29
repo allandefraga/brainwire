@@ -370,6 +370,7 @@ pub struct DuckSource {
     registry: Registry,
     next: AtomicU64,
     lake: bool,
+    /// The version a DuckLake graph is fixed at by its definition.
     snapshot: Option<u64>,
     /// Parquet and Delta tables of a `files` source, pinned per transaction as temp views.
     files: BTreeMap<String, FileTable>,
@@ -1031,7 +1032,8 @@ struct Prepared {
     conn: Connection,
     setup: String,
     lake: bool,
-    snapshot: Option<u64>,
+    /// The definition's pin, and the statements that attach the lake again at a version.
+    pin: Option<(SnapshotSpec, String)>,
     files: BTreeMap<String, FileTable>,
     /// With the extension loads its tables need, which a cache build repeats.
     vended: Option<(crate::vend::Vended, String)>,
@@ -1093,7 +1095,7 @@ fn prepare(
             setup += &format!(" USE {};", crate::sql::quote_ident(&stem));
         }
     }
-    let mut snapshot = None;
+    let mut lake_pin = None;
     if let SourceSpec::DuckLake {
         catalog,
         data_path,
@@ -1118,16 +1120,6 @@ fn prepare(
         let mut attach = String::from("READ_ONLY");
         if let Some(d) = data_path {
             attach += &format!(", DATA_PATH {}", quote(d));
-        }
-        let version = match spec_pin {
-            SnapshotSpec::Version(v) => Some(*v),
-            SnapshotSpec::Latest => pin,
-        };
-        if let Some(v) = version {
-            attach += &format!(", SNAPSHOT_VERSION {v}");
-        }
-        if let SnapshotSpec::Version(v) = spec_pin {
-            snapshot = Some(*v);
         }
         let target = if catalog.starts_with("ducklake:") {
             catalog.clone()
@@ -1169,6 +1161,20 @@ fn prepare(
             }
             _ => backend,
         };
+        if *spec_pin != SnapshotSpec::Latest {
+            // Attached at the latest snapshot first, which finds the version of a date and says
+            // what is wrong with one that is gone (`open_with`).
+            lake_pin = Some((
+                *spec_pin,
+                format!(
+                    "DETACH {LAKE}; ATTACH {} AS {LAKE} ({attach}, SNAPSHOT_VERSION ",
+                    quote(&target)
+                ),
+            ));
+        }
+        if let Some(v) = pin {
+            attach += &format!(", SNAPSHOT_VERSION {v}");
+        }
         setup += &format!(
             "SET extension_directory={}; LOAD ducklake;{backend}{remote} ATTACH {} AS {LAKE} ({attach});",
             quote(&dir.to_string_lossy()),
@@ -1216,7 +1222,7 @@ fn prepare(
         conn,
         setup,
         lake,
-        snapshot,
+        pin: lake_pin,
         files,
         vended,
         spill: spill.map(|(dir, _)| dir),
@@ -1311,7 +1317,7 @@ impl DuckSource {
             conn,
             mut setup,
             lake,
-            snapshot,
+            pin,
             files,
             vended,
             spill,
@@ -1322,6 +1328,15 @@ impl DuckSource {
         setup += "SET lock_configuration=true;";
         let registry = Registry::default();
         conn.execute_batch(&setup).map_err(secret_free)?;
+        let snapshot = match pin {
+            Some((spec, attach)) => {
+                let v = resolve(&conn, spec)?.map_err(|e| VirtualError::Mapping(e.message))?;
+                conn.execute_batch(&format!("{attach}{v});"))
+                    .map_err(secret_free)?;
+                Some(v)
+            }
+            None => None,
+        };
         conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
             .map_err(src)?;
         conn.register_scalar_function::<IsoText>("bw_iso")
@@ -1370,6 +1385,29 @@ impl DuckSource {
 
     /// A fresh connection in its own transaction; `bw_visible` carries this transaction's rule.
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<SourceTxn, VirtualError> {
+        self.begin_at(visibility, SnapshotSpec::Latest)
+    }
+
+    /// As [`Self::begin`], reading a DuckLake source as it was `at` a version or a date.
+    pub fn begin_at(
+        &self,
+        visibility: Option<&ReadVisibility>,
+        at: SnapshotSpec,
+    ) -> Result<SourceTxn, VirtualError> {
+        if at != SnapshotSpec::Latest {
+            if !self.lake {
+                return Err(refuse(
+                    "this graph's source keeps no snapshots: only a ducklake source can be read \
+                     at an earlier version or date",
+                ));
+            }
+            if self.snapshot.is_some() {
+                return Err(refuse(
+                    "this graph is fixed at one snapshot by its definition: it cannot be read at \
+                     another",
+                ));
+            }
+        }
         let conn = self
             .base
             .lock()
@@ -1387,6 +1425,7 @@ impl DuckSource {
             id,
             registry: self.registry.clone(),
             snapshot: self.snapshot,
+            now: None,
             pins: vec![],
             vended: String::new(),
             delta: vec![],
@@ -1427,7 +1466,16 @@ impl DuckSource {
             sql += &format!("USE {LAKE};");
         }
         sql += "BEGIN TRANSACTION;";
-        txn.conn.execute_batch(&sql).map_err(classify)?;
+        // A graph fixed at a snapshot that was expired after it opened.
+        let gone = |e: VirtualError| match e {
+            VirtualError::Source(m) if self.lake && m.contains("No snapshot found at version") => {
+                refuse("the snapshot this graph is fixed at was expired from the lake")
+            }
+            e => e,
+        };
+        txn.conn
+            .execute_batch(&sql)
+            .map_err(|e| gone(classify(e)))?;
         if trace() && !self.files.is_empty() {
             eprintln!(
                 "virtual source begin: credentials {} ms, listings {} ms, pins {} ms ({} tables)",
@@ -1436,6 +1484,12 @@ impl DuckSource {
                 (started.elapsed() - listed).as_millis(),
                 self.files.len()
             );
+        }
+        if at != SnapshotSpec::Latest {
+            txn.snapshot = Some(txn.resolve(at)?);
+        }
+        if txn.snapshot.is_some() {
+            txn.now = Some(latest_snapshot(&txn.conn).map_err(gone)?);
         }
         if self.lake && txn.snapshot.is_none() {
             // Reading the catalog inside the transaction pins what the transaction sees.
@@ -1453,11 +1507,106 @@ impl DuckSource {
     }
 }
 
+/// Why a snapshot cannot be read; `public` tells a restricted reader no version number.
+struct NoSnapshot {
+    message: String,
+    public: &'static str,
+}
+
+fn latest_snapshot(conn: &Connection) -> Result<u64, VirtualError> {
+    conn.query_row(
+        &format!("SELECT max(snapshot_id) FROM {LAKE}.snapshots()"),
+        [],
+        |r| r.get(0),
+    )
+    .map_err(classify)
+}
+
+/// The version `at` names in the attached lake: one the catalog still has. A date takes the
+/// last snapshot committed at or before it.
+fn resolve(conn: &Connection, at: SnapshotSpec) -> Result<Result<u64, NoSnapshot>, VirtualError> {
+    let one = |filter: String| -> Result<(Option<u64>, Option<i64>), VirtualError> {
+        conn.query_row(
+            &format!("SELECT {filter}, min(epoch_us(snapshot_time)) FROM {LAKE}.snapshots()"),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(classify)
+    };
+    let gone = |message: String, public| Ok(Err(NoSnapshot { message, public }));
+    let us = match at {
+        SnapshotSpec::Latest => return latest_snapshot(conn).map(Ok),
+        SnapshotSpec::Version(v) => {
+            if one(format!("max(snapshot_id) FILTER (snapshot_id = {v})"))?
+                .0
+                .is_some()
+            {
+                return Ok(Ok(v));
+            }
+            let last = latest_snapshot(conn)?;
+            let why = if v > last {
+                format!("snapshot {v} does not exist: the latest is {last}")
+            } else {
+                let first = one("min(snapshot_id)".into())?.0.unwrap_or_default();
+                format!("snapshot {v} was expired from the lake (the oldest it keeps is {first})")
+            };
+            return gone(why, "that snapshot is not in the lake");
+        }
+        SnapshotSpec::Time(us) => us,
+    };
+    let text = crate::instant::from_micros(us.into()).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
+    if i128::from(us) > now as i128 {
+        return gone(
+            format!("{text} is in the future"),
+            "that date is in the future",
+        );
+    }
+    let (found, first) = one(format!(
+        "max(snapshot_id) FILTER (epoch_us(snapshot_time) <= {us})"
+    ))?;
+    let Some(v) = found else {
+        return gone(
+            format!(
+                "the lake has no snapshot at or before {text}: the oldest it keeps is from {}",
+                first
+                    .and_then(|us| crate::instant::from_micros(us.into()))
+                    .unwrap_or_default()
+            ),
+            "the lake has no snapshot that old",
+        );
+    };
+    // Ids have no gaps but expired ones: an expired snapshot right after `v` may be the one that
+    // was in force at that instant, and its time is gone.
+    let next = one(format!("min(snapshot_id) FILTER (snapshot_id > {v})"))?.0;
+    if next.is_some_and(|n| n != v + 1) {
+        return gone(
+            format!(
+                "the snapshots between {v} and {} were expired, so the lake cannot tell which \
+                 one was in force at {text}; choose a version or another date",
+                next.unwrap_or_default()
+            ),
+            "snapshots around that date were expired; choose another date",
+        );
+    }
+    Ok(Ok(v))
+}
+
+/// A refusal every reader sees as it is written (a mapping or source error is withheld from a
+/// restricted one).
+pub(crate) fn refuse(message: impl Into<String>) -> VirtualError {
+    VirtualError::Procedure(brainwire_cypher::ExecError::Semantic(message.into()))
+}
+
 pub struct SourceTxn {
     conn: Connection,
     id: u64,
     registry: Registry,
     snapshot: Option<u64>,
+    /// The lake's latest snapshot when this transaction may read an earlier one.
+    now: Option<u64>,
     /// A `files` source: the `CREATE TEMP VIEW` of each table, pinned to the Delta version or
     /// Parquet file list this transaction reads (a cache build replays them).
     pins: Vec<String>,
@@ -1638,6 +1787,33 @@ pub(crate) fn row_bytes(values: &[Value]) -> usize {
 impl SourceTxn {
     pub fn snapshot(&self) -> Option<u64> {
         self.snapshot
+    }
+
+    /// The lake's latest snapshot when this transaction reads an earlier one.
+    pub fn now(&self) -> Option<u64> {
+        self.now.filter(|n| Some(*n) != self.snapshot)
+    }
+
+    /// The lake's latest snapshot, whichever this transaction reads.
+    pub(crate) fn latest(&self) -> Option<u64> {
+        self.now.or(self.snapshot)
+    }
+
+    /// The version `at` names, as [`resolve`]. A version number tells how many commits the lake
+    /// had, hidden rows included, so a restricted reader chooses by date.
+    pub(crate) fn resolve(&self, at: SnapshotSpec) -> Result<u64, VirtualError> {
+        if self.restricted && matches!(at, SnapshotSpec::Version(_)) {
+            return Err(refuse(
+                "a reader under row permissions chooses a snapshot by date, not by version number",
+            ));
+        }
+        resolve(&self.conn, at)?.map_err(|e| {
+            refuse(if self.restricted {
+                e.public.to_string()
+            } else {
+                e.message
+            })
+        })
     }
 
     pub(crate) fn pins(&self) -> &[String] {
@@ -2092,7 +2268,16 @@ impl SourceTxn {
             .collect()
     }
 
+    /// The columns of `table` at this transaction's snapshot.
     pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
+        self.columns_at(table, self.now.and(self.snapshot))
+    }
+
+    pub(crate) fn columns_at(
+        &self,
+        table: &str,
+        version: Option<u64>,
+    ) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         if let Some(r) = &self.remote {
             if r.remote().tables().contains(table) {
                 return r.remote().remote_columns(table);
@@ -2103,9 +2288,10 @@ impl SourceTxn {
             .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(".");
+        let at = version.map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
         let mut stmt = self
             .conn
-            .prepare(&format!("DESCRIBE SELECT * FROM {name}"))
+            .prepare(&format!("DESCRIBE SELECT * FROM {name}{at}"))
             .map_err(classify)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))

@@ -2,8 +2,8 @@
 //! document at a time, with the ACL checked as candidates enter the heap.
 use super::*;
 use brainwire_core::fulltext::{
-    count_phrase, parse_query, Edits, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1, MAX_FIELDS,
-    MAX_WINDOW,
+    count_phrase, parse_query, tokens, Edits, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1,
+    MAX_FIELDS, MAX_QUERY_BYTES, MAX_QUERY_TERMS, MAX_WINDOW,
 };
 use brainwire_core::schema::{FulltextIndex, FulltextState, NodeType};
 use brainwire_store::fulltext::{
@@ -99,10 +99,7 @@ pub(super) fn prepare<'a>(args: &[Expr], ctx: &Context<'a, '_>) -> Result<Query<
             e => semantic(e.to_string()),
         })?
         .terms;
-    if index.state != FulltextState::Ready {
-        let percent = population_percent(ctx.txn, ty, index)?;
-        return Err(super::vector::populating(ctx, &name, percent));
-    }
+    ready(ctx, ty, index)?;
     Ok(Query {
         ty,
         index,
@@ -110,6 +107,41 @@ pub(super) fn prepare<'a>(args: &[Expr], ctx: &Context<'a, '_>) -> Result<Query<
         skip,
         limit,
     })
+}
+
+fn ready(ctx: &Context<'_, '_>, ty: &NodeType, index: &FulltextIndex) -> Result<(), ExecError> {
+    if index.state == FulltextState::Ready {
+        return Ok(());
+    }
+    let percent = population_percent(ctx.txn, ty, index)?;
+    Err(super::vector::populating(ctx, &index.name, percent))
+}
+
+/// A query for any of the words of `text`, where no character has a meaning of its own.
+/// `None`: the index's analyzer finds no word in it.
+pub(super) fn any_word<'a>(
+    ctx: &Context<'_, '_>,
+    (ty, index): (&'a NodeType, &'a FulltextIndex),
+    text: &str,
+    limit: usize,
+) -> Result<Option<Query<'a>>, ExecError> {
+    ready(ctx, ty, index)?;
+    let refused = |e: QueryError| semantic(e.to_string());
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(refused(QueryError::TooLong));
+    }
+    let words: BTreeSet<String> = tokens(index.analyzer, text).collect();
+    if words.len() > MAX_QUERY_TERMS {
+        return Err(refused(QueryError::TooManyTerms));
+    }
+    let word = |word| (Term::Word(word), Occur::Should);
+    Ok((!words.is_empty()).then(|| Query {
+        ty,
+        index,
+        terms: words.into_iter().map(word).collect(),
+        skip: 0,
+        limit,
+    }))
 }
 
 enum Halt {
@@ -435,9 +467,9 @@ fn read_hits(value: &[u8], hidden: u16) -> Result<Vec<FieldHit>, ExecError> {
     Ok(hits)
 }
 
-struct Hit {
-    node: NodeId,
-    score: f64,
+pub(super) struct Hit {
+    pub node: NodeId,
+    pub score: f64,
 }
 impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
@@ -471,12 +503,27 @@ pub(super) fn run(
     bind: impl Fn(Vec<Binding>) -> Result<Bindings, ExecError>,
 ) -> Result<Vec<Bindings>, ExecError> {
     let query = prepare(args, ctx)?;
+    ranked(&query, ctx)?
+        .into_iter()
+        .skip(query.skip)
+        .map(|hit| {
+            bind(vec![
+                Binding::Node(hit.node),
+                value(Value::Float(hit.score)),
+            ])
+        })
+        .collect()
+}
+
+/// The `skip + limit` best visible documents, best first; of two that score the same, the one
+/// with the lower node id.
+pub(super) fn ranked(query: &Query<'_>, ctx: &Context<'_, '_>) -> Result<Vec<Hit>, ExecError> {
     let k = query.skip + query.limit;
     let cursor_bytes = query.terms.len() * REFILL * REFILL_BYTES;
     ctx.budget
         .charge(k.saturating_mul(HIT_BYTES).saturating_add(cursor_bytes))?;
     let id = query.index.id;
-    let ruled = ruled_fields(ctx, &query);
+    let ruled = ruled_fields(ctx, query);
     let lists = query
         .terms
         .iter()
@@ -488,7 +535,7 @@ pub(super) fn run(
                 listed(ctx, found)
             }
             Term::Fuzzy(word, edits) => fuzzy_list(ctx, &ruled, id, word, *edits),
-            Term::Phrase(words) => phrase_list(ctx, &query, words),
+            Term::Phrase(words) => phrase_list(ctx, query, words),
         })
         .collect::<Result<Vec<_>, _>>()?;
     let open = || -> Vec<Cursor<'_>> {
@@ -647,16 +694,7 @@ pub(super) fn run(
             heap.pop();
         }
     }
-    heap.into_sorted_vec()
-        .into_iter()
-        .skip(query.skip)
-        .map(|hit| {
-            bind(vec![
-                Binding::Node(hit.node),
-                value(Value::Float(hit.score)),
-            ])
-        })
-        .collect()
+    Ok(heap.into_sorted_vec())
 }
 
 #[cfg(test)]

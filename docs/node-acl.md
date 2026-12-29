@@ -79,9 +79,11 @@ For a reader with a visibility policy, evaluate the following rules in order.
   in their ACL allow list, even with `allow_all` or an open connector. Document
   detection includes `knowledge-doc:` grants, `doc_props__`/`clean/doc_props__`
   source provenance and any non-null stored `document_id`.
-- Ordinary rows require overlap with `principals` and no deny overlap.
-- `allowed_connectors` omitted means no entry axis; an empty list means no
-  connector admitted. Strict entry rejects missing provenance.
+- Ordinary rows require overlap with `principals` and no deny overlap. A reader
+  without principals reads no ordinary row, not even of an open connector.
+- `allowed_connectors` omitted means no entry axis, and `open_connectors` then
+  has no effect; an empty list means no connector admitted. Strict entry rejects
+  missing provenance.
 - An admitted node with nonempty provenance entirely contained in
   `open_connectors` can skip the ordinary allow check. Explicit denies still apply.
 
@@ -260,6 +262,66 @@ Not covered, for a reader who can run queries:
 - **Long texts.** A full-text index keeps the first 4,096 different words of a document. A hidden
   field can use some of them, so a word late in a very long visible text may not be found.
 - **Two sources.** A hybrid graph reads each source as of its own moment.
+
+### Test it on your own graph
+
+`brainwire acl verify` tests the property on a stored graph of yours, for a login of the policy
+file (`server.auth_file`) and with your own queries. Stop the server first, or point
+`BRAINWIRE_SERVER_DATA_DIR` at a restored backup.
+
+```sh
+brainwire acl verify tickets --as alice-reader --queries questions.cypher
+```
+
+```mermaid
+flowchart LR
+  G["graph"] -->|"hard links"| W["whole copy"]
+  G -->|"hard links"| L["copy without<br/>what is hidden"]
+  J["a second judge,<br/>only for this test"] -->|deletes| L
+  W -->|"asked as the login"| A["answer A"]
+  L -->|"asked as a reader of<br/>all that is left"| B["answer B"]
+  W -->|"asked as a reader<br/>of everything"| C["answer C"]
+  A --- S{"A = B?"}
+  B --- S
+  B --- T{"C = B?"}
+  C --- T
+  S -->|no| D["DIFFERENT"]
+  T -->|no| N["sensitive: a missing<br/>check would show here"]
+```
+
+```text
+graph tickets read as alice-reader
+engine 0.45.0, commit 1834, policy sha256 5e1f...
+hidden: 212 of 2400 nodes, 390 of 5100 relationships, 0 properties of visible ones
+
+same, sensitive  1: MATCH (t:Ticket) RETURN t.status, count(*)
+same             2: MATCH (t:Ticket {entity_id: 't-42'}) RETURN t.title
+not comparable   3: MATCH (t:Ticket) RETURN t LIMIT 5
+                 LIMIT or SKIP without ORDER BY: which rows it keeps is not defined
+
+3 queries: 2 same, 0 different, 1 not comparable; 1 sensitive (hidden data would change the answer)
+no difference found by these queries
+```
+
+The file holds queries that only read, separated by `;`, with values in place of parameters.
+Without `--queries` the command makes some from the schema. `--json` prints the same as JSON.
+Values are never printed; your own queries are, as you wrote them. Each plan (`EXPLAIN`) is
+compared too.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | no difference, and at least one query is sensitive |
+| 1 | the test could not run |
+| 3 | an answer or a plan differs |
+| 4 | no query is sensitive: nothing was tested |
+
+It is a test of the queries asked, not a proof for the others. The limits listed above are
+reported as not comparable, and so is a query that reaches `server.query_timeout_ms` or
+`memory.query`. Give `ORDER BY` a unique last key: with a tie, another order counts as a
+difference. The copies are made in the data directory as `.acl-verify-<graph>`, need room for what is
+deleted, and are removed at the end; those of a run that was killed go at the next run. Virtual
+and hybrid graphs are refused, and so is a login with `visibility_delegate`: copy the visibility
+of one caller into a login of a policy file made for the test.
 
 ## Hiding a property by the table that wrote it
 

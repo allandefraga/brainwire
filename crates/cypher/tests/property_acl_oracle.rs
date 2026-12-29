@@ -967,6 +967,11 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("CALL db.index.fulltext.queryNodes('words', '{w}', {{limit: 2}}) YIELD node, score RETURN node.entity_id, score"),
         format!("CALL db.index.vector.queryNodes('near', 3, [{k}.0, {k2}.0]) YIELD node, score RETURN node, score"),
         format!("CALL db.idx.vector.queryNodes('A', 'v', 50, vecf32([{k}.0, 1.0])) YIELD node, score RETURN node.entity_id, score"),
+        format!("CALL db.context.query({{text: '{w} {w2}'}}) YIELD node, score, via, capped RETURN node, score, via, capped"),
+        format!("CALL db.context.query({{vector: [{k}.0, {k2}.0], maxPerType: 1, maxHops: 2}}) YIELD node, score, via, capped RETURN node.entity_id, score, via, capped"),
+        format!("CALL db.context.query({{text: '{w}', vector: [{k}.0, 1.0], maxNodes: 2, limit: 5}}) YIELD node, score, via, capped RETURN node.entity_id, score, [n IN nodes(via) | n.entity_id], capped"),
+        format!("CALL db.context.query({{text: '{w}', labels: ['B'], maxPerType: 2, limit: 4}}) YIELD node, score, via, capped RETURN node.entity_id, score, via, capped"),
+        format!("CALL db.context.query({{text: '{w} {w2}', maxBytes: {}}}) YIELD node, score, capped RETURN node.entity_id, score, capped", 20 + 60 * k),
         format!("CALL knowledge.rank({{label: 'A', term: '{w}'}}) YIELD node, score RETURN node.entity_id, score"),
         format!("CALL knowledge.rank({{label: 'A', term: '{w}', maxCandidates: 1}}) YIELD node RETURN node.entity_id"),
     ]);

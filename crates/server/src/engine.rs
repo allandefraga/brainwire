@@ -48,6 +48,8 @@ enum Command {
         bool, // implicit autocommit RUN, distinct from an explicit BEGIN
         mpsc::Sender<Result<(), EngineError>>,
     ),
+    /// The snapshot the next BEGIN reads (`tx_metadata.brainwire_snapshot`).
+    At(PackValue, mpsc::Sender<Result<(), EngineError>>),
     /// The result and how many of its rows the worker still holds (deferred).
     Run(
         Option<String>,
@@ -317,6 +319,10 @@ impl QueryEngine for DbEngine {
                 reply,
             )
         })
+    }
+
+    fn set_snapshot(&mut self, snapshot: &PackValue) -> Result<(), EngineError> {
+        self.ask(|reply| Command::At(snapshot.clone(), reply))
     }
 
     fn begin_with_timeout(
@@ -617,14 +623,20 @@ fn worker(
     // A `db.bulk.publish` ended the transaction; the client's PULL (which checks it first) and its
     // COMMIT or ABORT still succeed. Only the next BEGIN or the COMMIT / ABORT closes it.
     let mut bulk_ended = false;
+    let mut at = None;
     while let Ok(command) = receiver.recv() {
         match command {
             Command::SetAccess(next, reply) => {
                 access = next;
                 let _ = reply.send(Ok(()));
             }
+            Command::At(snapshot, reply) => {
+                at = Some(snapshot);
+                let _ = reply.send(Ok(()));
+            }
             Command::Begin(name, read_only, request_id, delegated, timeout, autocommit, reply) => {
                 bulk_ended = false;
+                let at = at.take();
                 let name = name.as_deref().unwrap_or(&default_database);
                 let visibility = match transaction_visibility(&access, delegated) {
                     Ok(visibility) => visibility,
@@ -660,12 +672,19 @@ fn worker(
                     };
                     // A visibility that sees everything needs no row filter.
                     let visibility = visibility.filter(|visibility| !visibility.sees_everything());
+                    let at = match at.map(virtual_engine::snapshot).transpose() {
+                        Ok(at) => at.unwrap_or(brainwire_virtual::mapping::SnapshotSpec::Latest),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
                     virtual_engine::serve(
                         &receiver,
                         &databases,
                         &graph,
                         query_access,
-                        visibility,
+                        (visibility, at),
                         deadline,
                         name,
                         &mut access,
@@ -679,6 +698,14 @@ fn worker(
                 if let Some(why) = databases.credentials_required(name) {
                     let _ =
                         reply.send(Err(error(brainwire_virtual::credentials::UNAVAILABLE, why)));
+                    continue;
+                }
+                if at.is_some() {
+                    let _ = reply.send(Err(error(
+                        "Neo.ClientError.Statement.NotSupported",
+                        "brainwire_snapshot reads a virtual graph over a ducklake source; a \
+                         stored graph keeps no snapshots",
+                    )));
                     continue;
                 }
                 let standalone_request = if let (Some(seed), None) = (&request_id, &replica) {
@@ -1222,7 +1249,7 @@ fn worker(
                             let _ = reply.send(Ok(()));
                             break;
                         }
-                        Command::Begin(_, _, _, _, _, _, reply) => {
+                        Command::Begin(_, _, _, _, _, _, reply) | Command::At(_, reply) => {
                             let _ = reply.send(Err(already_active()));
                         }
                         Command::Route(_, reply) => {
@@ -1640,7 +1667,9 @@ fn expired_transaction<T>(
                 let _ = reply.send(Ok(()));
                 return;
             }
-            Command::Begin(_, _, _, _, _, _, reply) | Command::Check(reply) => {
+            Command::Begin(_, _, _, _, _, _, reply)
+            | Command::At(_, reply)
+            | Command::Check(reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Run(_, _, _, reply) => {

@@ -1,5 +1,7 @@
 # Named metrics over a graph
 
+> **Experimental.** The catalog and the request may still change.
+
 Write down once what "revenue" or "customers" means, then ask for it by name. An application or an
 agent sends the names of metrics and dimensions; `brainwire.metrics` turns them into one read-only
 Cypher query with parameters and gives back the groups and the total.

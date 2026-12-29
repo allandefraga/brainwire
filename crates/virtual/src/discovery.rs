@@ -36,14 +36,6 @@ const PROCEDURES: [&str; 9] = [
 /// reads graph data (a pattern such as `exists((a)-[]->(b))` would run on the empty store and answer
 /// falsely). Anything else with a `CALL` is not supported on a virtual graph.
 pub fn is_discovery(query: &Query) -> bool {
-    let proj = |p: &brainwire_cypher::ast::Projection| {
-        !p.items.iter().any(|i| reads_graph(&i.expr))
-            && !p.order.iter().any(|i| reads_graph(&i.expr))
-            && ![&p.skip, &p.limit, &p.where_]
-                .into_iter()
-                .flatten()
-                .any(reads_graph)
-    };
     query.unions.is_empty()
         && query
             .clauses
@@ -57,9 +49,21 @@ pub fn is_discovery(query: &Query) -> bool {
                     && !args.iter().any(reads_graph)
                     && !where_.as_ref().is_some_and(reads_graph)
             }
-            Clause::Return(p) | Clause::With(p) => proj(p),
-            _ => false,
+            c => projects(c),
         })
+}
+
+/// A `WITH` or `RETURN` that reads no graph data.
+pub(crate) fn projects(c: &Clause) -> bool {
+    let (Clause::Return(p) | Clause::With(p)) = c else {
+        return false;
+    };
+    !p.items.iter().any(|i| reads_graph(&i.expr))
+        && !p.order.iter().any(|i| reads_graph(&i.expr))
+        && ![&p.skip, &p.limit, &p.where_]
+            .into_iter()
+            .flatten()
+            .any(reads_graph)
 }
 
 /// Whether an expression contains a graph pattern.
