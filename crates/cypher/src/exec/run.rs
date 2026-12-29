@@ -3819,6 +3819,47 @@ fn way_to(seen: &HashMap<NodeId, Reached>, mut node: NodeId) -> Vec<Relationship
     way
 }
 
+/// Nodes a search offers before the index is asked which of them can pass, and the most it may
+/// name: reading a few nodes is cheaper than the index, and so is reading them all than a long list.
+const ASK_INDEX_AT: usize = 256;
+const MOST_NAMED: usize = 16 * 1024;
+
+/// Every node that can have the first property `{name: value}` of `node`, when its index says.
+fn named_by_index(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    row: &[Val],
+) -> Result<Option<HashSet<NodeId>>, Flow> {
+    let ([label], Some((name, expected))) = (node.labels.as_slice(), node.props.first()) else {
+        return Ok(None);
+    };
+    let Some(ty) = ctx.catalog.node_type(label) else {
+        return Ok(None);
+    };
+    let expected = eval(expected, row, ctx)?;
+    if name == "entity_id" || expected.has_entity() {
+        return Ok(None);
+    }
+    let lookup = match expected.into_value()? {
+        Value::Null => return Ok(None),
+        value => Lookup::Eq(name, value),
+    };
+    let mut ids = HashSet::new();
+    let answered = lookup.visit(ctx, ty, &mut |id| {
+        ctx.budget.tick()?;
+        if ids.len() == MOST_NAMED {
+            return Err(Flow::Stop);
+        }
+        ids.insert(id);
+        Ok(())
+    });
+    match answered {
+        Ok(true) => Ok(Some(ids)),
+        Ok(false) | Err(Flow::Stop) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// [`var_length`] for [`Expand::nearest`]: breadth first, so each end comes once and by one of
 /// its shortest ways. A shortest way repeats no node, thus no relationship either. Only the way
 /// back to the start needs care: it may not return by the relationship it left by.
@@ -3832,11 +3873,21 @@ fn reach(
 ) -> Result<(), Flow> {
     // The scope outlives the maps, whose entries are charged one by one.
     let _scope = ctx.budget.scope();
-    let mut offer = |node: NodeId, mut way: Vec<Relationship>| -> Result<(), Flow> {
+    let mut offered = 0;
+    let mut named = None;
+    let mut offer = |node: NodeId, way: &dyn Fn() -> Vec<Relationship>| -> Result<(), Flow> {
         let _scope = ctx.budget.scope();
-        if !node_ok(ctx, &expand.to, node, row)? {
+        offered += 1;
+        if offered == ASK_INDEX_AT {
+            // Whatever this raises, `node_ok` raises too, for a node that is really judged.
+            named = named_by_index(ctx, &expand.to, row).unwrap_or(None);
+        }
+        if named.as_ref().is_some_and(|ids| !ids.contains(&node))
+            || !node_ok(ctx, &expand.to, node, row)?
+        {
             return Ok(());
         }
+        let mut way = way();
         if expand.reversed {
             way.reverse();
         }
@@ -3847,7 +3898,7 @@ fn reach(
         next(next_row)
     };
     if min == 0 {
-        offer(from, vec![])?;
+        offer(from, &Vec::new)?;
     }
     if expand.no_matching_types {
         return Ok(());
@@ -3901,7 +3952,7 @@ fn reach(
                 let by = Some((rel, current));
                 seen.insert(edge.other, Reached { by, branch });
                 following.push(edge.other);
-                offer(edge.other, way_to(&seen, edge.other))
+                offer(edge.other, &|| way_to(&seen, edge.other))
             };
             adjacency(
                 ctx,
@@ -3915,7 +3966,9 @@ fn reach(
         (frontier, depth) = (following, depth + 1);
     }
     match back {
-        Some(way) if max.is_none_or(|max| way.len() <= max as usize) => offer(from, way),
+        Some(way) if max.is_none_or(|max| way.len() <= max as usize) => {
+            offer(from, &|| way.clone())
+        }
         _ => Ok(()),
     }
 }

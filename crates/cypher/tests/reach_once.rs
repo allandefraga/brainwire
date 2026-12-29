@@ -285,3 +285,54 @@ fn a_shortest_path_between_two_hubs() {
     ));
     assert_eq!(far, run("RETURN 4 AS n"));
 }
+
+/// Past some hundred nodes the index names those that can pass: the same answer as reading each.
+#[test]
+fn an_index_on_the_end_changes_no_answer() {
+    let (_dir, db) = graph(&[], 1200);
+    let run = |q: &str| execute(&db, q, &BTreeMap::new()).unwrap();
+    run("MATCH (h:N {entity_id: '0'}) UNWIND range(1, 1199) AS i MATCH (n:N {entity_id: toString(i)}) CREATE (h)-[:T {p: 0}]->(n)");
+    run("MATCH (n:N) WHERE n.w = 0 AND n.entity_id ENDS WITH '3' SET n.w = 7");
+    let queries: Vec<String> = ["{w: 7}", "{w: 7.0}", "{w: 99}", "{w: null}", "{w: 1, entity_id: '4'}", "{w: a.w}"]
+        .iter()
+        .map(|props| format!("MATCH (a:N {{entity_id: '0'}}) MATCH p = (a)-[:T*1..2]-(b:N {props}) RETURN b.entity_id, min(length(p))"))
+        .collect();
+    let ask = |restricted: bool| -> Vec<Vec<String>> {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        if restricted {
+            let reader = ReadVisibility {
+                principals: vec!["reader".into()],
+                ..Default::default()
+            };
+            tx = tx.with_read_visibility(reader).unwrap();
+        }
+        queries.iter().map(|q| sorted(&mut tx, q)).collect()
+    };
+    let ty = db.catalog().unwrap().unwrap().node_type("N").unwrap().id;
+    let mut acl = db.begin();
+    for i in 0..1200 {
+        let id = find_by_entity_id(&acl, &i.to_string(), Some(ty)).unwrap()[0];
+        let allow = vec![if i % 5 == 1 { "other" } else { "reader" }.to_string()];
+        set_node_acl(
+            &mut acl,
+            id,
+            &NodeAcl {
+                allow,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    acl.commit().unwrap();
+    let before = [ask(false), ask(true)];
+    assert!(before[0][0].len() > 30 && before[1][0].len() < before[0][0].len() + 1);
+    run("CREATE INDEX n_w FOR (n:N) ON (n.w)");
+    for _ in 0..200 {
+        let ready = format!("{:?}", run("SHOW INDEXES YIELD state RETURN state").rows);
+        if ready.contains("ready") || ready.contains("ONLINE") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!([ask(false), ask(true)], before);
+}
