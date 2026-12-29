@@ -7,7 +7,8 @@
   clients built long texts. Loads peak lower too, and queries take the same time.
 - **A variable-length pattern whose end has an indexed property** (`-[:KNOWS*1..3]-(f:Person
   {firstName: $n})`) asks the index which nodes can match once it has reached a few hundred,
-  instead of reading each one.
+  instead of reading each one. Closing a circle on the way no longer builds the path of each.
+- **Reading a node no longer reads the clock.** RocksDB timed each read for a statistic nobody saw.
 - **`shortestPath` and `allShortestPaths` search from both ends**, the smaller side first, and stop
   where they meet, instead of reading everything around the first node. Between several shortest
   paths, `shortestPath` may return another one than before.

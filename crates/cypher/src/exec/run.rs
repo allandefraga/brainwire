@@ -3801,15 +3801,20 @@ fn expand_from(
     var_length(ctx, expand, &row, from, 0, min, max, &mut path, next)
 }
 
+/// For what a search keeps by node.
+type ByNode = std::hash::BuildHasherDefault<brainwire_store::IdHasher>;
+
 /// How [`reach`] first came to a node.
 struct Reached {
     /// The relationship and the node before it; `None` for the start.
     by: Option<(Relationship, NodeId)>,
     /// The first relationship of the way.
     branch: Option<Relationship>,
+    /// The relationships of the way.
+    depth: u32,
 }
 
-fn way_to(seen: &HashMap<NodeId, Reached>, mut node: NodeId) -> Vec<Relationship> {
+fn way_to(seen: &HashMap<NodeId, Reached, ByNode>, mut node: NodeId) -> Vec<Relationship> {
     let mut way = vec![];
     while let Some((rel, before)) = seen[&node].by {
         way.push(rel);
@@ -3829,7 +3834,7 @@ fn named_by_index(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     row: &[Val],
-) -> Result<Option<HashSet<NodeId>>, Flow> {
+) -> Result<Option<HashSet<NodeId, ByNode>>, Flow> {
     let ([label], Some((name, expected))) = (node.labels.as_slice(), node.props.first()) else {
         return Ok(None);
     };
@@ -3844,7 +3849,7 @@ fn named_by_index(
         Value::Null => return Ok(None),
         value => Lookup::Eq(name, value),
     };
-    let mut ids = HashSet::new();
+    let mut ids = HashSet::default();
     let answered = lookup.visit(ctx, ty, &mut |id| {
         ctx.budget.tick()?;
         if ids.len() == MOST_NAMED {
@@ -3906,8 +3911,9 @@ fn reach(
     let start = Reached {
         by: None,
         branch: None,
+        depth: 0,
     };
-    let mut seen = HashMap::from([(from, start)]);
+    let mut seen: HashMap<_, _, ByNode> = HashMap::from_iter([(from, start)]);
     let mut back: Option<Vec<Relationship>> = None;
     let (mut frontier, mut depth) = (vec![from], 0);
     while !frontier.is_empty() && max.is_none_or(|max| depth < max) {
@@ -3920,7 +3926,8 @@ fn reach(
                 let here = &seen[&current];
                 // A way back, when this closes one: of the start itself, or, where ways go both
                 // ways, of two that left the start by different relationships.
-                let closes = match seen.get(&edge.other) {
+                let there = seen.get(&edge.other);
+                let closes = match there {
                     None => false,
                     _ if min == 0 => return Ok(()),
                     Some(_) if edge.other == from => here.by.is_none_or(|(by, _)| by != rel),
@@ -3930,18 +3937,20 @@ fn reach(
                             && there.branch != here.branch
                     }
                 };
-                if !closes && seen.contains_key(&edge.other)
+                if !closes && there.is_some()
                     || rel_used(row, &expand.distinct_from, &rel)
                     || ctx.visibility.is_some() && !graph::visible(ctx, edge.other)?
                     || !rel_props_ok(ctx, &expand.rel_props, &rel, row)?
                 {
                     return Ok(());
                 }
-                if closes {
-                    let mut way = way_to(&seen, current);
-                    way.push(rel);
-                    way.extend(way_to(&seen, edge.other).into_iter().rev());
-                    if back.as_ref().is_none_or(|back| way.len() < back.len()) {
+                if let (true, Some(there)) = (closes, there) {
+                    // Many ways close one. Only a shorter one is worth putting together.
+                    let long = (here.depth + 1 + there.depth) as usize;
+                    if back.as_ref().is_none_or(|back| long < back.len()) {
+                        let mut way = way_to(&seen, current);
+                        way.push(rel);
+                        way.extend(way_to(&seen, edge.other).into_iter().rev());
                         back = Some(way);
                     }
                     return Ok(());
@@ -3950,7 +3959,8 @@ fn reach(
                 ctx.budget.charge(4 * std::mem::size_of::<Reached>())?;
                 let branch = here.branch.or(Some(rel));
                 let by = Some((rel, current));
-                seen.insert(edge.other, Reached { by, branch });
+                let depth = here.depth + 1;
+                seen.insert(edge.other, Reached { by, branch, depth });
                 following.push(edge.other);
                 offer(edge.other, &|| way_to(&seen, edge.other))
             };

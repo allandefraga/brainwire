@@ -59,7 +59,7 @@ pub(crate) struct Records {
 
 /// Ids are assigned by the engine in sequence: spreading their bits is enough.
 #[derive(Default)]
-struct IdHasher(u64);
+pub struct IdHasher(u64);
 impl Hasher for IdHasher {
     fn finish(&self) -> u64 {
         self.0

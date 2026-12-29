@@ -235,11 +235,11 @@ impl Resources {
             cache.clone(),
         );
         // Statistics feed `db.memory()` and the metrics. The tickers are relaxed atomic
-        // increments; `ExceptDetailedTimers` skips every timer and histogram that would add a
+        // increments; `ExceptHistogramOrTimers` skips every timer and histogram, which add a
         // clock read to the read path, so the cost is a few ns per block.
         let mut statistics = Options::default();
         statistics.enable_statistics();
-        statistics.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
+        statistics.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
         Resources {
             statistics,
             readahead: std::sync::Arc::new(Readahead {

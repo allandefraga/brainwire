@@ -14,6 +14,7 @@ pub mod graph;
 pub mod housekeeping;
 mod intents;
 mod records;
+pub use records::IdHasher;
 mod relationship_index;
 pub mod replicated_apply;
 pub mod standby;

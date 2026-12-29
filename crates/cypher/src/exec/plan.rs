@@ -22,6 +22,8 @@ fn has_param(e: &Expr) -> bool {
 #[derive(Default)]
 pub(crate) struct Vars {
     names: HashMap<String, usize>,
+    /// The first of `names`, by slot: comparing a few is quicker than hashing one.
+    first: Vec<String>,
     /// The planned subquery expressions, by their place in the query text.
     pub(super) subqueries: BTreeMap<usize, (SubqueryKind, SubPlan)>,
     /// The names each pattern predicate uses without a value in scope, by its place in the
@@ -33,11 +35,19 @@ pub(crate) struct Vars {
 
 impl Vars {
     pub fn slot(&self, name: &str) -> Option<usize> {
+        let first = self.first.iter().position(|first| first == name);
+        if first.is_some() || self.first.len() == self.names.len() {
+            return first;
+        }
         self.names.get(name).copied()
     }
     pub(super) fn add(&mut self, name: &str) -> usize {
         let next = self.names.len();
-        *self.names.entry(name.to_string()).or_insert(next)
+        let slot = *self.names.entry(name.to_string()).or_insert(next);
+        if slot == self.first.len() && slot < 12 {
+            self.first.push(name.to_string());
+        }
+        slot
     }
     pub fn len(&self) -> usize {
         self.names.len()
@@ -2829,4 +2839,21 @@ fn map_children(
         },
         other => other,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Vars;
+
+    #[test]
+    fn a_name_keeps_its_slot_among_few_and_many() {
+        let mut vars = Vars::default();
+        for n in 0..40 {
+            assert_eq!(vars.slot(&format!("v{n}")), None);
+            assert_eq!(vars.add(&format!("v{n}")), n);
+            assert_eq!(vars.add("v0"), 0);
+        }
+        assert!((0..40).all(|n| vars.slot(&format!("v{n}")) == Some(n)));
+        assert_eq!(vars.len(), 40);
+    }
 }
