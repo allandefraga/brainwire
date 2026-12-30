@@ -99,7 +99,7 @@ impl Ends {
             }
             *times = times.saturating_add(1);
             let due = *times >= ASKED && (*times / ASKED).is_power_of_two();
-            if !due || (*times / ASKED).trailing_zeros() % 3 != 0 {
+            if !due || !(*times / ASKED).trailing_zeros().is_multiple_of(3) {
                 continue;
             }
             let most = MOST.min(*times as usize * EACH);

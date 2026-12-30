@@ -3268,6 +3268,43 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
     })
 }
 
+/// Reads the relationships of `nodes` that visits are about to ask for into the memory they are
+/// answered from, and adds the nodes at their other end to `ends`. It changes no answer: what
+/// is not read here, for being long or for an error, is read by its visit.
+pub fn read_edges_ahead(
+    txn: &Txn,
+    cf: Cf,
+    nodes: &[NodeId],
+    types: &[EdgeTypeId],
+    ends: &mut Vec<NodeId>,
+) {
+    let mut read = |ty: Option<&EdgeTypeId>| {
+        let prefix = |node: &NodeId| {
+            let mut prefix = node.0.to_be_bytes().to_vec();
+            prefix.extend(ty.iter().flat_map(|ty| ty.0.to_be_bytes()));
+            prefix
+        };
+        let prefixes: Vec<Vec<u8>> = nodes.iter().map(prefix).collect();
+        let key = if ty.is_some() { 16 } else { 18 };
+        let mut seen = |list: &[u8]| {
+            // A visit may have kept a longer one: `ends` stays short.
+            if list.len() > SHORT_LIST * key || ends.len() > 128 * SHORT_LIST {
+                return;
+            }
+            for rest in list.chunks_exact(key) {
+                let other = rest[key - 16..key - 8].try_into().expect("eight bytes");
+                ends.push(NodeId(u64::from_be_bytes(other)));
+            }
+        };
+        // The visit meets the error, if it comes to that node.
+        let _ = txn.adjacency_ahead(cf, &prefixes, SHORT_LIST, &mut seen);
+    };
+    match types {
+        [] => read(None),
+        types => types.iter().for_each(|ty| read(Some(ty))),
+    }
+}
+
 /// The longest list read whole, and kept in memory, to find the relationships that end on a
 /// given node: in a longer one they are looked for.
 const SHORT_LIST: usize = 64;
@@ -4518,6 +4555,62 @@ mod tests {
                 left = next;
             }
         }
+    }
+
+    #[test]
+    fn lists_read_ahead_are_those_the_visits_find() {
+        let (_dir, _res, db, cat) = setup();
+        let ty = cat.edge_types[0].id;
+        let sizes = [0, 1, 3, SHORT_LIST as u64, SHORT_LIST as u64 + 1, 500, 2, 0];
+        let mut seed = db.begin();
+        for (node, size) in sizes.iter().enumerate() {
+            for other in 0..*size {
+                let key = edge_key(NodeId(node as u64), ty, NodeId(other + 100), EdgeId(1));
+                seed.put(Cf::Out, key, Vec::new());
+            }
+        }
+        seed.commit().unwrap();
+        let nodes: Vec<NodeId> = (0..sizes.len() as u64).rev().map(NodeId).collect();
+        let visited = |txn: &Txn<'_>, node, types: &[EdgeTypeId]| {
+            let mut found = Vec::new();
+            let mut visit = |edge: EdgeRef| {
+                found.push(edge.other);
+                Ok(())
+            };
+            match types {
+                [] => visit_edges::<GraphError>(txn, Cf::Out, node, &mut visit).unwrap(),
+                [ty, ..] => {
+                    visit_edges_of_type::<GraphError>(txn, Cf::Out, node, *ty, visit).unwrap()
+                }
+            }
+            found
+        };
+        for types in [&[ty][..], &[]] {
+            let txn = db.begin();
+            let mut ends = vec![];
+            read_edges_ahead(&txn, Cf::Out, &nodes, types, &mut ends);
+            // The long ones are left to their visits.
+            assert_eq!(ends.len(), 1 + 3 + SHORT_LIST + 2);
+            // Read again, from memory.
+            let mut again = vec![];
+            read_edges_ahead(&txn, Cf::Out, &nodes, types, &mut again);
+            assert_eq!(again.len(), ends.len());
+            for (node, size) in sizes.iter().enumerate() {
+                let expected: Vec<NodeId> = (0..*size).map(|other| NodeId(other + 100)).collect();
+                assert_eq!(visited(&txn, NodeId(node as u64), types), expected);
+            }
+        }
+        // What a transaction changed is not read ahead, and a commit is seen.
+        let mut txn = db.begin();
+        txn.delete(Cf::Out, edge_key(NodeId(1), ty, NodeId(100), EdgeId(1)));
+        let mut ends = vec![];
+        read_edges_ahead(&txn, Cf::Out, &nodes, &[ty], &mut ends);
+        assert!(ends.is_empty() && visited(&txn, NodeId(1), &[ty]).is_empty());
+        txn.commit().unwrap();
+        let txn = db.begin();
+        read_edges_ahead(&txn, Cf::Out, &nodes, &[ty], &mut ends);
+        assert_eq!(ends.len(), 3 + SHORT_LIST + 2);
+        assert!(visited(&txn, NodeId(1), &[ty]).is_empty());
     }
 
     #[test]

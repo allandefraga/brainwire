@@ -316,7 +316,7 @@ fn sum(labels: &[TypeId], counts: &Counts) -> f64 {
 }
 
 /// The labels of `var:A OR var:B`, the only thing `test` asks.
-fn any_label(test: &Expr, var: &str) -> Option<Vec<String>> {
+pub(super) fn any_label(test: &Expr, var: &str) -> Option<Vec<String>> {
     match test {
         Expr::Or(a, b) => {
             let mut labels = any_label(a, var)?;

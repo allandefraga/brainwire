@@ -6,7 +6,7 @@
 //! then takes what ends on its own `b`. The last hop is still judged for each row, on the
 //! relationship and the node it ends on, and rows come in the order they always did.
 use super::plan::*;
-use super::run::{adjacency, filters_pass, steps, try_edge, Emit, Flow, Row};
+use super::run::{adjacency, steps, try_edge, Emit, Flow, Row};
 use super::val::Val;
 use super::*;
 use brainwire_core::ids::NodeId;
@@ -51,6 +51,10 @@ struct Seen {
     read: Vec<Val>,
     /// Walks given up, less those made.
     lost: u32,
+    /// Rows that `walks` answered, and whether those before it answered several: the next is
+    /// made at once then.
+    met: u32,
+    shares: bool,
     walks: Option<Rc<Walks>>,
     /// For these values.
     gave_up: bool,
@@ -143,32 +147,20 @@ pub(super) fn run(
     };
     #[cfg(test)]
     tests::MET.set(tests::MET.get() + 1);
+    let mut row = row;
     let first = walks.last.partition_point(|(node, ..)| *node < end);
     let found = walks.last[first..].iter();
     for &(_, way, edge, cf) in found.take_while(|(node, ..)| *node == end) {
         ctx.budget.tick()?;
         let _scope = ctx.budget.scope();
-        ctx.budget.row(&row)?;
-        let mut row = row.clone();
         for (slot, value) in meeting.binds.iter().zip(&walks.ways[way as usize]) {
             row[*slot] = value.clone();
         }
         let Val::Node(from) = row[expand.from] else {
             continue;
         };
-        try_edge(
-            ctx,
-            expand,
-            &row,
-            from,
-            edge,
-            cf,
-            None,
-            &mut |row| match filters_pass(ctx, &plan.steps[last], &row)? {
-                true => emit(row),
-                false => Ok(()),
-            },
-        )?;
+        let filters = &plan.steps[last].filters;
+        try_edge(ctx, expand, filters, &mut row, from, edge, cf, None, emit)?;
     }
     Ok(None)
 }
@@ -205,6 +197,8 @@ impl Meetings {
                     plan,
                     read: meeting.reads.iter().map(|at| row[*at].clone()).collect(),
                     lost: 0,
+                    met: 0,
+                    shares: false,
                     walks: None,
                     gave_up: false,
                 });
@@ -212,7 +206,9 @@ impl Meetings {
             };
             let mut pairs = meeting.reads.iter().zip(&seen.read);
             if !pairs.all(|(at, value)| same(&row[*at], value)) {
-                (seen.walks, seen.gave_up) = (None, false);
+                seen.shares = seen.walks.take().is_some() && seen.met > 1;
+                seen.met = 0;
+                seen.gave_up = false;
                 for (at, value) in meeting.reads.iter().zip(&mut seen.read) {
                     // What is never the same is not worth a copy.
                     *value = match &row[*at] {
@@ -221,8 +217,11 @@ impl Meetings {
                         value => value.clone(),
                     };
                 }
-                return Ok(None);
+                if !seen.shares {
+                    return Ok(None);
+                }
             }
+            seen.met += 1;
             if seen.walks.is_some() || seen.gave_up || seen.lost == TRIES {
                 return Ok(seen.walks.clone());
             }

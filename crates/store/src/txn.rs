@@ -1106,6 +1106,74 @@ impl<'db> Txn<'db> {
                 .is_some_and(staged)
     }
 
+    /// Reads the lists of `prefixes`, all of one length, that are not in memory and leaves
+    /// there those of up to `limit` keys, for the visits that follow: an iterator for them all
+    /// instead of one each. `seen` gets the keys of each, without the prefix.
+    pub(crate) fn adjacency_ahead(
+        &self,
+        cf: Cf,
+        prefixes: &[Vec<u8>],
+        limit: usize,
+        seen: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), StoreError> {
+        const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
+        let mut wanted = Vec::with_capacity(prefixes.len());
+        for prefix in prefixes {
+            let known = self.record(cf, prefix);
+            let Some((records, seq, record)) = known.filter(|_| self.writes.is_empty()) else {
+                return Ok(());
+            };
+            match records.get(record, seq) {
+                Some(Some(list)) => seen(&list),
+                _ => wanted.push((prefix, record)),
+            }
+        }
+        // One is read as well by its visit.
+        if wanted.len() < 2 {
+            return Ok(());
+        }
+        wanted.sort_unstable_by_key(|(prefix, _)| *prefix);
+        wanted.dedup_by_key(|(prefix, _)| *prefix);
+        let (records, seq) = match self.record(cf, wanted[0].0) {
+            Some((records, seq, _)) => (records, seq),
+            None => return Ok(()),
+        };
+        let mut options = rocksdb::ReadOptions::default();
+        if let Some(upper) = prefix_end(wanted[wanted.len() - 1].0) {
+            options.set_iterate_upper_bound(upper);
+        }
+        // Relationships deleted a moment ago are still passed one by one.
+        options.set_max_skippable_internal_keys(8 * limit as u64);
+        let mut disk = self
+            .snapshot
+            .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options);
+        let mut list = Vec::new();
+        for (prefix, record) in wanted {
+            disk.seek(prefix);
+            list.clear();
+            let most = limit * (KEY - prefix.len());
+            let mut whole = true;
+            while let Some(key) = disk.key().filter(|key| key.starts_with(prefix)) {
+                whole = key.len() == KEY && list.len() < most;
+                if !whole {
+                    break;
+                }
+                list.extend_from_slice(&key[prefix.len()..]);
+                disk.next();
+            }
+            match disk.status() {
+                Ok(()) if whole => {
+                    seen(&list);
+                    records.put(record, seq, Some(list.as_slice().into()));
+                }
+                Ok(()) => {}
+                Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// The keys [`Self::visit_adjacency`] visits, in order and without their `prefix`, when
     /// they are in memory or few enough to be read and kept there. `None`: look for the one
     /// wanted instead (a long list, one this transaction changed, one just emptied).
