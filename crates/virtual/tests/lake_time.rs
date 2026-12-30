@@ -649,3 +649,133 @@ fn a_restricted_reader_sees_only_changes_of_what_they_read() {
         assert_eq!(at(&g, who, Latest, &q), [differ.to_string()]);
     }
 }
+
+/// The past as a restricted reader sees it, against a lake that never held what they may not read:
+/// random rows, permissions that come and go, deletions and moved links, at every snapshot.
+#[test]
+fn the_past_of_a_restricted_reader_is_that_of_a_lake_without_the_hidden_rows() {
+    let (Some(full), Some(less)) = (lake(), lake()) else {
+        return;
+    };
+    const MAP: &str = r#""governed":true,"nodes":[{"label":"Doc","table":"docs","key":["id"],
+        "properties":{"name":"name","n":"n"},"acl":{"allow":"allow","source_table":{"const":"docs"}}}],
+      "edges":[{"type":"CITES","table":"cites","key":["id"],"source":{"label":"Doc","columns":["a"]},
+        "target":{"label":"Doc","columns":["b"]},"properties":{"w":"w"}}]"#;
+    const QUERIES: [&str; 11] = [
+        "MATCH (d:Doc) RETURN d, d.name, d.n",
+        "MATCH (d:Doc) RETURN count(d), sum(d.n), min(d.name), max(d.n)",
+        "MATCH (d:Doc) RETURN d.n, count(*)",
+        "MATCH (d:Doc) WHERE d.name STARTS WITH 'a' RETURN d.name",
+        "MATCH (a:Doc)-[r:CITES]->(b:Doc) RETURN a, b, r.w",
+        "MATCH ()-[r:CITES]->() RETURN count(r), sum(r.w)",
+        "MATCH (a:Doc) OPTIONAL MATCH (a)-[:CITES]->(b:Doc) RETURN a, count(b)",
+        "MATCH (a:Doc) WHERE NOT (a)-[:CITES]->() RETURN a",
+        "MATCH (a:Doc)-[:CITES]->(b:Doc)-[:CITES]->(c:Doc) RETURN a, c, count(*)",
+        "MATCH (a:Doc)-[:CITES]-(b:Doc) RETURN a, collect(DISTINCT b.name)[0] IS NULL, count(b)",
+        // Fails exactly when a row with n = 0 can be read.
+        "MATCH (d:Doc) RETURN sum(60 / d.n)",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    for l in [&full, &less] {
+        l.exec(
+            "CREATE TABLE docs(id INT, name VARCHAR, n INT, allow VARCHAR[]);
+             CREATE TABLE cites(id INT, a INT, b INT, w INT);",
+        );
+    }
+    let u = reader("u");
+    let (mut compared, mut hiding, mut failing) = (0, 0, 0);
+    for _ in 0..4 {
+        // Three states of (name, n, access) by id, and of (from, to, weight); the last is now.
+        type Docs = BTreeMap<u64, (String, u64, u64)>;
+        let mut states: Vec<(Docs, Vec<(u64, u64, u64)>)> = vec![];
+        for s in 0..3 {
+            let (mut docs, mut cites) = states.last().cloned().unwrap_or_default();
+            for id in 0..14 {
+                if s == 0 || below(3) == 0 {
+                    docs.remove(&id);
+                    if below(5) > 0 {
+                        let name = ["ab", "ac", "b", "c"][below(4) as usize];
+                        // One in twelve can make the division fail.
+                        docs.insert(id, (name.into(), below(12), below(5)));
+                    }
+                }
+            }
+            cites.retain(|_| below(4) > 0);
+            for _ in 0..8 {
+                cites.push((below(14), below(14), below(9)));
+            }
+            states.push((docs, cites));
+        }
+        let now = states[2].0.clone();
+        let may = |access: u64| access < 3;
+        let write = |l: &Lake, docs: &Docs, cites: &[(u64, u64, u64)]| {
+            let mut sql = String::from("BEGIN; DELETE FROM docs; DELETE FROM cites;");
+            for (id, (name, n, access)) in docs {
+                let allow = ["['u']", "['x','u']", "['u']", "['x']", "[]"][*access as usize];
+                sql += &format!("INSERT INTO docs VALUES ({id},'{name}',{n},{allow});");
+            }
+            for (i, (a, b, w)) in cites.iter().enumerate() {
+                sql += &format!("INSERT INTO cites VALUES ({i},{a},{b},{w});");
+            }
+            l.exec(&(sql + "COMMIT;")).1
+        };
+        let mut times = vec![];
+        for (docs, cites) in &states {
+            let kept: Docs = docs
+                .iter()
+                .filter(|(id, d)| may(d.2) && now.get(id).is_some_and(|d| may(d.2)))
+                .map(|(id, d)| (*id, d.clone()))
+                .collect();
+            times.push((write(&full, docs, cites), {
+                // The number of a link stays, so its place in the list does too.
+                let mut left = cites.clone();
+                for c in &mut left {
+                    if !(kept.contains_key(&c.0) && kept.contains_key(&c.1)) {
+                        *c = (99, 99, 0);
+                    }
+                }
+                write(&less, &kept, &left)
+            }));
+        }
+        let (g, r) = (full.open("\"latest\"", MAP), less.open("\"latest\"", MAP));
+        let ask = |g: &VirtualGraph, who, t, q: &str| {
+            try_run(&mut g.begin_at(who, Time(t)).unwrap(), q).map_err(|_| "refused")
+        };
+        for (tf, tr) in &times {
+            for q in QUERIES {
+                let (seen, wanted) = (ask(&g, Some(&u), *tf, q), ask(&r, None, *tr, q));
+                assert_eq!(seen, wanted, "{q}");
+                compared += 1;
+                failing += seen.is_err() as u32;
+                hiding += (seen != ask(&g, None, *tf, q)) as u32;
+            }
+        }
+        for (from, to) in [(0, 1), (0, 2), (1, 2)] {
+            let q = |a: i64, b: i64| {
+                let day = |t: i64| brainwire_virtual::instant::from_micros(t.into()).unwrap();
+                format!(
+                    "CALL db.changes('{}', '{}') YIELD change, kind, type, key, properties, total",
+                    day(a),
+                    day(b)
+                )
+            };
+            let seen = at(&g, Some(&u), Latest, &q(times[from].0, times[to].0));
+            assert_eq!(
+                seen,
+                at(&r, None, Latest, &q(times[from].1, times[to].1)),
+                "changes {from} to {to}"
+            );
+            compared += 1;
+            hiding += (seen != at(&g, None, Latest, &q(times[from].0, times[to].0))) as u32;
+        }
+    }
+    // A test in which nothing was hidden, or nothing failed, would prove nothing.
+    eprintln!("{compared} compared, {hiding} with something hidden, {failing} refused");
+    assert!(hiding * 2 > compared && failing > 0, "{hiding} {failing}");
+}
