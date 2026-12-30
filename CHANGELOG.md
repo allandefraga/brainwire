@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Faster reads of a neighbourhood, and more short queries per second.** What a pattern goes on to
+  from a node that many rows reach is worked out once; the relationships of a hop are read together
+  when their properties are asked; and with `ORDER BY ... LIMIT`, what sorts after a full page is left
+  out before the rest of its row is read. A small query no longer starts a thread of its own.
 - **A small query is no longer turned away because a few large ones share out their work.** The line for query memory
   counted every thread of a query, so sixteen of them could fill it; it counts queries now. When every
   query waits, a light one is not the one refused, and small scans are split among threads only while

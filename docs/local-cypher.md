@@ -630,7 +630,9 @@ plan of a restricted reader does not use the counts, since they include what is 
 a pattern waits for the hops that only join two known nodes.
 A label scan expanded in one direction streams the adjacency column family
 without reading the nodes, and property reads decode one field instead of the
-whole row. `ORDER BY n.entity_id [WHERE n.entity_id > $after] LIMIT k` walks
+whole row. When many rows go on from the same node, what the rest of the pattern finds from it
+is kept for the query and not read again, and a node that sorts after a full
+`ORDER BY ... LIMIT` page is left out before its row is made. `ORDER BY n.entity_id [WHERE n.entity_id > $after] LIMIT k` walks
 the primary key in order and stops after `k` rows. A label scan of at least
 50,000 nodes that ends in an aggregation, `ORDER BY ... LIMIT` or the final
 `RETURN` is split across up to eight worker threads; results keep the

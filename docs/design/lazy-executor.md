@@ -5,9 +5,12 @@ Linux memory qualification remain release gates; see `PRODUCTION-v0.12.md`.
 
 ## Execution
 
-A scoped producer owns the transaction and its immutable snapshot while a result
-is open. Eligible plans have one read-only part and no blocking projection,
-aggregation, DISTINCT, SKIP/LIMIT, UNION or catalog procedure.
+The thread of the session owns the transaction and its immutable snapshot and
+does the RUN, while a helper thread answers the client from what it finds.
+Helpers are kept (at most 64 idle ones) and go from one RUN to the next, because
+starting a thread costs more than a key lookup. Eligible plans have one
+read-only part and no blocking projection, aggregation, DISTINCT, SKIP/LIMIT,
+UNION or catalog procedure.
 
 Large eligible label scans use the existing scan partitions and up to eight
 workers. Each worker has a fixed share of the query budget and a bounded output
@@ -30,11 +33,12 @@ Bolt session and response batch. The credit is released when its owner is
 written or dropped. Page limits account for both row count and estimated bytes;
 worker shares include output already handed to the transport. The socket writes
 an engine page before requesting another, even for `PULL -1`, and sends exactly
-one terminal summary per client request.
+one terminal summary per client request. Short records of a page are put together
+in writes of up to 16 KB.
 
 Finite `DISCARD n` uses the engine's actual consumed-row count, rather than an
-unknown remaining-cardinality sentinel. `DISCARD -1` cancels the remaining lazy
-producer without enumerating its tail. RESET and disconnect cleanup close queues,
+unknown remaining-cardinality sentinel. `DISCARD -1` cancels the RUN
+without enumerating its tail. RESET and disconnect cleanup close queues,
 cancel workers and release their leases. Consumer waiting time extends the
 execution deadline; the transaction deadline still uses wall time.
 
