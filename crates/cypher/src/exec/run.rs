@@ -4089,19 +4089,20 @@ type ByNode = std::hash::BuildHasherDefault<brainwire_store::IdHasher>;
 
 /// How [`reach`] first came to a node.
 struct Reached {
-    /// The relationship and the node before it; `None` for the start.
-    by: Option<(Relationship, NodeId)>,
-    /// The first relationship of the way.
-    branch: Option<Relationship>,
+    node: NodeId,
+    /// The relationship, and the place in the list of the node before it; `None` for the start.
+    by: Option<(Relationship, u32)>,
+    /// The place of the first node of the way after the start.
+    branch: u32,
     /// The relationships of the way.
     depth: u32,
 }
 
-fn way_to(seen: &HashMap<NodeId, Reached, ByNode>, mut node: NodeId) -> Vec<Relationship> {
+fn way_to(reached: &[Reached], mut at: usize) -> Vec<Relationship> {
     let mut way = vec![];
-    while let Some((rel, before)) = seen[&node].by {
+    while let Some((rel, before)) = reached[at].by {
         way.push(rel);
-        node = before;
+        at = before as usize;
     }
     way.reverse();
     way
@@ -4191,61 +4192,70 @@ fn reach(
     if expand.no_matching_types {
         return Ok(());
     }
-    let start = Reached {
+    // In the order they are come to: those of one depth follow each other.
+    let mut reached = vec![Reached {
+        node: from,
         by: None,
-        branch: None,
+        branch: 0,
         depth: 0,
-    };
-    let mut seen: HashMap<_, _, ByNode> = HashMap::from_iter([(from, start)]);
+    }];
+    let mut seen: HashMap<NodeId, u32, ByNode> = HashMap::from_iter([(from, 0)]);
     let mut back: Option<Vec<Relationship>> = None;
-    let (mut frontier, mut depth) = (vec![from], 0);
+    let (mut frontier, mut depth) = (0..1, 0);
     while !frontier.is_empty() && max.is_none_or(|max| depth < max) {
         ctx.budget.check_deadline()?;
-        let mut following = vec![];
-        for current in frontier {
+        for at in frontier.clone() {
+            let Reached {
+                node: current,
+                by: came,
+                branch,
+                ..
+            } = reached[at];
             let mut visit = |edge: EdgeRef, cf| -> Result<(), Flow> {
                 ctx.budget.tick()?;
                 let rel = relationship(current, &edge, cf);
-                let here = &seen[&current];
                 // A way back, when this closes one: of the start itself, or, where ways go both
                 // ways, of two that left the start by different relationships.
-                let there = seen.get(&edge.other);
+                let there = seen.get(&edge.other).map(|at| *at as usize);
                 let closes = match there {
-                    None => false,
+                    None => None,
                     _ if min == 0 => return Ok(()),
-                    Some(_) if edge.other == from => here.by.is_none_or(|(by, _)| by != rel),
-                    Some(there) => {
-                        expand.direction == Direction::Both
-                            && current != from
-                            && there.branch != here.branch
-                    }
+                    Some(0) => came.is_none_or(|(by, _)| by != rel).then_some(0),
+                    Some(there) => (expand.direction == Direction::Both
+                        && at != 0
+                        && reached[there].branch != branch)
+                        .then_some(there),
                 };
-                if !closes && there.is_some()
+                if closes.is_none() && there.is_some() {
+                    return Ok(());
+                }
+                // Many ways close one. Only a shorter one is worth putting together.
+                let long = closes.map(|there| (depth + 1 + reached[there].depth) as usize);
+                if long.is_some_and(|long| back.as_ref().is_some_and(|back| long >= back.len()))
                     || rel_used(row, &expand.distinct_from, &rel)
                     || ctx.visibility.is_some() && !graph::visible(ctx, edge.other)?
                     || !rel_props_ok(ctx, &expand.rel_props, &rel, row)?
                 {
                     return Ok(());
                 }
-                if let (true, Some(there)) = (closes, there) {
-                    // Many ways close one. Only a shorter one is worth putting together.
-                    let long = (here.depth + 1 + there.depth) as usize;
-                    if back.as_ref().is_none_or(|back| long < back.len()) {
-                        let mut way = way_to(&seen, current);
-                        way.push(rel);
-                        way.extend(way_to(&seen, edge.other).into_iter().rev());
-                        back = Some(way);
-                    }
+                if let Some(there) = closes {
+                    let mut way = way_to(&reached, at);
+                    way.push(rel);
+                    way.extend(way_to(&reached, there).into_iter().rev());
+                    back = Some(way);
                     return Ok(());
                 }
-                // The entry, its place in the frontier, and the room a growing map leaves.
-                ctx.budget.charge(4 * std::mem::size_of::<Reached>())?;
-                let branch = here.branch.or(Some(rel));
-                let by = Some((rel, current));
-                let depth = here.depth + 1;
-                seen.insert(edge.other, Reached { by, branch, depth });
-                following.push(edge.other);
-                offer(edge.other, &|| way_to(&seen, edge.other))
+                // The entry, its place by node, and the room a growing list and map leave.
+                ctx.budget.charge(4 * std::mem::size_of::<Reached>() + 64)?;
+                let place = reached.len() as u32;
+                seen.insert(edge.other, place);
+                reached.push(Reached {
+                    node: edge.other,
+                    by: Some((rel, at as u32)),
+                    branch: if at == 0 { place } else { branch },
+                    depth: depth + 1,
+                });
+                offer(edge.other, &|| way_to(&reached, place as usize))
             };
             adjacency(
                 ctx,
@@ -4256,7 +4266,7 @@ fn reach(
                 &mut visit,
             )?;
         }
-        (frontier, depth) = (following, depth + 1);
+        (frontier, depth) = (frontier.end..reached.len(), depth + 1);
     }
     match back {
         Some(way) if max.is_none_or(|max| way.len() <= max as usize) => {
