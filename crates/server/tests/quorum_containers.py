@@ -1,8 +1,9 @@
 """Three voters in containers, from deploy/quorum_files.sh and deploy/compose.quorum.yaml.
 
 Every setting comes from variables: there is no configuration file. Under a writer that never
-stops: an ontology change, the leader's container killed, a volume lost and its voter replaced, and
-all three containers recreated one at a time with a new setting. No acknowledged write may be lost
+stops: an ontology change, the leader's container killed, the leader cut off from the other two while
+clients still reach the group, a volume lost and its voter replaced, and all three containers
+recreated one at a time with a new setting. No acknowledged write may be lost
 or applied twice, and the digests of the voters must agree.
 Makes and removes one compose project; needs Docker, openssl and the image of `--image`.
 """
@@ -120,6 +121,18 @@ def run(image, project):
             compose("start", f"voter{killed}")
             rejoined(killed)
 
+        def cut_leader_off():
+            """Off the network for 8 seconds: the other two choose a leader, and the old one follows it."""
+            cut = leader()
+            name, network = f"{project}-voter{cut}-1", f"{project}_default"
+            docker("network", "disconnect", network, name)
+            time.sleep(8)
+            others = [voter for voter in VOTERS if voter != cut]
+            until(lambda: any((status(voter) or {}).get("state") == "Leader" for voter in others), "the other two chose no leader")
+            assert (status(cut) or {}).get("state") != "Leader", "a leader without a majority still leads"
+            docker("network", "connect", "--alias", f"voter{cut}", network, name)
+            rejoined(cut)
+
         def lose_volume():
             lost = leader()
             docker("kill", f"{project}-voter{lost}-1")
@@ -158,6 +171,7 @@ def run(image, project):
             thread.start()
             fault("ontology changed", change_ontology)
             fault("leader's container killed", kill_leader)
+            fault("leader cut off for 8 seconds", cut_leader_off)
             fault("leader lost with its volume", lose_volume)
             fault("three containers recreated in turn", roll)
             fault("leader's container killed", kill_leader)

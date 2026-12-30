@@ -591,6 +591,12 @@ and recreates all three with a new setting. In two runs no acknowledged write of
 1,435 was lost or applied twice, and the longest pause was 4.7 s. Since then the containers take
 every setting from variables, and it passed again.
 
+On 30 December the test gained a network cut: the leader's container leaves the network for 8
+seconds, the other two choose a leader, and the old one stops leading and then follows. No
+acknowledged write of 1,106 was lost or applied twice. A client that is connected to the leader when
+its network goes away waits for its own connection to fail: its longest pause was 13 s, against 3 s
+for a killed leader, whose connections close at once.
+
 The containers of the [Kubernetes manifest](../deploy/kubernetes-quorum/README.md), with its
 variables, mounts, probes and waiting step, ran once in plain Docker: three voters were
 provisioned, one lost its volume and was replaced. No Kubernetes was involved.
