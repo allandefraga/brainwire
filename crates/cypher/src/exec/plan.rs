@@ -316,6 +316,8 @@ pub(super) struct Expand {
     /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
     /// at its least distance, as for every way to it.
     pub nearest: bool,
+    /// What follows from the node it ends on depends on that node alone.
+    pub onward: Option<super::onward::Onward>,
 }
 
 pub(super) struct ProjectPlan {
@@ -2247,6 +2249,7 @@ impl Planner<'_, '_, '_> {
         }
         let meeting = self.meeting(&steps, &before);
         self.look_ahead(&mut steps, meeting.is_some());
+        self.onward(&mut steps);
         Ok(MatchPlan {
             optional,
             pre,
@@ -2303,15 +2306,30 @@ impl Planner<'_, '_, '_> {
             return None;
         }
         let bound: BTreeSet<usize> = before.keys().filter_map(|v| self.vars.slot(v)).collect();
-        // Another answer each time, or one that takes a search of its own.
+        super::meet::Meeting::of(steps, &|slot| bound.contains(&slot), &|e| self.reads(e))
+    }
+
+    fn onward(&self, steps: &mut [Step]) {
+        if self.as_written() {
+            return;
+        }
+        let named = |slot| !self.slot_name(slot).starts_with(' ');
+        for at in 0..steps.len() {
+            let onward = super::onward::Onward::of(steps, at, &|e| self.reads(e), &named);
+            if let StepKind::Expand(expand) = &mut steps[at].kind {
+                expand.onward = onward;
+            }
+        }
+    }
+
+    /// The slots `e` reads. `None`: it gives another answer each time, or takes a search of its
+    /// own.
+    fn reads(&self, e: &Expr) -> Option<Vec<usize>> {
         let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"));
-        let reads = |e: &Expr| {
-            let mut names = BTreeSet::new();
-            free_vars(e, &mut names);
-            let slots = names.iter().filter_map(|name| self.vars.slot(name));
-            (!e.reads_graph() && !e.any(&fickle)).then(|| slots.collect())
-        };
-        super::meet::Meeting::of(steps, &|slot| bound.contains(&slot), &reads)
+        let mut names = BTreeSet::new();
+        free_vars(e, &mut names);
+        let slots = names.iter().filter_map(|name| self.vars.slot(name));
+        (!e.reads_graph() && !e.any(&fickle)).then(|| slots.collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2459,6 +2477,7 @@ impl Planner<'_, '_, '_> {
                     distinct_from: clause_rels.clone(),
                     counted: false,
                     nearest: false,
+                    onward: None,
                     then: vec![],
                     passes: RowHint::default(),
                 }),

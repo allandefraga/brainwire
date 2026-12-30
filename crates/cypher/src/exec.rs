@@ -20,6 +20,7 @@ pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
 mod meet;
+mod onward;
 mod order;
 mod parallel;
 mod pattern;
@@ -368,6 +369,8 @@ struct NodeCache(
     ends::Ends,
     /// What the walks of a `MATCH` with both ends known came to, for the rows that share one.
     meet::Meetings,
+    /// What a `MATCH` goes on to from the nodes that many rows come to.
+    onward::Onwards,
 );
 
 impl NodeCache {
@@ -379,6 +382,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

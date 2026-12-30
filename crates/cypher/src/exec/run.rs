@@ -4,6 +4,7 @@
 //! every row of their segment before the next segment starts. LIMIT without
 //! ORDER BY stops the underlying scans as soon as enough rows exist.
 use super::eval::{eval, predicate};
+use super::onward::Following;
 use super::plan::*;
 use super::spill;
 use super::val::{Key, Val};
@@ -352,6 +353,7 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     env.cache.7.clear(env.budget);
     env.cache.8.clear();
     env.cache.9.clear();
+    env.cache.10.clear();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -2376,9 +2378,20 @@ pub(super) fn steps(
         StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, None, &mut |row| {
             steps(ctx, rest, row, emit)
         }),
-        StepKind::Expand(expand) => expand_from(ctx, expand, filters, row, &mut |row| {
-            steps(ctx, rest, row, emit)
-        }),
+        StepKind::Expand(expand) => match super::onward::follow(ctx, expand, rest.len()) {
+            None => expand_from(ctx, expand, filters, row, None, &mut |row| {
+                steps(ctx, rest, row, emit)
+            }),
+            Some(on) => expand_from(ctx, expand, filters, row, Some(&on), &mut |row| {
+                if on.whole.get() {
+                    return emit(row);
+                }
+                steps(ctx, rest, row, &mut |row| {
+                    on.note(&row);
+                    emit(row)
+                })
+            }),
+        },
         StepKind::Shortest(shortest) => super::shortest::step(ctx, shortest, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
@@ -3698,6 +3711,32 @@ fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) {
     }
 }
 
+/// [`try_edge`], and what comes of it is kept for the next row that comes to the same node.
+#[allow(clippy::too_many_arguments)]
+fn try_one(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
+    from: NodeId,
+    on: Option<&Following<'_>>,
+    (edge, cf): (EdgeRef, Cf),
+    value: Option<&[u8]>,
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let _scope = ctx.budget.scope();
+    let Some(on) = on else {
+        return try_edge(ctx, expand, filters, row, from, edge, cf, value, next);
+    };
+    let rel = relationship(from, &edge, cf);
+    if rel_used(row, &expand.distinct_from, &rel) || !graph::edge_visible(ctx, &rel)? {
+        return Ok(());
+    }
+    on.keep(ctx, edge.other, || {
+        try_edge(ctx, expand, filters, row, from, edge, cf, value, next)
+    })
+}
+
 /// [`try_edge`] for `held` in order, with the rows of its targets read in one call. Leaves it empty.
 #[allow(clippy::too_many_arguments)]
 fn try_edges(
@@ -3706,6 +3745,7 @@ fn try_edges(
     filters: &[Expr],
     row: &mut [Val],
     from: NodeId,
+    on: Option<&Following<'_>>,
     held: &mut Vec<(EdgeRef, Cf)>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
@@ -3718,8 +3758,7 @@ fn try_edges(
     let mut bytes = 0;
     let mut each = |(edge, cf): (EdgeRef, Cf), value: Option<&[u8]>| {
         bytes += value.map_or(0, <[u8]>::len);
-        let _scope = ctx.budget.scope();
-        try_edge(ctx, expand, filters, row, from, edge, cf, value, next)
+        try_one(ctx, expand, filters, row, from, on, (edge, cf), value, next)
     };
     if held.len() < HOP_BATCH_FROM || !expand.to.batch.get() {
         held.iter().try_for_each(|edge| each(*edge, None))?;
@@ -3844,6 +3883,7 @@ fn expand_from(
     expand: &Expand,
     filters: &[Expr],
     row: Row,
+    on: Option<&Following<'_>>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     let from = match &row[expand.from] {
@@ -3974,23 +4014,64 @@ fn expand_from(
             &expand.types,
             &mut |edge, cf| {
                 offered += 1;
+                if let Some((on, kept)) = on.and_then(|on| Some((on, on.known(edge.other)?))) {
+                    if kept.rows == 0 {
+                        return Ok(ctx.budget.tick()?);
+                    }
+                    try_edges(
+                        ctx,
+                        expand,
+                        filters,
+                        &mut row,
+                        from,
+                        Some(on),
+                        &mut held,
+                        next,
+                    )?;
+                    let rel = relationship(from, &edge, cf);
+                    if rel_used(&row, &expand.distinct_from, &rel)
+                        || !graph::edge_visible(ctx, &rel)?
+                    {
+                        return Ok(());
+                    }
+                    let slots = [
+                        (expand.rel, Val::Rel(rel)),
+                        (expand.to.slot, Val::Node(edge.other)),
+                    ];
+                    let before =
+                        slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+                    let handed = on.hand_on(ctx, &kept, &row, next);
+                    for (slot, value) in before.into_iter().rev() {
+                        row[slot] = value;
+                    }
+                    return handed;
+                }
                 if end.is_none()
                     && (expand.to.batch.get() || ahead && expand.passes.get())
                     && !super::hybrid::is_virtual(edge.other)
                 {
                     held.push((edge, cf));
                     if held.len() == HOP_BATCH {
-                        try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
+                        try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
                     }
                     return Ok(());
                 }
                 // Edges are tried in the order they are stored.
-                try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
-                let _scope = ctx.budget.scope();
-                try_edge(ctx, expand, filters, &mut row, from, edge, cf, None, next)
+                try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
+                try_one(
+                    ctx,
+                    expand,
+                    filters,
+                    &mut row,
+                    from,
+                    on,
+                    (edge, cf),
+                    None,
+                    next,
+                )
             },
         )?;
-        try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
+        try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
         if ahead && offered >= HOP_BATCH_FROM {
             expand.passes.set(4 * passed.get() >= 3 * offered);
         }
