@@ -9,6 +9,7 @@ use super::run::{match_from, match_to, stream, Accumulator, Emit, Flow, Row, Row
 use super::*;
 use brainwire_core::threads::spawn_scoped;
 use brainwire_store::graph as store;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Labels smaller than this scan on the calling thread.
 pub(super) const MIN_NODES: u64 = 50_000;
@@ -20,6 +21,26 @@ const MIN_ROWS: usize = 256;
 /// Rows of the first hops that are worth sharing out, and the most that are kept for that.
 const FANNED: usize = if cfg!(test) { 4 } else { 1024 };
 const MOST_FANNED: usize = 128 * FANNED;
+
+/// Threads that work on shares now, of every query.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Threads counted in [`BUSY`] until dropped.
+struct Lanes<'b>(&'b AtomicUsize, usize);
+impl<'b> Lanes<'b> {
+    /// `None` when there would be more than `cpus` of them. Each holds memory of its own, so many
+    /// queries that all share out small work are slower together, and leave no room for others.
+    fn take(busy: &'b AtomicUsize, threads: usize, cpus: usize) -> Option<Self> {
+        let more = |now: usize| now.checked_add(threads).filter(|all| *all <= cpus);
+        busy.try_update(Ordering::Relaxed, Ordering::Relaxed, more)
+            .ok()
+            .map(|_| Self(busy, threads))
+    }
+}
+impl Drop for Lanes<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
 
 /// How many threads scan depends on every node of the label, and each has only a share of the
 /// memory limit. Where that is too little, `work` leaves the scan to one thread: its need depends
@@ -205,6 +226,13 @@ fn split<'p, T: Send>(
     if threads < 2 || ctx.hybrid.is_some() || ctx.budget.shared() {
         return Ok(None);
     }
+    // What was always split still is: the last digit of a sum may not change with the load.
+    let lanes = if cfg!(test) {
+        Some(Lanes(&BUSY, 0))
+    } else {
+        Lanes::take(&BUSY, threads, cpus())
+    };
+    let few = if lanes.is_some() { few } else { Few::default() };
     let by_rows = |share: Share<'p, '_>| {
         let size = share.rows.len().div_ceil(threads);
         let rows: Vec<&[Row]> = share.rows.chunks(size).collect();
@@ -376,10 +404,11 @@ fn fan_out<'p>(
     }
 }
 
+fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_WORKERS)
+    cpus().min(MAX_WORKERS)
 }
 
 /// `work` on `workers` threads, each with its share of the budget; on this one for a single

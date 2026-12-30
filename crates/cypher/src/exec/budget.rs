@@ -5,7 +5,6 @@
 use super::fair::{self, Fair};
 use super::*;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -17,8 +16,9 @@ type ProcessRss = Box<
     dyn Fn() -> Option<usize> + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe,
 >;
 
-/// Waiters past this are refused at once: each holds a thread and a connection, and the
-/// queries that must finish first need threads too.
+/// Queries that wait past this are refused at once: each holds a thread and a connection, and the
+/// queries that must finish first need threads too. The workers of one count once, or a few
+/// queries that share out their work would fill the line for everybody.
 const MAX_WAITERS: usize = 128;
 /// Release of RSS or of the shared input ledger notifies nobody, so waiters look again.
 const WAIT_POLL: Duration = Duration::from_millis(50);
@@ -26,6 +26,9 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 const WAIT_STEP: usize = 64 << 10;
 /// A coordinator taking over its finished workers looks blocked for a moment.
 const STALL_GRACE: Duration = Duration::from_millis(20);
+/// When every query waits, one that runs once and holds less than `1 / LIGHT_SHARE` of what the
+/// largest of them holds is not the one refused: it would free next to nothing.
+const LIGHT_SHARE: usize = 8;
 /// Process memory often falls by itself within this time (the block cache shrinks).
 const PROCESS_GRACE: Duration = Duration::from_millis(2_500);
 /// The same for a query that can start again, while nobody works: two samples of that memory.
@@ -54,7 +57,8 @@ struct Line {
     /// How long one RUN may wait; unset or zero refuses at once.
     patience: OnceLock<Duration>,
     /// By class ([`RUNNING`], [`YIELDING`], [`NEW`]); inside each the older transaction first.
-    places: Mutex<BTreeSet<Place>>,
+    /// With what the whole RUN of each held when it came.
+    places: Mutex<BTreeMap<Place, usize>>,
     waiting: AtomicUsize,
     released: Condvar,
     ages: AtomicU64,
@@ -276,10 +280,31 @@ const YIELDING: u8 = 1;
 /// Holds nothing yet.
 const NEW: u8 = 2;
 
+/// How many queries wait: the workers of one stand side by side.
+fn queries(places: &BTreeMap<Place, usize>) -> usize {
+    let mut last = None;
+    places
+        .keys()
+        .filter(|place| last.replace((place.0, place.1)) != Some((place.0, place.1)))
+        .count()
+}
+
+/// Who gives way when every query waits: the youngest that can start again, or else the youngest
+/// that is not light beside the largest.
+fn gives_way(places: &BTreeMap<Place, usize>) -> Option<Place> {
+    let running = || places.range(..(NEW, 0, 0));
+    let largest = running().map(|(_, run)| *run).max()?;
+    let heavy = |run: usize| run >= largest / LIGHT_SHARE;
+    let chosen = running().rfind(|(place, run)| place.0 == YIELDING || heavy(**run));
+    chosen.map(|(place, _)| *place)
+}
+
 /// What one wait needs to know about its caller.
 struct Wait<'w> {
     /// Bytes a running query holds; `None` for a new one.
     holds: Option<usize>,
+    /// The same for all the workers of its RUN.
+    run: usize,
     yields: bool,
     age: u64,
     until: Instant,
@@ -424,6 +449,7 @@ impl QueryMemoryPool {
         let until = Instant::now() + self.patience().unwrap_or_default();
         let wait = Wait {
             holds: holder.map(|(bytes, _)| bytes),
+            run: holder.map_or(0, |(bytes, _)| bytes),
             yields: false,
             age: holder.map_or_else(
                 || self.line.ages.fetch_add(1, Ordering::Relaxed),
@@ -443,7 +469,7 @@ impl QueryMemoryPool {
             .filter(|patience| !patience.is_zero())
     }
     /// Stands in line until `attempt` succeeds at the front, the time is up, the caller is gone
-    /// or everybody waits and this is the youngest. Whoever leaves tries once more first.
+    /// or everybody waits and this is the one [`gives_way`]. Whoever leaves tries once more first.
     /// `attempt` says with its error whether the pool itself (not process memory) is short.
     fn wait<E>(
         self: &Arc<Self>,
@@ -452,7 +478,7 @@ impl QueryMemoryPool {
     ) -> Result<(), E> {
         let line = &self.line;
         let mut places = line.places.lock().expect("memory line");
-        if places.len() >= MAX_WAITERS {
+        if places.len() >= MAX_WAITERS && queries(&places) >= MAX_WAITERS {
             drop(places);
             return attempt().map_err(|(error, _)| {
                 line.refused.fetch_add(1, Ordering::Relaxed);
@@ -466,7 +492,7 @@ impl QueryMemoryPool {
             Some(_) => RUNNING,
         };
         let place: Place = (class, wait.age, ticket);
-        places.insert(place);
+        places.insert(place, wait.run);
         line.waiting.store(places.len(), Ordering::Release);
         let parked = Parked::new(self, wait.holds.unwrap_or(0));
         let started = Instant::now();
@@ -474,7 +500,7 @@ impl QueryMemoryPool {
         let mut youngest_since: Option<Instant> = None;
         let mut short = Short::Process;
         let result = loop {
-            if places.first() == Some(&place) {
+            if places.keys().next() == Some(&place) {
                 match attempt() {
                     Ok(()) => break Ok(()),
                     Err((_, true)) => short = Short::Pool,
@@ -484,8 +510,8 @@ impl QueryMemoryPool {
             let now = Instant::now();
             // Nobody is left to release memory: the youngest running query gives way (one that
             // can start again before any that cannot), so the oldest always goes on.
-            let running = || places.range(..(NEW, 0, 0));
-            let youngest = running().next_back() == Some(&place);
+            let running = || places.range(..(NEW, 0, 0)).map(|(place, _)| place);
+            let youngest = gives_way(&places) == Some(place);
             youngest_since = youngest.then(|| youngest_since.unwrap_or(now));
             let stalled = youngest
                 && self.reserved.load(Ordering::Relaxed) <= line.parked.load(Ordering::Relaxed);
@@ -502,7 +528,7 @@ impl QueryMemoryPool {
             // and lose their work again.
             let blocks = class == YIELDING
                 && youngest_since.is_some_and(|since| now >= since + patient)
-                && places.iter().any(|other| other.1 != wait.age);
+                && places.keys().any(|other| other.1 != wait.age);
             if last || blocks || stalled_since.is_some_and(|since| now >= since + STALL_GRACE) {
                 match attempt() {
                     Ok(()) => break Ok(()),
@@ -890,6 +916,7 @@ impl Reservation {
         let _tree = self.park_tree();
         let wait = Wait {
             holds: (holds > 0).then_some(holds),
+            run: holds.max(self.turn.bytes.load(Ordering::Relaxed)),
             yields: self.turn.again.load(Ordering::Acquire) != ONCE,
             age: self.age,
             until,
@@ -3230,6 +3257,59 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!(pool.line.parked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_light_query_is_not_refused_for_the_heavy_ones_that_wait_beside_it() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let [old, heavy, light] = [48, 48, 4].map(|bytes| {
+            let budget = patient(&pool, None);
+            budget.charge(bytes).unwrap();
+            budget
+        });
+        std::thread::scope(|scope| {
+            let light = scope.spawn(move || light.charge(4).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            let heavy = scope.spawn(move || heavy.charge(20).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 2);
+            old.charge(20).unwrap();
+            assert!(!heavy.join().unwrap());
+            assert!(light.join().unwrap());
+        });
+        assert_eq!(pool.usage().rejections, 1);
+        // One that can start again loses nothing the client sees, however little it holds.
+        let of = |places: &[(Place, usize)]| gives_way(&places.iter().copied().collect());
+        let (big, small) = ((RUNNING, 1, 1), (RUNNING, 2, 2));
+        assert_eq!(of(&[(big, 80), (small, 9)]), Some(big));
+        assert_eq!(of(&[(big, 80), (small, 10)]), Some(small));
+        assert_eq!(
+            of(&[(big, 80), ((YIELDING, 0, 0), 1)]),
+            Some((YIELDING, 0, 0))
+        );
+        assert_eq!(of(&[((NEW, 0, 0), 0)]), None);
+    }
+
+    #[test]
+    fn the_workers_of_one_query_take_one_place_of_the_line() {
+        let places = (0..MAX_WAITERS as u64).map(|n| ((RUNNING, n / 8, n), 1));
+        assert_eq!(queries(&places.collect()), MAX_WAITERS / 8);
+        let pool = Arc::new(QueryMemoryPool::new(1_000));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let holder = patient(&pool, None);
+        holder.charge(90).unwrap();
+        for n in 0..MAX_WAITERS as u64 {
+            let mut places = pool.line.places.lock().unwrap();
+            places.insert((RUNNING, u64::MAX, u64::MAX - n), 900);
+        }
+        let filler = Reservation::new(Arc::clone(&pool));
+        filler.grow_to(910).unwrap();
+        std::thread::scope(|scope| {
+            let light = scope.spawn(move || holder.charge(5).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) > MAX_WAITERS);
+            drop(filler);
+            assert!(light.join().unwrap());
+        });
     }
 
     #[test]

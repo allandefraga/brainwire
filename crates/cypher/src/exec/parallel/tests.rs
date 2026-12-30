@@ -1,5 +1,6 @@
 //! Shared out or not, a query gives the same rows in the same order, or the same error.
 use super::super::order::tests::{begin, graph, query, rows, Rng};
+use super::{AtomicUsize, Lanes, Ordering};
 use std::cell::Cell;
 
 thread_local! {
@@ -61,6 +62,16 @@ fn gathered(rng: &mut Rng) -> String {
             " RETURN n.k, sum(m.k), avg(m.j * 0.1)",
             " WITH n, count(*) AS c WHERE c > 1 RETURN id(n), c",
         ])
+}
+
+#[test]
+fn no_more_threads_are_taken_than_there_are_cpus() {
+    let busy = AtomicUsize::new(0);
+    let first = Lanes::take(&busy, 8, 10).expect("all free");
+    assert!(Lanes::take(&busy, 8, 10).is_none());
+    drop(first);
+    assert!(Lanes::take(&busy, 8, 10).is_some());
+    assert_eq!(busy.load(Ordering::Relaxed), 0);
 }
 
 #[test]

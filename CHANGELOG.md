@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A small query is no longer turned away because a few large ones share out their work.** The line for query memory
+  counted every thread of a query, so sixteen of them could fill it; it counts queries now. When every
+  query waits, a light one is not the one refused, and small scans are split among threads only while
+  there are CPUs free.
 - **`x IN list` is as fast on a long list as on a short one** when the list is a parameter, or came from
   `collect()` or a `WITH`: it is looked up, not read from the start for every row, and rows share the
   list instead of copying it.

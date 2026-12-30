@@ -83,10 +83,11 @@ flowchart LR
 
 A query can still be refused:
 
-- **After the wait**, or at once behind 128 waiters, with a retryable error and the
+- **After the wait**, or at once behind 128 waiting queries, with a retryable error and the
   reason. A message that holds input memory waits half as long.
 - **When every query waits**, and the youngest runs once (see above): that one is refused with a
-  retryable error, so the others go on.
+  retryable error, so the others go on. A light one is not chosen while another waits with more
+  than eight times its memory.
 - **At once**, with `reason=statement_limit`, when one value such as a `collect()`
   list does not fit `memory.query`. The code is the same, so a driver may retry
   it, but a retry does not help: give the server more memory or ask for less.
