@@ -436,6 +436,9 @@ pub struct Database {
     pub(crate) records: std::sync::Arc<Records>,
     /// What commits changed while a bulk load is open, see [`crate::bulk::BulkWatch`].
     pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
+    /// The catalog last read, with the stored bytes it was made from.
+    pub(crate) catalog:
+        std::sync::Mutex<Option<(Vec<u8>, std::sync::Arc<brainwire_core::schema::Catalog>)>>,
 }
 
 /// Block-cache effectiveness, as `CALL db.memory()` reports it.
@@ -660,6 +663,7 @@ impl Database {
             cache: Some((res.cache.clone(), res.block_bytes(), res.shed.clone())),
             records: res.records(),
             bulk_watch: Default::default(),
+            catalog: Default::default(),
         };
         let catalog = database.catalog()?;
         let typed_catalog = catalog.as_ref().is_some_and(|c| c.has_property_types());
@@ -1252,6 +1256,7 @@ impl Database {
             cache: None,
             records: std::sync::Arc::new(Records::new(Default::default())),
             bulk_watch: Default::default(),
+            catalog: Default::default(),
         };
         database
             .committer

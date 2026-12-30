@@ -753,7 +753,7 @@ fn follow(txn: &Txn<'_>, seen: &mut Option<Vec<u8>>, env: &mut Env<'_>) -> Resul
     if env.hybrid.is_some() || !newer.extends(env.catalog()) {
         return Err(ExecError::Conflict);
     }
-    env.newer = newer.into();
+    env.newer = std::sync::Arc::unwrap_or_clone(newer).into();
     *seen = now;
     Ok(())
 }

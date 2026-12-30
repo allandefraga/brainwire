@@ -575,7 +575,7 @@ pub enum IdentifiedCommitError {
 
 pub struct QueryTransaction<'db> {
     txn: Option<Txn<'db>>,
-    catalog: Catalog,
+    catalog: std::sync::Arc<Catalog>,
     wrote: bool,
     has_guards: bool,
     state: QueryTransactionState,
@@ -1729,19 +1729,8 @@ impl<'db> QueryTransaction<'db> {
 
 /// The transaction's catalog. Reading it for update makes a write transaction
 /// conflict with any catalog change that commits first.
-fn load_catalog(txn: &Txn<'_>) -> Result<Catalog, ExecError> {
-    Ok(match txn.get(Cf::Meta, b"catalog")? {
-        Some(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| StoreError::Catalog(e.to_string()))?
-        }
-        None => Catalog {
-            version: 0,
-            node_types: vec![],
-            edge_types: vec![],
-            streams: vec![],
-            virtual_source: None,
-        },
-    })
+fn load_catalog(txn: &Txn<'_>) -> Result<std::sync::Arc<Catalog>, ExecError> {
+    Ok(txn.catalog()?)
 }
 
 /// Runs a read-only catalog inspection (`CALL db.schema()`, `db.labels()`, `SHOW INDEXES`, ...) against
@@ -1763,7 +1752,7 @@ pub fn run_catalog_query(
     if let Some(deadline) = budget.deadline() {
         transaction = transaction.with_deadline(deadline);
     }
-    transaction.catalog = catalog;
+    transaction.catalog = catalog.into();
     if let Some(visibility) = visibility {
         transaction = transaction.with_read_visibility(visibility)?;
     }
