@@ -66,7 +66,9 @@ impl Planner<'_, '_, '_> {
         };
         let ranks: Vec<u8> = left.iter().map(rank).collect();
         let first = (0..left.len()).min_by_key(|at| ranks[*at]).unwrap_or(0);
-        if ranks[first] == 0 {
+        // The only one that starts at a bound node or a key, or a node on its own.
+        let others = ranks.iter().filter(|rank| **rank <= 2).count() > 1;
+        if ranks[first] == 0 || ranks[first] <= 2 && !others {
             return first;
         }
         let Some(counts) = self.counts() else {
@@ -103,7 +105,7 @@ impl Planner<'_, '_, '_> {
             (_, 1 | 2) => true,
             _ => all.len() == 1,
         };
-        let best = match self.counts().filter(|_| !settled) {
+        let best = match (!settled).then(|| self.counts()).flatten() {
             None => first,
             Some(counts) => {
                 let guesses = self.guesses(pattern, known, counts);
