@@ -23,8 +23,9 @@ fn has_param(e: &Expr) -> bool {
 #[derive(Default)]
 pub(crate) struct Vars {
     names: HashMap<String, usize>,
-    /// The first of `names`, by slot: comparing a few is quicker than hashing one.
-    first: Vec<String>,
+    /// The first of `names`, by slot, each with its [`tag`]: comparing a few numbers is quicker
+    /// than hashing a name, and every variable read asks.
+    first: Vec<(u64, String)>,
     /// The planned subquery expressions, by their place in the query text.
     pub(super) subqueries: BTreeMap<usize, (SubqueryKind, SubPlan)>,
     /// The names each pattern predicate uses without a value in scope, by its place in the
@@ -34,9 +35,19 @@ pub(crate) struct Vars {
     pub(super) bare: BTreeMap<usize, Pattern>,
 }
 
+/// The length and the last bytes of a name: seldom those of another in the same query.
+fn tag(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let last = &bytes[bytes.len().saturating_sub(7)..];
+    let packed = last.iter().fold(0, |all, byte| all << 8 | u64::from(*byte));
+    packed << 8 | bytes.len() as u64 & 0xff
+}
+
 impl Vars {
     pub fn slot(&self, name: &str) -> Option<usize> {
-        let first = self.first.iter().position(|first| first == name);
+        let asked = tag(name);
+        let same = |(tag, first): &(u64, String)| *tag == asked && first == name;
+        let first = self.first.iter().position(same);
         if first.is_some() || self.first.len() == self.names.len() {
             return first;
         }
@@ -45,8 +56,8 @@ impl Vars {
     pub(super) fn add(&mut self, name: &str) -> usize {
         let next = self.names.len();
         let slot = *self.names.entry(name.to_string()).or_insert(next);
-        if slot == self.first.len() && slot < 12 {
-            self.first.push(name.to_string());
+        if slot == self.first.len() && slot < 32 {
+            self.first.push((tag(name), name.to_string()));
         }
         slot
     }
@@ -156,6 +167,8 @@ pub(super) struct MatchPlan {
     pub steps: Vec<Step>,
     /// Slots this clause binds; OPTIONAL MATCH sets them to null on no match.
     pub binds: Vec<usize>,
+    /// The rows that share an end may share the walk from it.
+    pub meeting: Option<super::meet::Meeting>,
 }
 
 pub(super) struct Step {
@@ -295,6 +308,11 @@ pub(super) struct Expand {
     /// Nothing reads what this last step binds, only how many there are: a row stands for all
     /// the matches from one node and holds their number in `to`'s slot.
     pub counted: bool,
+    /// The hops that follow from the node this one ends on, whose relationships are read ahead
+    /// for a batch of such nodes.
+    pub then: Vec<(Direction, Vec<brainwire_core::ids::EdgeTypeId>)>,
+    /// Set while most of the nodes offered pass, so that their next hop is taken.
+    pub passes: RowHint,
     /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
     /// at its least distance, as for every way to it.
     pub nearest: bool,
@@ -1192,6 +1210,7 @@ impl Planner<'_, '_, '_> {
                 }
             }
         }
+        self.filter_sooner(&mut ops);
         self.presort(&mut ops);
         self.count_last_hop(&mut ops);
         self.reach_once(&mut ops);
@@ -1223,6 +1242,36 @@ impl Planner<'_, '_, '_> {
             columns,
             outputs,
         })
+    }
+
+    /// `MATCH ... WITH a, b WHERE ...` that renames and computes nothing: the condition is one of
+    /// the last step, and what fails it is not copied into a row.
+    fn filter_sooner(&self, ops: &mut [Op]) {
+        #[cfg(test)]
+        if super::run::hop_tests::OFF.get() {
+            return;
+        }
+        if self.as_written() {
+            return;
+        }
+        for at in 1..ops.len() {
+            let (before, after) = ops.split_at_mut(at);
+            let (Some(Op::Match(matched)), Op::Project(projection)) =
+                (before.last_mut(), &mut after[0])
+            else {
+                continue;
+            };
+            let as_it_is = |(e, slot): &(Expr, usize)| matches!(e, Expr::Var(name) if self.vars.slot(name) == Some(*slot));
+            let (false, false, true, Some(step)) = (
+                matched.optional,
+                projection.blocking(),
+                projection.items.iter().all(as_it_is),
+                matched.steps.last_mut(),
+            ) else {
+                continue;
+            };
+            step.filters.extend(projection.where_.take());
+        }
     }
 
     /// `MATCH (a)-->(b)-->(c) RETURN a.x, count(*)`: no row is built for a `c` that is only
@@ -2196,12 +2245,73 @@ impl Planner<'_, '_, '_> {
         for step in &mut steps {
             self.index_first(step);
         }
+        let meeting = self.meeting(&steps, &before);
+        self.look_ahead(&mut steps, meeting.is_some());
         Ok(MatchPlan {
             optional,
             pre,
             steps,
             binds,
+            meeting,
         })
+    }
+
+    /// Tells each hop which follow from its end. `met`: the last one is not looked up by both ends.
+    fn look_ahead(&self, steps: &mut [Step], met: bool) {
+        let last = steps.len() - 1;
+        for at in 0..last {
+            let mut then = vec![];
+            let mut from = match &steps[at].kind {
+                StepKind::Expand(expand) if !expand.to.bound => expand.to.slot,
+                _ => continue,
+            };
+            for (next, step) in steps.iter().enumerate().skip(at + 1).take(2) {
+                let StepKind::Expand(expand) = &step.kind else {
+                    break;
+                };
+                let looked_up = expand.to.bound || !matches!(expand.to.access, Access::Bound);
+                if expand.from != from
+                    || expand.rel_bound
+                    || expand.no_matching_types
+                    || looked_up && !(met && next == last)
+                {
+                    break;
+                }
+                then.push((expand.direction, expand.types.clone()));
+                let name = self.slot_name(expand.to.slot);
+                let labels = |test: &Expr| super::order::any_label(test, &name).is_some();
+                // Past a condition, fewer are read than would be ahead.
+                if expand.length.is_some()
+                    || !expand.to.props.is_empty()
+                    || !expand.rel_props.is_empty()
+                    || !step.filters.iter().all(labels)
+                {
+                    break;
+                }
+                from = expand.to.slot;
+            }
+            let easy = steps[at].filters.is_empty();
+            if let StepKind::Expand(expand) = &mut steps[at].kind {
+                expand.passes.set(easy && expand.to.props.is_empty());
+                expand.then = then;
+            }
+        }
+    }
+
+    fn meeting(&self, steps: &[Step], before: &Scope) -> Option<super::meet::Meeting> {
+        if self.as_written() {
+            return None;
+        }
+        let bound: BTreeSet<usize> = before.keys().filter_map(|v| self.vars.slot(v)).collect();
+        // Another answer each time, or one that takes a search of its own.
+        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"));
+        let reads = |e: &Expr| {
+            let mut names = BTreeSet::new();
+            free_vars(e, &mut names);
+            let slots = names.iter().filter_map(|name| self.vars.slot(name));
+            (!e.reads_graph() && !e.any(&fickle)).then(|| slots.collect())
+        };
+        super::meet::Meeting::of(steps, &|slot| bound.contains(&slot), &reads)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2349,6 +2459,8 @@ impl Planner<'_, '_, '_> {
                     distinct_from: clause_rels.clone(),
                     counted: false,
                     nearest: false,
+                    then: vec![],
+                    passes: RowHint::default(),
                 }),
                 filters: vec![],
             });

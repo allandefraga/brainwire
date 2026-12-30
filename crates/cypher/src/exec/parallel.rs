@@ -2,31 +2,35 @@
 //! label's id range is split across worker threads, each with its own query
 //! guard share and accumulator, and the partial results are merged in scan
 //! order on the calling thread. Visibility-restricted scans filter each worker.
-//! A `MATCH` that runs once for each of many rows is split by those rows in the same way.
+//! A `MATCH` that runs once for each of many rows is split by those rows in the same way, and so
+//! is one that starts at a few nodes, by the rows its first hops make.
 use super::plan::*;
-use super::run::{stream, Accumulator, Emit, Flow, Row, Rows};
+use super::run::{match_from, match_to, stream, Accumulator, Emit, Flow, Row, Rows};
 use super::*;
 use brainwire_core::threads::spawn_scoped;
 use brainwire_store::graph as store;
 
 /// Labels smaller than this scan on the calling thread.
-const MIN_NODES: u64 = 50_000;
+pub(super) const MIN_NODES: u64 = 50_000;
+/// The same, when each node is where a hop starts: that is most of the work.
+const MIN_STARTS: u64 = if cfg!(test) { 4 } else { 2_500 };
 pub(super) const MAX_WORKERS: usize = 8;
 /// Fewer rows than this are matched on the calling thread.
 const MIN_ROWS: usize = 256;
+/// Rows of the first hops that are worth sharing out, and the most that are kept for that.
+const FANNED: usize = if cfg!(test) { 4 } else { 1024 };
+const MOST_FANNED: usize = 128 * FANNED;
 
 /// How many threads scan depends on every node of the label, and each has only a share of the
-/// memory limit. Where that is too little for a reader who is not shown them all, `work` leaves
-/// the scan to one thread, whose need depends only on what the reader sees. So does a split of
-/// `rows`, which one thread may have had the memory for.
+/// memory limit. Where that is too little, `work` leaves the scan to one thread: its need depends
+/// only on what the reader sees, and it may have the memory for what the shares had not.
 fn or_one_thread<T>(
     ctx: &Context<'_, '_>,
-    rows: usize,
     work: impl FnOnce() -> Result<Option<T>, ExecError>,
 ) -> Result<Option<T>, ExecError> {
     let (used, retained) = (ctx.budget.scope(), ctx.budget.retained());
     match work() {
-        Err(ExecError::MemoryLimit { .. }) if rows > 1 || graph::id_key(ctx).is_some() => {
+        Err(ExecError::MemoryLimit { .. }) => {
             ctx.budget
                 .release(ctx.budget.retained().saturating_sub(retained));
             Ok(None)
@@ -66,21 +70,50 @@ pub(super) fn project(
     if (projection.limit.as_ref()).is_some_and(|e| matches!(eval::limit(e, ctx), Ok(0))) {
         return Ok(None);
     }
-    or_one_thread(ctx, input.len(), || {
-        let Some(partials) = split(ctx, segment, input, |index, worker, segment, rows| {
+    or_one_thread(ctx, || {
+        let few = projection.aggregate.as_ref().is_none_or(in_any_order);
+        // A scan that is a key of the groups gives each of them to one worker.
+        let anchor = match segment.first() {
+            Some(Op::Match(matched)) => matched.steps.first(),
+            _ => None,
+        };
+        let anchor = match anchor.map(|step| &step.kind) {
+            Some(StepKind::Anchor(node)) => Some(node.slot),
+            _ => None,
+        };
+        let apart = projection.aggregate.as_ref().is_some_and(|agg| {
+            let mut keys = agg.keys.iter().map(|key| &projection.items[*key].0);
+            keys.any(|e| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor))
+        });
+        let few = Few {
+            scan: few || apart,
+            rows: few,
+        };
+        let Some(mut partials) = split(ctx, segment, input, few, |index, worker, share| {
             let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
-            each(worker, segment, rows, &mut |row| acc.push(worker, row))?;
+            each(worker, share, &mut |row| acc.push(worker, row))?;
             acc.flush_if_spilled(worker).map(|()| acc)
         })?
         else {
             return Ok(None);
         };
+        if partials.len() == 1 {
+            let only = partials.pop().expect("one of them");
+            return only?.finish(ctx).map(Some);
+        }
         let mut merged = Accumulator::new(projection, ctx)?;
         for partial in partials {
             merged.merge(ctx, partial?)?;
         }
         merged.finish(ctx).map(Some)
     })
+}
+
+/// Whether the shares of the rows add up to exactly what one thread makes of them: floats are
+/// rounded by the order they are added in.
+fn in_any_order(agg: &AggPlan) -> bool {
+    let adds = |a: &AggSpec| matches!(a.func.as_str(), "sum" | "avg");
+    !agg.aggs.iter().any(adds)
 }
 
 /// A final streaming segment (no blocking projection): each worker collects
@@ -91,10 +124,10 @@ pub(super) fn collect(
     segment: &[Op],
     input: &[Row],
 ) -> Result<Option<Vec<Row>>, ExecError> {
-    or_one_thread(ctx, input.len(), || {
-        let Some(partials) = split(ctx, segment, input, |_, worker, segment, input| {
+    or_one_thread(ctx, || {
+        let Some(partials) = split(ctx, segment, input, Few::default(), |_, worker, share| {
             let mut rows = vec![];
-            each(worker, segment, input, &mut |row| {
+            each(worker, share, &mut |row| {
                 worker.budget.retain_row(&row)?;
                 rows.push(row);
                 Ok(())
@@ -115,17 +148,28 @@ pub(super) fn collect(
     })
 }
 
-/// Runs `segment` over a worker's share of the rows.
-fn each(
-    ctx: &Context<'_, '_>,
-    segment: &[Op],
-    rows: &[Row],
-    emit: &mut Emit<'_>,
-) -> Result<(), ExecError> {
-    for row in rows {
+/// What a worker runs: `ops` over `rows`, which the first `steps` steps of a leading `MATCH`
+/// already went through.
+#[derive(Clone, Copy)]
+struct Share<'p, 'r> {
+    ops: &'p [Op],
+    steps: usize,
+    rows: &'r [Row],
+}
+
+fn each(ctx: &Context<'_, '_>, share: Share<'_, '_>, emit: &mut Emit<'_>) -> Result<(), ExecError> {
+    for row in share.rows {
         let _scope = ctx.budget.scope();
         ctx.budget.row(row)?;
-        match stream(ctx, segment, row.clone(), emit) {
+        let result = match (share.steps, share.ops) {
+            (1.., [Op::Match(matched), rest @ ..]) => {
+                match_from(ctx, matched, share.steps, row.clone(), &mut |row| {
+                    stream(ctx, rest, row, emit)
+                })
+            }
+            _ => stream(ctx, share.ops, row.clone(), emit),
+        };
+        match result {
             Ok(()) => {}
             Err(Flow::Stop) => break,
             Err(Flow::Error(error)) => return Err(error),
@@ -134,41 +178,202 @@ fn each(
     Ok(())
 }
 
+/// Whether less may be split than what always was: that must not change the last digit of a sum.
+#[derive(Clone, Copy, Default)]
+struct Few {
+    /// A scan of fewer nodes, but for the hops from them.
+    scan: bool,
+    /// The rows that the first hops make.
+    rows: bool,
+}
+
 /// Run `work` on every chunk of the segment's anchor label scan, or of the rows when there are
 /// many. `None` when the segment starts with neither.
 fn split<'p, T: Send>(
     ctx: &Context<'_, '_>,
     segment: &'p [Op],
     input: &[Row],
-    work: impl Fn(usize, &Context<'_, '_>, &'p [Op], &[Row]) -> Result<T, ExecError> + Sync,
+    few: Few,
+    work: impl Fn(usize, &Context<'_, '_>, Share<'p, '_>) -> Result<T, ExecError> + Sync,
 ) -> Result<Option<Vec<Result<T, ExecError>>>, ExecError> {
-    if input.len() != 1 {
-        let threads = threads();
-        if input.len() < MIN_ROWS
-            || threads < 2
-            || ctx.hybrid.is_some()
-            || !segment.iter().any(|op| matches!(op, Op::Match(_)))
-        {
-            return Ok(None);
-        }
-        let shares: Vec<&[Row]> = input.chunks(input.len().div_ceil(threads)).collect();
-        return run_workers(ctx, vec![None; shares.len()], |index, worker| {
-            work(index, worker, segment, shares[index])
-        })
-        .map(Some);
+    #[cfg(test)]
+    if tests::OFF.get() {
+        return Ok(None);
     }
-    let Some(scan) = streaming_scan(ctx, segment)? else {
+    let threads = threads();
+    // A worker shares nothing out.
+    if threads < 2 || ctx.hybrid.is_some() || ctx.budget.shared() {
+        return Ok(None);
+    }
+    let by_rows = |share: Share<'p, '_>| {
+        let size = share.rows.len().div_ceil(threads);
+        let rows: Vec<&[Row]> = share.rows.chunks(size).collect();
+        run_workers(ctx, vec![None; rows.len()], |index, worker| {
+            let rows = rows[index];
+            work(index, worker, Share { rows, ..share })
+        })
+    };
+    let whole = Share {
+        ops: segment,
+        steps: 0,
+        rows: input,
+    };
+    if input.len() >= MIN_ROWS {
+        let matches = segment.iter().any(|op| matches!(op, Op::Match(_)));
+        return matches.then(|| by_rows(whole)).transpose();
+    }
+    if input.len() == 1 {
+        let least = if few.scan { MIN_STARTS } else { MIN_NODES };
+        if let Some(scan) = streaming_scan(ctx, segment, least)? {
+            let partitions = scan
+                .ranges
+                .iter()
+                .map(|&(start, end)| Some((scan.slot, start, end)))
+                .collect();
+            return run_workers(ctx, partitions, |index, worker| work(index, worker, whole))
+                .map(Some);
+        }
+    }
+    if !few.rows {
+        return Ok(None);
+    }
+    let Some(fanned) = fan_out(ctx, segment, input)? else {
         return Ok(None);
     };
-    let partitions = scan
-        .ranges
-        .iter()
-        .map(|&(start, end)| Some((scan.slot, start, end)))
-        .collect();
-    run_workers(ctx, partitions, |index, worker| {
-        work(index, worker, segment, input)
-    })
-    .map(Some)
+    let share = Share {
+        ops: fanned.ops,
+        steps: fanned.steps,
+        rows: &fanned.rows,
+    };
+    let result = if fanned.shared {
+        by_rows(share)?
+    } else {
+        vec![work(0, ctx, share)]
+    };
+    ctx.budget.release(fanned.bytes);
+    Ok(Some(result))
+}
+
+/// The hops of `ops`, but for those of the first `steps` steps.
+fn hops(ops: &[Op], steps: usize) -> usize {
+    let mut skipped = steps;
+    let mut count = 0;
+    for op in ops {
+        if let Op::Match(matched) = op {
+            let left = matched.steps.iter().skip(std::mem::take(&mut skipped));
+            count += left
+                .filter(|step| matches!(step.kind, StepKind::Expand(_)))
+                .count();
+        }
+    }
+    count
+}
+
+/// Rows some way into a segment.
+struct Fanned<'p> {
+    /// The operators still to run, but for the first `steps` steps of a leading `MATCH`.
+    ops: &'p [Op],
+    steps: usize,
+    rows: Vec<Row>,
+    /// What they are charged.
+    bytes: usize,
+    /// Whether there is enough to do for each to share them out.
+    shared: bool,
+}
+
+/// The first steps of `segment` for all of `input`, until there are rows enough to share out or
+/// one hop is left. `None`: there is too little to it, or one thread is to find the error it met.
+fn fan_out<'p>(
+    ctx: &Context<'_, '_>,
+    segment: &'p [Op],
+    input: &[Row],
+) -> Result<Option<Fanned<'p>>, ExecError> {
+    if input.is_empty() || hops(segment, 0) < 2 {
+        return Ok(None);
+    }
+    let mut at = Fanned {
+        ops: segment,
+        steps: 0,
+        rows: input.to_vec(),
+        bytes: 0,
+        shared: false,
+    };
+    loop {
+        // One step, or an operator that is not taken apart.
+        let (ops, steps) = match at.ops {
+            [Op::Match(matched), rest @ ..] if !matched.optional => {
+                // A scan and the hop after it may be read from the relationships at once.
+                let scans = matches!(&matched.steps[at.steps].kind,
+                    StepKind::Anchor(node) if !node.bound && matches!(node.access, Access::Scan));
+                match at.steps + 1 + usize::from(scans) {
+                    to if to < matched.steps.len() => (at.ops, to),
+                    _ => (rest, 0),
+                }
+            }
+            // Its values are looked up together in the node the pattern starts at.
+            [Op::Unwind { .. }, Op::Match(matched), ..]
+                if matches!(matched.steps.first().map(|step| &step.kind),
+                    Some(StepKind::Anchor(node)) if !node.bound) =>
+            {
+                return Ok(None);
+            }
+            ops => (&ops[1..], 0),
+        };
+        if hops(ops, steps) == 0 {
+            return Ok(Some(at));
+        }
+        let before = ctx.budget.retained();
+        let mut rows: Vec<Row> = vec![];
+        let mut keep = |row: Row| {
+            if rows.len() == MOST_FANNED {
+                return Err(Flow::Stop);
+            }
+            ctx.budget.retain_row(&row)?;
+            rows.push(row);
+            Ok(())
+        };
+        let made = at.rows.iter().try_for_each(|row| {
+            let _scope = ctx.budget.scope();
+            ctx.budget.row(row)?;
+            match &at.ops[0] {
+                Op::Match(matched) if !matched.optional => {
+                    let to = if steps == 0 {
+                        matched.steps.len()
+                    } else {
+                        steps
+                    };
+                    match_to(ctx, matched, at.steps..to, row.clone(), &mut keep)
+                }
+                _ => stream(ctx, &at.ops[..1], row.clone(), &mut keep),
+            }
+        });
+        let bytes = ctx.budget.retained().saturating_sub(before);
+        match made {
+            Ok(()) => {}
+            Err(Flow::Error(ExecError::TimedOut)) => return Err(ExecError::TimedOut),
+            // Too many to keep: the rows before them are shared out.
+            Err(Flow::Stop) if at.rows.len() > 1 => {
+                ctx.budget.release(bytes);
+                at.shared = true;
+                return Ok(Some(at));
+            }
+            Err(_) => {
+                ctx.budget.release(bytes + at.bytes);
+                return Ok(None);
+            }
+        }
+        ctx.budget.release(at.bytes);
+        at = Fanned {
+            ops,
+            steps,
+            shared: rows.len() >= FANNED,
+            rows,
+            bytes,
+        };
+        if at.shared || at.rows.is_empty() {
+            return Ok(Some(at));
+        }
+    }
 }
 
 fn threads() -> usize {
@@ -198,6 +403,8 @@ fn run_workers<T: Send>(
     work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
 ) -> Result<Vec<Result<T, ExecError>>, ExecError> {
     let workers = partitions.len();
+    #[cfg(test)]
+    tests::SHARED.set(tests::SHARED.get() + 1);
     let mut reservations: Vec<_> = partitions
         .iter()
         .map(|_| ctx.budget.worker_reservation())
@@ -275,6 +482,7 @@ pub(super) struct StreamingScan {
 pub(super) fn streaming_scan(
     ctx: &Context<'_, '_>,
     segment: &[Op],
+    least: u64,
 ) -> Result<Option<StreamingScan>, ExecError> {
     // Virtual values live in a per-RUN arena the workers cannot share.
     if ctx.hybrid.is_some() {
@@ -307,7 +515,19 @@ pub(super) fn streaming_scan(
         .collect::<Result<Vec<_>, _>>()?;
     let bound = bounds.iter().sum::<u64>();
     let workers = threads();
-    if bound < MIN_NODES || workers < 2 {
+    // A hop with a condition on the relationship may be read from its index instead.
+    let reads = |test: &Expr, slot: usize| {
+        let mut names = BTreeSet::new();
+        free_vars(test, &mut names);
+        names.iter().any(|name| ctx.vars.slot(name) == Some(slot))
+    };
+    let starts = || {
+        matches!(anchor.access, Access::Scan)
+            && hops(segment, 0) > 0
+            && !matches!(matched.steps.get(1), Some(Step { kind: StepKind::Expand(e), filters })
+                if !e.rel_props.is_empty() || filters.iter().any(|test| reads(test, e.rel)))
+    };
+    if bound < least || bound < MIN_NODES && !starts() || workers < 2 {
         return Ok(None);
     }
     // One thread reads what an index names; the workers read the whole label.
@@ -482,3 +702,6 @@ pub(super) fn stream_leased(
     let result = failure.into_inner().expect("scan error mutex poisoned");
     result.map_or(Ok(()), Err)
 }
+
+#[cfg(test)]
+pub(super) mod tests;

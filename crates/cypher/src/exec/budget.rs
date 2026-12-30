@@ -1699,6 +1699,10 @@ impl<'a> Budget<'a> {
             clock: self.clock,
         }
     }
+    /// Whether this is one worker's share.
+    pub(super) fn shared(&self) -> bool {
+        self.workers > 1
+    }
     /// Bytes retained so far (kept beyond the current row).
     pub(super) fn retained(&self) -> usize {
         self.retained.get()

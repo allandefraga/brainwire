@@ -11,6 +11,7 @@
 #![allow(clippy::mutable_key_type)]
 
 mod budget;
+mod ends;
 mod eval;
 mod fair;
 use budget::Budget;
@@ -18,6 +19,7 @@ pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMem
 pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
+mod meet;
 mod order;
 mod parallel;
 mod pattern;
@@ -362,6 +364,10 @@ struct NodeCache(
     std::cell::Cell<(Option<NodeId>, bool)>,
     /// The projection the last whole-graph `algo.*` call loaded.
     procedures::KeptNet,
+    /// The relationships of the nodes that keep being asked for theirs with a known end.
+    ends::Ends,
+    /// What the walks of a `MATCH` with both ends known came to, for the rows that share one.
+    meet::Meetings,
 );
 
 impl NodeCache {
@@ -373,6 +379,8 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -1049,7 +1057,9 @@ impl<'db> QueryTransaction<'db> {
                 }
                 return Ok((LazyRun::Streamed, false));
             }
-            if let Some(scan) = parallel::streaming_scan(&env.ctx(txn), &part.ops)? {
+            if let Some(scan) =
+                parallel::streaming_scan(&env.ctx(txn), &part.ops, parallel::MIN_NODES)?
+            {
                 if fields(&part.columns) {
                     parallel::stream_leased(&env.ctx(txn), part, scan, &cancellation, rows)?;
                 }

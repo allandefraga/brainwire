@@ -350,6 +350,8 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     env.cache.5.borrow_mut().0 = None;
     env.cache.6.take();
     env.cache.7.clear(env.budget);
+    env.cache.8.clear();
+    env.cache.9.clear();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -1060,7 +1062,7 @@ impl Rows {
         matches!(self, Self::Sorted(_))
     }
     /// The rows in memory; none for a result on disk.
-    fn held(&self) -> &[Row] {
+    pub(super) fn held(&self) -> &[Row] {
         match self {
             Self::Held(rows) => rows.as_slice(),
             Self::Sorted(_) => &[],
@@ -2264,14 +2266,14 @@ pub(super) fn run_match(
     }
     if !plan.optional {
         return if pre && !match_hidden(ctx, &plan.steps)? {
-            steps(ctx, &plan.steps, row, emit)
+            match_steps(ctx, plan, row, emit)
         } else {
             Ok(())
         };
     }
     let mut found = false;
     if pre {
-        steps(ctx, &plan.steps, row.clone(), &mut |row| {
+        match_steps(ctx, plan, row.clone(), &mut |row| {
             found = true;
             emit(row)
         })?;
@@ -2286,8 +2288,57 @@ pub(super) fn run_match(
     Ok(())
 }
 
-fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool, ExecError> {
-    for test in &step.filters {
+/// Every step of a `MATCH`, for one row.
+fn match_steps(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    match super::meet::run(ctx, plan, row, emit)? {
+        Some(row) => steps(ctx, &plan.steps, row, emit),
+        None => Ok(()),
+    }
+}
+
+/// The steps `range` of a `MATCH` that is not optional, for a row the steps before went through.
+pub(super) fn match_to(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    range: std::ops::Range<usize>,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if range.start == 0 {
+        for test in &plan.pre {
+            if !predicate(test, &row, ctx)? {
+                return Ok(());
+            }
+        }
+        if match_hidden(ctx, &plan.steps)? {
+            return Ok(());
+        }
+    }
+    steps(ctx, &plan.steps[range], row, emit)
+}
+
+/// The rest of such a `MATCH`.
+pub(super) fn match_from(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    from: usize,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    steps(ctx, &plan.steps[from..], row, emit)
+}
+
+pub(super) fn filters_pass(
+    ctx: &Context<'_, '_>,
+    filters: &[Expr],
+    row: &[Val],
+) -> Result<bool, ExecError> {
+    for test in filters {
         if !predicate(test, row, ctx)? {
             return Ok(false);
         }
@@ -2295,7 +2346,12 @@ fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool,
     Ok(true)
 }
 
-fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) -> Result<(), Flow> {
+pub(super) fn steps(
+    ctx: &Context<'_, '_>,
+    list: &[Step],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
     let Some((step, rest)) = list.split_first() else {
         return emit(row);
     };
@@ -2307,8 +2363,9 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             return scan_edges(ctx, node, scan, row, rest, emit);
         }
     }
+    let filters = &step.filters;
     let mut next = |row: Row| -> Result<(), Flow> {
-        if filters_pass(ctx, step, &row)? {
+        if filters_pass(ctx, filters, &row)? {
             steps(ctx, rest, row, emit)
         } else {
             Ok(())
@@ -2319,7 +2376,9 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
         StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, None, &mut |row| {
             steps(ctx, rest, row, emit)
         }),
-        StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
+        StepKind::Expand(expand) => expand_from(ctx, expand, filters, row, &mut |row| {
+            steps(ctx, rest, row, emit)
+        }),
         StepKind::Shortest(shortest) => super::shortest::step(ctx, shortest, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
@@ -2599,13 +2658,18 @@ fn scan_relationship_index(
                     other,
                     id,
                 };
-                try_edge(ctx, expand, &row, from, edge, cf, None, &mut |row| {
-                    if filters_pass(ctx, expand_step, &row)? {
-                        steps(ctx, after, row, emit)
-                    } else {
-                        Ok(())
-                    }
-                })
+                let filters = &expand_step.filters;
+                try_edge(
+                    ctx,
+                    expand,
+                    filters,
+                    &mut row,
+                    from,
+                    edge,
+                    cf,
+                    None,
+                    &mut |row| steps(ctx, after, row, emit),
+                )
             };
             if matches!(expand.direction, Direction::Out | Direction::Both) {
                 orientation(source, target, Cf::Out)?;
@@ -2658,7 +2722,7 @@ fn scan_edges(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     expand: &Expand,
-    row: Row,
+    mut row: Row,
     rest: &[Step],
     emit: &mut Emit<'_>,
 ) -> Result<(), Flow> {
@@ -2698,15 +2762,20 @@ fn scan_edges(
         if cf == Cf::Out {
             graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value);
         }
-        let mut row = row.clone();
+        let row = &mut row;
         row[node.slot] = Val::Node(owner);
-        try_edge(ctx, expand, &row, owner, edge, cf, None, &mut |row| {
-            if filters_pass(ctx, expand_step, &row)? {
-                steps(ctx, after, row, emit)
-            } else {
-                Ok(())
-            }
-        })
+        let filters = &expand_step.filters;
+        try_edge(
+            ctx,
+            expand,
+            filters,
+            row,
+            owner,
+            edge,
+            cf,
+            None,
+            &mut |row| steps(ctx, after, row, emit),
+        )
     };
     let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
     if let Some(label) = node.labels.first() {
@@ -3533,13 +3602,15 @@ fn hop_ok(
     )
 }
 
-/// Try one adjacency entry of `from`; binds the relationship and target.
+/// Try one adjacency entry of `from`: binds the relationship and target in a copy of `row` that
+/// passes `filters`. An error may leave them in `row`.
 /// `value` is the stored row of the target when the caller has it.
 #[allow(clippy::too_many_arguments)]
-fn try_edge(
+pub(super) fn try_edge(
     ctx: &Context<'_, '_>,
     expand: &Expand,
-    row: &[Val],
+    filters: &[Expr],
+    row: &mut [Val],
     from: NodeId,
     edge: EdgeRef,
     cf: Cf,
@@ -3557,17 +3628,25 @@ fn try_edge(
         if !hop_ok(ctx, expand, edge.other, &rel, row)? {
             return Ok(());
         }
-        // Each hop of a pattern keeps its row until the hops after it are done, so a long
-        // pattern holds hops times slots: the caller's scope gives it back.
-        ctx.budget.row(row)?;
-        let mut next_row = row.to_vec();
-        if expand.counted {
-            next_row[expand.to.slot] = Val::Int(1);
-            return next(next_row);
+        // The conditions are asked of the row as it is, which is copied when it passes.
+        let end = match expand.counted {
+            true => Val::Int(1),
+            false => Val::Node(edge.other),
+        };
+        let slots = [(expand.rel, Val::Rel(rel)), (expand.to.slot, end)];
+        let before = slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+        let copy = match filters_pass(ctx, filters, row)? {
+            // Each hop of a pattern keeps its row until the hops after it are done, so a long
+            // pattern holds hops times slots: the caller's scope gives it back.
+            true => ctx.budget.row(row).map(|()| Some(row.to_vec()))?,
+            false => None,
+        };
+        for (slot, value) in before.into_iter().rev() {
+            row[slot] = value;
         }
-        next_row[expand.rel] = Val::Rel(rel);
-        next_row[expand.to.slot] = Val::Node(edge.other);
-        next(next_row)
+        #[cfg(test)]
+        hop_tests::COPIED.set(hop_tests::COPIED.get() + usize::from(copy.is_some()));
+        copy.map_or(Ok(()), &mut *next)
     };
     if expand.to.bound {
         rest()
@@ -3582,11 +3661,50 @@ const HOP_BATCH: usize = 32;
 const HOP_BATCH_FROM: usize = 4;
 const HOP_BATCH_BYTES: usize = 128 << 10;
 
+/// The relationships that the hops after `expand` take from the nodes of `held`, and from the
+/// nodes those come to, read together: they are in memory when each node asks for its own.
+fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) {
+    /// Nodes read for at once.
+    const MOST: usize = 8 * HOP_BATCH;
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return;
+    }
+    #[cfg(test)]
+    hop_tests::AHEAD.set(hop_tests::AHEAD.get() + 1);
+    let mut nodes: Vec<NodeId> = held.iter().map(|(edge, _)| edge.other).collect();
+    for (direction, types) in &expand.then {
+        let seen = |node: &NodeId| {
+            !super::hybrid::is_virtual(*node)
+                && (ctx.visibility.is_none() || matches!(graph::visible(ctx, *node), Ok(true)))
+        };
+        nodes.retain(seen);
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes.truncate(MOST);
+        if nodes.len() < 2 {
+            return;
+        }
+        let families: &[Cf] = match direction {
+            Direction::Out => &[Cf::Out],
+            Direction::In => &[Cf::In],
+            Direction::Both => &[Cf::Out, Cf::In],
+        };
+        let mut ends = vec![];
+        for &cf in families {
+            store::read_edges_ahead(ctx.txn, cf, &nodes, types, &mut ends);
+        }
+        nodes = ends;
+    }
+}
+
 /// [`try_edge`] for `held` in order, with the rows of its targets read in one call. Leaves it empty.
+#[allow(clippy::too_many_arguments)]
 fn try_edges(
     ctx: &Context<'_, '_>,
     expand: &Expand,
-    row: &[Val],
+    filters: &[Expr],
+    row: &mut [Val],
     from: NodeId,
     held: &mut Vec<(EdgeRef, Cf)>,
     next: &mut Emit<'_>,
@@ -3594,13 +3712,16 @@ fn try_edges(
     if held.is_empty() {
         return Ok(());
     }
+    if held.len() >= HOP_BATCH_FROM && expand.passes.get() {
+        read_ahead(ctx, expand, held);
+    }
     let mut bytes = 0;
     let mut each = |(edge, cf): (EdgeRef, Cf), value: Option<&[u8]>| {
         bytes += value.map_or(0, <[u8]>::len);
         let _scope = ctx.budget.scope();
-        try_edge(ctx, expand, row, from, edge, cf, value, next)
+        try_edge(ctx, expand, filters, row, from, edge, cf, value, next)
     };
-    if held.len() < HOP_BATCH_FROM {
+    if held.len() < HOP_BATCH_FROM || !expand.to.batch.get() {
         held.iter().try_for_each(|edge| each(*edge, None))?;
     } else {
         let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
@@ -3683,6 +3804,14 @@ pub(super) fn adjacency(
     types: &[brainwire_core::ids::EdgeTypeId],
     visit: &mut dyn FnMut(EdgeRef, Cf) -> Result<(), Flow>,
 ) -> Result<(), Flow> {
+    if let (Some(end), Some(cache)) = (end, ctx.cache) {
+        if let Some(held) = cache.8.between(ctx, (node, end), direction, types)? {
+            // An undirected self-loop is listed once.
+            let twice = |cf| direction == Direction::Both && cf == Cf::In && end == node;
+            let mut once = held.into_iter().filter(|(_, cf)| !twice(*cf));
+            return once.try_for_each(|(edge, cf)| visit(edge, cf));
+        }
+    }
     let families: &[Cf] = match direction {
         Direction::Out => &[Cf::Out],
         Direction::In => &[Cf::In],
@@ -3713,6 +3842,7 @@ pub(super) fn adjacency(
 fn expand_from(
     ctx: &Context<'_, '_>,
     expand: &Expand,
+    filters: &[Expr],
     row: Row,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
@@ -3727,8 +3857,12 @@ fn expand_from(
             .into());
         }
     };
+    let passed = &mut |row: Row| match filters_pass(ctx, filters, &row)? {
+        true => next(row),
+        false => Ok(()),
+    };
     if let (true, Some(range)) = (expand.rel_bound, expand.length) {
-        return follow(ctx, expand, row, from, range, next);
+        return follow(ctx, expand, row, from, range, passed);
     }
     if expand.rel_bound {
         let Val::Rel(rel) = row[expand.rel] else {
@@ -3763,7 +3897,7 @@ fn expand_from(
                 ctx.budget.row(&row)?;
                 let mut next_row = row.clone();
                 next_row[expand.to.slot] = Val::Node(other);
-                return next(next_row);
+                return passed(next_row);
             }
         }
         return Ok(());
@@ -3818,13 +3952,20 @@ fn expand_from(
         }
         let mut row = row;
         row[expand.to.slot] = Val::Int(matches);
-        return next(row);
+        return passed(row);
     }
     let Some((min, max)) = expand.length else {
         if expand.no_matching_types {
             return Ok(());
         }
+        let mut row = row;
         let mut held: Vec<(EdgeRef, Cf)> = vec![];
+        let ahead = !expand.then.is_empty();
+        let (mut offered, passed) = (0, std::cell::Cell::new(0));
+        let next = &mut |row: Row| {
+            passed.set(passed.get() + 1);
+            next(row)
+        };
         adjacency(
             ctx,
             from,
@@ -3832,27 +3973,34 @@ fn expand_from(
             expand.direction,
             &expand.types,
             &mut |edge, cf| {
-                if end.is_none() && expand.to.batch.get() && !super::hybrid::is_virtual(edge.other)
+                offered += 1;
+                if end.is_none()
+                    && (expand.to.batch.get() || ahead && expand.passes.get())
+                    && !super::hybrid::is_virtual(edge.other)
                 {
                     held.push((edge, cf));
                     if held.len() == HOP_BATCH {
-                        try_edges(ctx, expand, &row, from, &mut held, next)?;
+                        try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
                     }
                     return Ok(());
                 }
                 // Edges are tried in the order they are stored.
-                try_edges(ctx, expand, &row, from, &mut held, next)?;
+                try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
                 let _scope = ctx.budget.scope();
-                try_edge(ctx, expand, &row, from, edge, cf, None, next)
+                try_edge(ctx, expand, filters, &mut row, from, edge, cf, None, next)
             },
         )?;
-        return try_edges(ctx, expand, &row, from, &mut held, next);
+        try_edges(ctx, expand, filters, &mut row, from, &mut held, next)?;
+        if ahead && offered >= HOP_BATCH_FROM {
+            expand.passes.set(4 * passed.get() >= 3 * offered);
+        }
+        return Ok(());
     };
     if expand.nearest {
-        return reach(ctx, expand, &row, from, (min, max), next);
+        return reach(ctx, expand, &row, from, (min, max), passed);
     }
     let mut path: Vec<Relationship> = vec![];
-    var_length(ctx, expand, &row, from, 0, min, max, &mut path, next)
+    var_length(ctx, expand, &row, from, 0, min, max, &mut path, passed)
 }
 
 /// For what a search keeps by node.
@@ -4943,3 +5091,6 @@ mod merge_budget_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) mod hop_tests;
