@@ -11,7 +11,7 @@ use tokio_rustls::TlsAcceptor;
 
 #[cfg(test)]
 use crate::chunk::encode_message;
-use crate::chunk::{write_packstream_message, ChunkReader, ReadError};
+use crate::chunk::{queue_packstream_message, write_packstream_message, ChunkReader, ReadError};
 use crate::handshake::{negotiate, response, MAGIC};
 pub use crate::ingress::ProcessHeadroom;
 use crate::ingress::{IngressLease, IngressPool, Waiting};
@@ -318,6 +318,9 @@ const LAST_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
 /// told. The system takes more only when some hundred KB were read: 1.4 s for a client that reads
 /// 200 KB a second. Not longer, since `docker stop` kills 2 seconds after the default grace period.
 const LAST_RECORD: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Bytes of short records that go out in one call.
+const TOGETHER: usize = 16 * 1024;
 
 /// Connections that may lose their place to a new one, in the order they lose it: `false` goes
 /// before `true`, then the oldest first.
@@ -1601,8 +1604,14 @@ async fn handle_connection_with_ingress<
                             tokio::time::sleep(LAST_RECORD).await;
                         };
                         tokio::pin!(too_late);
-                        for r in responses {
+                        // Short records go out together. What is in the buffer may be the end of
+                        // one that has begun, so it is always sent before anything else is.
+                        let mut out = tokio::io::BufWriter::with_capacity(TOGETHER, &mut output);
+                        // Holds the memory of the rows until the last of them is sent.
+                        let mut responses = responses.into_iter();
+                        for r in responses.by_ref().map(Some).chain([None]) {
                             if droppable && *draining.borrow() == Drain::Over {
+                                let _ = tokio::time::timeout(LAST_ANSWER, out.flush()).await;
                                 let lasts = session.lasts();
                                 session.close();
                                 let _ = say_stopped(output, lasts).await;
@@ -1610,8 +1619,20 @@ async fn handle_connection_with_ingress<
                             }
                             check_io_deadline(&mut session, Some(deadline))?;
                             let dropped = droppable && input.signal() == Some(Signal::Reset);
-                            let value = if dropped { Response::Ignored } else { r }.into_value();
-                            let write = write_packstream_message(&mut output, &value);
+                            let last = r.is_none();
+                            let value = match r {
+                                Some(_) if dropped => Some(Response::Ignored.into_value()),
+                                r => r.map(Response::into_value),
+                            };
+                            let write = async {
+                                if let Some(value) = &value {
+                                    queue_packstream_message(&mut out, value).await?;
+                                }
+                                if last || dropped {
+                                    out.flush().await?;
+                                }
+                                Ok(())
+                            };
                             let write = async {
                                 if droppable {
                                     input.watch_write(write).await
@@ -1629,7 +1650,7 @@ async fn handle_connection_with_ingress<
                                 return Ok(Closed::Client);
                             }
                             written?;
-                            if dropped {
+                            if dropped && !last {
                                 request = None;
                                 break;
                             }

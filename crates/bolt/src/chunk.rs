@@ -69,6 +69,15 @@ pub(crate) async fn write_packstream_message<W: tokio::io::AsyncWrite + Unpin>(
     stream: &mut W,
     value: &crate::packstream::PackValue,
 ) -> std::io::Result<()> {
+    queue_packstream_message(stream, value).await?;
+    tokio::io::AsyncWriteExt::flush(stream).await
+}
+
+/// [`write_packstream_message`] that leaves the flush to the caller.
+pub(crate) async fn queue_packstream_message<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    value: &crate::packstream::PackValue,
+) -> std::io::Result<()> {
     use crate::packstream::PackFragments;
     use tokio::io::AsyncWriteExt;
     let mut fragments = PackFragments::new(value)
@@ -123,8 +132,7 @@ pub(crate) async fn write_packstream_message<W: tokio::io::AsyncWrite + Unpin>(
         frame[..2].copy_from_slice(&(payload_len as u16).to_be_bytes());
         frame.extend_from_slice(&[0, 0]);
     }
-    stream.write_all(&frame).await?;
-    stream.flush().await
+    stream.write_all(&frame).await
 }
 
 #[derive(Default)]
