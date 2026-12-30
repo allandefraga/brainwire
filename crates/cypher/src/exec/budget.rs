@@ -1109,6 +1109,8 @@ pub(super) struct Budget<'a> {
     /// pattern of the previous row is reused. It holds at most one program (`REGEX_PROGRAM_BYTES`).
     /// The last pattern a `string.*RegEx` function used, with the bytes retained for it.
     search_regex: RefCell<Option<(String, regex_automata::meta::Regex, usize)>>,
+    /// The lists rows carry that `IN` keeps testing, indexed.
+    pub(super) list_sets: RefCell<super::eval::ListSets>,
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
     /// What is left of this RUN's wait for memory.
     patience: Cell<Duration>,
@@ -1136,6 +1138,7 @@ impl<'a> Budget<'a> {
             workers: 1,
             regex_cache: RefCell::new(RegexCache::Empty),
             search_regex: RefCell::new(None),
+            list_sets: Default::default(),
             cancellation: RefCell::new(None),
             patience: Cell::new(
                 reservation
@@ -1690,6 +1693,7 @@ impl<'a> Budget<'a> {
             workers: parts.max(1) as u64,
             regex_cache: RefCell::new(RegexCache::Empty),
             search_regex: RefCell::new(None),
+            list_sets: Default::default(),
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
             patience: Cell::new(self.patience.get()),
             clock: self.clock,
@@ -2135,8 +2139,8 @@ mod tests {
         let vars = plan::Vars::default();
         let params = BTreeMap::new();
         for value in [
-            val::Val::List(vec![val::Val::Null; 8192]),
-            val::Val::List(vec![val::Val::Node(NodeId(1)); 8192]),
+            val::Val::List(vec![val::Val::Null; 8192].into()),
+            val::Val::List(vec![val::Val::Node(NodeId(1)); 8192].into()),
             val::Val::Map((0..8192).map(|i| (i.to_string(), val::Val::Null)).collect()),
             val::Val::Map(
                 (0..8192)
@@ -2224,12 +2228,16 @@ mod tests {
         };
         for _ in 0..1000 {
             let output =
-                graph::output_row(&ctx, vec![val::Val::List(vec![val::Val::Null; 64])]).unwrap();
+                graph::output_row(&ctx, vec![val::Val::List(vec![val::Val::Null; 64].into())])
+                    .unwrap();
             assert_eq!(budget.remaining(), limit);
             drop(output);
         }
         assert!(matches!(
-            graph::output_row(&ctx, vec![val::Val::List(vec![val::Val::Null; 8192])]),
+            graph::output_row(
+                &ctx,
+                vec![val::Val::List(vec![val::Val::Null; 8192].into())]
+            ),
             Err(ExecError::MemoryLimit { .. })
         ));
         assert_eq!(budget.remaining(), limit);
@@ -2320,12 +2328,12 @@ mod tests {
             (
                 "tail",
                 Value::List(vec![Value::Null, nested()]),
-                val::Val::List(vec![val::Val::from(&nested())]),
+                val::Val::List(vec![val::Val::from(&nested())].into()),
             ),
             (
                 "reverse",
                 Value::List(vec![Value::Null, nested()]),
-                val::Val::List(vec![val::Val::from(&nested()), val::Val::Null]),
+                val::Val::List(vec![val::Val::from(&nested()), val::Val::Null].into()),
             ),
         ] {
             let param_vals = BTreeMap::from([("argument".into(), val::Val::from(&argument))]);
@@ -2492,10 +2500,13 @@ mod tests {
             allocated < 64 << 10,
             "dynamic map access copied {allocated} bytes"
         );
-        let list_row = vec![val::Val::List(vec![
-            val::Val::Str("small".into()),
-            val::Val::Str("x".repeat(1 << 20)),
-        ])];
+        let list_row = vec![val::Val::List(
+            vec![
+                val::Val::Str("small".into()),
+                val::Val::Str("x".repeat(1 << 20)),
+            ]
+            .into(),
+        )];
         for index in [0, -2] {
             let expr = Expr::Index(
                 Box::new(Expr::Var("doc".into())),

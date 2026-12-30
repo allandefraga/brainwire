@@ -1074,7 +1074,7 @@ fn partials(remote: &RemotePlan, outs: Vec<Out>) -> Result<Vec<Val>, ExecError> 
         values.push(match (p.kind, p.columns) {
             (Partial::Avg, 2) => match next()? {
                 Val::Int(0) | Val::Null => Val::Null,
-                n => Val::List(vec![first, n]),
+                n => Val::List(vec![first, n].into()),
             },
             (_, 2) => match next()? {
                 Val::Int(0) | Val::Null => Val::Null,

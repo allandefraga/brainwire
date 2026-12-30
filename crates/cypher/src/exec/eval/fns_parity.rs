@@ -17,7 +17,7 @@ fn is_point(map: &BTreeMap<String, Val>) -> bool {
 fn list_arg(v: Val, what: &str) -> Result<Option<Vec<Val>>, ExecError> {
     match v {
         Val::Null => Ok(None),
-        Val::List(items) => Ok(Some(items)),
+        Val::List(items) => Ok(Some(items.into_vec())),
         other => Err(type_error(what, &other)),
     }
 }
@@ -348,7 +348,7 @@ pub(super) fn call(
                 matches.push(Val::List(row.collect()));
             }
             ctx.budget.check_deadline()?;
-            Val::List(matches)
+            Val::List(matches.into())
         }
         "string.replaceregex" => {
             let (text, pattern, with) = (
@@ -476,7 +476,7 @@ pub(super) fn call(
                 }
             });
             ctx.budget.check_deadline()?;
-            Val::List(items)
+            Val::List(items.into())
         }
         "list.dedup" => {
             let Some(items) = list_arg(take(&mut args, 0), name)? else {
@@ -533,7 +533,7 @@ pub(super) fn call(
                 let end = at.saturating_add(count as usize).min(items.len());
                 items.drain(at..end);
             }
-            Val::List(items)
+            Val::List(items.into())
         }
         "list.insert" | "list.insertlistelements" => {
             let many = name == "list.insertlistelements";
@@ -554,16 +554,16 @@ pub(super) fn call(
             let mut new = if many {
                 match list_arg(take(&mut args, 1), name)? {
                     Some(v) => v,
-                    None => return Ok(Val::List(items)),
+                    None => return Ok(Val::List(items.into())),
                 }
             } else {
                 match take(&mut args, 2) {
-                    Val::Null => return Ok(Val::List(items)),
+                    Val::Null => return Ok(Val::List(items.into())),
                     v => vec![v],
                 }
             };
             let Some(at) = position(index, items.len(), 1) else {
-                return Ok(Val::List(items));
+                return Ok(Val::List(items.into()));
             };
             if !duplicates {
                 admit(ctx, items.iter().chain(&new).map(Val::bytes).sum())?;
@@ -587,7 +587,7 @@ pub(super) fn call(
             admit(ctx, new.iter().map(Val::bytes).sum())?;
             items.reserve_exact(new.len());
             items.splice(at..at, new);
-            Val::List(items)
+            Val::List(items.into())
         }
         "pow" | "atan2" => match (num(&args[0], name)?, num(&args[1], name)?) {
             (Some(a), Some(b)) => Val::Float(if name == "pow" { a.powf(b) } else { a.atan2(b) }),

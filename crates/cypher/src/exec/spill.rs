@@ -329,7 +329,7 @@ impl Cursor<'_> {
             2 => Val::Int(self.u64()? as i64),
             3 => Val::Float(f64::from_bits(self.u64()?)),
             4 => Val::Str(self.string()?),
-            5 => Val::List(self.vals()?),
+            5 => Val::List(self.vals()?.into()),
             6 => {
                 let n = self.len()?;
                 let mut map = BTreeMap::new();
@@ -385,10 +385,13 @@ mod tests {
             Val::Int(-5),
             Val::Float(f64::NAN),
             Val::Str("é".into()),
-            Val::List(vec![
-                Val::Int(1),
-                Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
-            ]),
+            Val::List(
+                vec![
+                    Val::Int(1),
+                    Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
+                ]
+                .into(),
+            ),
             Val::Node(NodeId(9)),
             Val::Bytes(vec![]),
             Val::Bytes(vec![0, 255, 1]),

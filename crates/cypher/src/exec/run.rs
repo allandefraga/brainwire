@@ -2071,7 +2071,7 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
             }
         }
         AggState::Min(v) | AggState::Max(v) => v.unwrap_or(Val::Null),
-        AggState::Collect(items) => Val::List(items),
+        AggState::Collect(items) => Val::List(items.into()),
         AggState::Discrete(mut items) => {
             let fraction = percentile_fraction(spec, ctx)?;
             if items.is_empty() {
@@ -4139,7 +4139,7 @@ fn var_length(
                 rels.reverse();
             }
             let mut next_row = row.to_vec();
-            next_row[expand.rel] = Val::List(rels);
+            next_row[expand.rel] = Val::List(rels.into());
             next_row[expand.to.slot] = Val::Node(current);
             ctx.budget.row(&next_row)?;
             next(next_row)?;

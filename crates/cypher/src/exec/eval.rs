@@ -4,7 +4,7 @@ use super::*;
 use crate::strict;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hasher};
 
 /// A value of a type the operator or function does not take.
 pub(super) fn mismatch(message: impl Into<String>) -> ExecError {
@@ -377,6 +377,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
         }
         Expr::In(a, b) => {
             let value = eval(a, row, ctx)?;
+            // Nor is the list of a variable.
+            if let Expr::Var(name) = b.as_ref() {
+                return is_member(&value, var(name, row, ctx)?, ctx);
+            }
             // A parameter list is borrowed, not copied, for every row.
             if let Expr::Param(name) = b.as_ref() {
                 if let Some(list) = ctx.param_vals.and_then(|vals| vals.get(name)) {
@@ -387,10 +391,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                             return Ok(found);
                         }
                     }
-                    return membership(&value, list);
+                    return is_member(&value, list, ctx);
                 }
             }
-            membership(&value, &eval(b, row, ctx)?)?
+            is_member(&value, &eval(b, row, ctx)?, ctx)?
         }
         Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
             // Evaluate both operands: invalid operand types must not be hidden by short circuiting.
@@ -509,7 +513,7 @@ fn over_items(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Val, Ex
                 )?;
                 out.push(mapped);
             }
-            Val::List(out)
+            Val::List(out.into())
         }
         Expr::Quantifier {
             kind,
@@ -714,19 +718,21 @@ const IN_SET_MIN: usize = 32;
 /// only a few times (a point query) never pays for it.
 const IN_SET_PROBES: usize = 16;
 
-/// Hash index over the string members of one list: chains of positions,
-/// keyed by the string's hash, so nothing is copied from the list.
-struct StrIndex {
-    hasher: std::collections::hash_map::RandomState,
+/// Hash index over the members of one list: chains of positions, keyed by the member's hash,
+/// so nothing is copied from the list.
+struct ListIndex {
+    hasher: std::hash::RandomState,
     head: HashMap<u64, u32>,
     next: Vec<u32>,
     has_null: bool,
+    /// What the budget retains for it.
+    credit: usize,
 }
 
 struct InSlot {
     probes: std::sync::atomic::AtomicUsize,
     /// `None` once the budget refused the index: callers keep scanning.
-    index: std::sync::OnceLock<Option<StrIndex>>,
+    index: std::sync::OnceLock<Option<ListIndex>>,
     /// Index builds attempted (the charge is taken once per build).
     builds: std::sync::atomic::AtomicUsize,
 }
@@ -739,37 +745,53 @@ struct InSlot {
 #[derive(Default)]
 pub(super) struct InSets(HashMap<String, InSlot>);
 
-impl StrIndex {
+impl ListIndex {
     /// An optional cache: `None` when the budget does not admit it, and the
     /// caller scans the list as it would without an index.
-    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<StrIndex>, ExecError> {
+    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<Self>, ExecError> {
         // Head table, chain and slack, per member.
-        if !budget.try_retain_cache(items.len().saturating_mul(48).saturating_add(256), 0)? {
+        let credit = items.len().saturating_mul(48).saturating_add(256);
+        if !budget.try_retain_cache(credit, 0)? {
             return Ok(None);
         }
-        let hasher = std::collections::hash_map::RandomState::new();
-        let mut head: HashMap<u64, u32> = HashMap::new();
-        let mut next = vec![u32::MAX; items.len()];
-        let mut has_null = false;
+        let mut index = ListIndex {
+            hasher: Default::default(),
+            head: HashMap::new(),
+            next: vec![u32::MAX; items.len()],
+            has_null: false,
+            credit,
+        };
         for (i, item) in items.iter().enumerate() {
             if i % 8192 == 0 {
                 budget.tick()?;
             }
-            match item {
-                Val::Str(s) => {
-                    let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
-                    next[i] = std::mem::replace(slot, i as u32);
-                }
-                Val::Null => has_null = true,
-                _ => {}
+            if item.is_null() {
+                index.has_null = true;
+                continue;
             }
+            let slot = index.head.entry(index.hash(item)).or_insert(u32::MAX);
+            index.next[i] = std::mem::replace(slot, i as u32);
         }
-        Ok(Some(StrIndex {
-            hasher,
-            head,
-            next,
-            has_null,
-        }))
+        Ok(Some(index))
+    }
+
+    fn hash(&self, value: &Val) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        val::hash_val(value, &mut state);
+        state.finish()
+    }
+
+    /// What [`membership`] answers for a value with no null inside, given its hash and which
+    /// members it equals.
+    fn find(&self, items: &[Val], hash: u64, equal: impl Fn(&Val) -> bool) -> Val {
+        let mut at = self.head.get(&hash).copied().unwrap_or(u32::MAX);
+        while at != u32::MAX {
+            if equal(&items[at as usize]) {
+                return Val::Bool(true);
+            }
+            at = self.next[at as usize];
+        }
+        truth(if self.has_null { None } else { Some(false) })
     }
 }
 
@@ -824,7 +846,7 @@ impl InSets {
                 let built = slot.index.get_or_init(|| {
                     slot.builds
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    StrIndex::build(items, budget).unwrap_or_else(|e| {
+                    ListIndex::build(items, budget).unwrap_or_else(|e| {
                         failed = Some(e);
                         None
                     })
@@ -838,19 +860,92 @@ impl InSets {
         let Some(index) = index else {
             return Ok(None);
         };
-        let mut at = index
-            .head
-            .get(&index.hasher.hash_one(text))
-            .copied()
-            .unwrap_or(u32::MAX);
-        while at != u32::MAX {
-            if matches!(&items[at as usize], Val::Str(s) if s == text) {
-                return Ok(Some(Val::Bool(true)));
-            }
-            at = index.next[at as usize];
-        }
-        Ok(Some(truth(if index.has_null { None } else { Some(false) })))
+        let mut hash = index.hasher.build_hasher();
+        val::hash_str(text, &mut hash);
+        Ok(Some(index.find(
+            items,
+            hash.finish(),
+            |item| matches!(item, Val::Str(s) if s == text),
+        )))
     }
+}
+
+/// How many lists a worker keeps an index of: a condition may test a few at a time.
+const LISTS_KEPT: usize = 8;
+
+struct ListSlot {
+    list: val::ListId,
+    probes: usize,
+    /// `Some(None)` once the budget refused the index: the list is scanned.
+    index: Option<Option<ListIndex>>,
+}
+
+/// Hash indexes of the lists a worker keeps testing `IN` against and that rows carry, such as
+/// one collected before a `MATCH`. In the worker's budget, which is charged for them.
+#[derive(Default)]
+pub(super) struct ListSets {
+    slots: Vec<ListSlot>,
+    /// The slot that the next new list takes when all are taken.
+    oldest: usize,
+}
+
+impl ListSets {
+    /// `None` means the caller should scan the list.
+    fn contains(
+        &mut self,
+        value: &Val,
+        list: &val::List,
+        budget: &Budget<'_>,
+    ) -> Result<Option<Val>, ExecError> {
+        let Some(slot) = self.slots.iter_mut().find(|slot| list.is(&slot.list)) else {
+            let new = ListSlot {
+                list: list.id(),
+                probes: 1,
+                index: None,
+            };
+            if self.slots.len() < LISTS_KEPT {
+                self.slots.push(new);
+            } else {
+                let old = std::mem::replace(&mut self.slots[self.oldest], new);
+                self.oldest = (self.oldest + 1) % LISTS_KEPT;
+                if let Some(Some(index)) = old.index {
+                    let credit = index.credit;
+                    drop(index);
+                    budget.release_cache(credit);
+                }
+            }
+            return Ok(None);
+        };
+        if slot.index.is_none() {
+            slot.probes += 1;
+            if slot.probes <= IN_SET_PROBES {
+                return Ok(None);
+            }
+            slot.index = Some(ListIndex::build(list, budget)?);
+        }
+        let Some(Some(index)) = &slot.index else {
+            return Ok(None);
+        };
+        let hash = index.hash(value);
+        Ok(Some(index.find(list, hash, |item| {
+            equals(value, item) == Some(true)
+        })))
+    }
+}
+
+/// [`membership`], by hash when `list` is long and tested again and again.
+fn is_member(value: &Val, list: &Val, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    if let Val::List(items) = list {
+        // What is inside a list or a map may be null, which makes the answer unknown.
+        let plain = !matches!(value, Val::Null | Val::List(_) | Val::Map(_) | Val::Path(_));
+        if plain && (IN_SET_MIN..u32::MAX as usize).contains(&items.len()) {
+            let mut sets = ctx.budget.list_sets.borrow_mut();
+            if let Some(found) = sets.contains(value, items, ctx.budget)? {
+                return Ok(found);
+            }
+        }
+    }
+    membership(value, list)
 }
 
 /// Cypher list membership: true on an equal element; otherwise null when the value
@@ -861,6 +956,9 @@ fn membership(value: &Val, list: &Val) -> Result<Val, ExecError> {
         Val::List(items) => items,
         other => return Err(type_error("IN", other)),
     };
+    if value.is_null() && !items.is_empty() {
+        return Ok(Val::Null);
+    }
     let mut unknown = false;
     for item in items {
         match equals(value, item) {
@@ -945,7 +1043,7 @@ fn arith(a: Val, op: ArithOp, b: Val, ctx: &Context<'_, '_>) -> Result<Val, Exec
             let mut out = Vec::with_capacity(b.len() + 1);
             out.push(a);
             out.extend(b);
-            Val::List(out)
+            Val::List(out.into())
         }
         (op, a, b) if matches!(a, Val::Temporal(_)) || matches!(b, Val::Temporal(_)) => {
             temporal::arith(&a, op, &b)?
@@ -1113,7 +1211,7 @@ fn slice(
         return Ok(Val::Null);
     };
     Ok(Val::List(if from >= to {
-        vec![]
+        Default::default()
     } else {
         let count = (to - from) as usize;
         let _scope = ctx.budget.scope();
@@ -1121,7 +1219,7 @@ fn slice(
         // Collect may reuse the entire input allocation for a tiny slice.
         let mut out = Vec::with_capacity(count);
         out.extend(items.into_iter().skip(from as usize).take(count));
-        out
+        out.into()
     }))
 }
 
@@ -1307,7 +1405,7 @@ fn split_parts<'a>(
         output.push(Val::Str(part.to_string()));
     }
     ctx.budget.check_deadline()?;
-    Ok(Val::List(output))
+    Ok(Val::List(output.into()))
 }
 
 /// Where the character `n` of `s` begins; the end of `s` when it has no more than `n`.
@@ -1397,7 +1495,9 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 {
                     return Err(graph::deleted("node"));
                 }
-                Val::Node(id) => Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())]),
+                Val::Node(id) => {
+                    Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())].into())
+                }
                 ref other => return Err(type_error("labels", other)),
             }
         }
@@ -1525,7 +1625,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                         "tointegerlist" => "tointegerornull",
                         _ => "tofloatornull",
                     };
-                    for item in &mut items {
+                    for item in items.iter_mut() {
                         ctx.budget.check_deadline()?;
                         let value = std::mem::replace(item, Val::Null);
                         *item = numeric_boolean_conversion(scalar, value)?;
@@ -1729,8 +1829,8 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             match args.pop().unwrap() {
                 Val::Null => Val::Null,
                 Val::List(mut items) => match name {
-                    "head" => items.into_iter().next().unwrap_or(Val::Null),
-                    "last" => items.pop().unwrap_or(Val::Null),
+                    "head" => items.first().cloned().unwrap_or(Val::Null),
+                    "last" => items.last().cloned().unwrap_or(Val::Null),
                     _ => {
                         if !items.is_empty() {
                             items.remove(0);
@@ -1991,6 +2091,56 @@ mod regex_cache_tests {
             let roomy = budget(1 << 20);
             assert!(probe(&sets, &params, &roomy, "m7").is_none());
             assert_eq!(sets.builds("l"), 1);
+        }
+
+        fn found(b: &Budget<'_>, value: Val, list: &val::List) -> Option<Val> {
+            b.list_sets.borrow_mut().contains(&value, list, b).unwrap()
+        }
+
+        #[test]
+        fn lists_of_rows_are_indexed_once_charged_and_given_back() {
+            let b = budget(1 << 20);
+            let list: val::List = (0..100).map(Val::Int).collect();
+            for _ in 0..IN_SET_PROBES {
+                assert!(found(&b, Val::Int(7), &list).is_none());
+            }
+            assert_eq!(b.retained(), 0);
+            for _ in 0..3 {
+                // Any row's copy is the same list.
+                assert_eq!(
+                    found(&b, Val::Float(7.0), &list.clone()),
+                    Some(truth(Some(true)))
+                );
+                assert_eq!(found(&b, Val::Int(-1), &list), Some(truth(Some(false))));
+                assert_eq!(b.retained(), 100 * 48 + 256);
+            }
+            // A changed copy is another list.
+            let mut changed = list.clone();
+            changed.push(Val::Null);
+            for _ in 0..IN_SET_PROBES {
+                assert!(found(&b, Val::Int(-1), &changed).is_none());
+            }
+            assert_eq!(found(&b, Val::Int(-1), &changed), Some(Val::Null));
+            assert_eq!(found(&b, Val::Int(-1), &list), Some(truth(Some(false))));
+            // Others take the places of both.
+            for n in 0..LISTS_KEPT {
+                found(
+                    &b,
+                    Val::Int(0),
+                    &(0..100 + n as i64).map(Val::Int).collect(),
+                );
+            }
+            assert_eq!(b.retained(), 0);
+        }
+
+        #[test]
+        fn a_refused_list_index_is_not_retried() {
+            let b = budget(100);
+            let list: val::List = (0..100).map(Val::Int).collect();
+            for _ in 0..100 {
+                assert!(found(&b, Val::Int(7), &list).is_none());
+            }
+            assert_eq!(b.retained(), 0);
         }
     }
 }

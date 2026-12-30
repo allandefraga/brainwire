@@ -2,7 +2,9 @@
 use super::*;
 use brainwire_core::temporal::Temporal;
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::atomic::{self, AtomicU64, AtomicUsize};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Val {
@@ -12,12 +14,128 @@ pub(crate) enum Val {
     Float(f64),
     Str(String),
     Bytes(Vec<u8>),
-    List(Vec<Val>),
+    List(List),
     Map(BTreeMap<String, Val>),
     Node(NodeId),
     Rel(Relationship),
     Path(Box<PathVal>),
     Temporal(Temporal),
+}
+
+/// The elements of a list value, shared by every row that holds it: a row is copied for each
+/// match, and a list collected before a `MATCH` is the same one in all of them. What is worked
+/// out from all of the elements is kept with them.
+#[derive(Clone, Default)]
+pub(crate) struct List(Arc<Items>);
+
+#[derive(Default)]
+struct Items {
+    vals: Vec<Val>,
+    /// [`Val::bytes`] and the hash of all of them, 0 until asked.
+    bytes: AtomicUsize,
+    hash: AtomicU64,
+}
+
+impl Clone for Items {
+    fn clone(&self) -> Self {
+        List::items(self.vals.clone())
+    }
+}
+
+/// Tells a list from every other one, without keeping its elements.
+pub(crate) struct ListId(std::sync::Weak<Items>);
+
+impl List {
+    fn items(vals: Vec<Val>) -> Items {
+        Items {
+            vals,
+            bytes: AtomicUsize::new(0),
+            hash: AtomicU64::new(0),
+        }
+    }
+    /// The elements, copied only when another value holds the list too.
+    pub fn into_vec(self) -> Vec<Val> {
+        Arc::try_unwrap(self.0).map_or_else(|shared| shared.vals.clone(), |own| own.vals)
+    }
+    pub fn id(&self) -> ListId {
+        ListId(Arc::downgrade(&self.0))
+    }
+    pub fn is(&self, id: &ListId) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), id.0.as_ptr())
+    }
+    fn bytes(&self) -> usize {
+        let known = self.0.bytes.load(atomic::Ordering::Relaxed);
+        if known > 0 {
+            return known;
+        }
+        let own = std::mem::size_of::<Items>();
+        let vals = self.0.vals.iter();
+        let bytes = vals.fold(own, |sum, v| sum.saturating_add(v.bytes()));
+        self.0.bytes.store(bytes, atomic::Ordering::Relaxed);
+        bytes
+    }
+    fn hash(&self) -> u64 {
+        static HASHER: OnceLock<std::hash::RandomState> = OnceLock::new();
+        let known = self.0.hash.load(atomic::Ordering::Relaxed);
+        if known > 0 {
+            return known;
+        }
+        let mut state = HASHER.get_or_init(Default::default).build_hasher();
+        self.0.vals.iter().for_each(|v| hash_val(v, &mut state));
+        let hash = state.finish();
+        self.0.hash.store(hash, atomic::Ordering::Relaxed);
+        hash
+    }
+}
+
+impl std::ops::Deref for List {
+    type Target = Vec<Val>;
+    fn deref(&self) -> &Vec<Val> {
+        &self.0.vals
+    }
+}
+/// Copies the elements first when another value holds the list too, and is a new list to every
+/// [`ListId`].
+impl std::ops::DerefMut for List {
+    fn deref_mut(&mut self) -> &mut Vec<Val> {
+        let items = Arc::make_mut(&mut self.0);
+        (items.bytes, items.hash) = Default::default();
+        &mut items.vals
+    }
+}
+impl From<Vec<Val>> for List {
+    fn from(vals: Vec<Val>) -> Self {
+        List(Arc::new(List::items(vals)))
+    }
+}
+impl FromIterator<Val> for List {
+    fn from_iter<I: IntoIterator<Item = Val>>(vals: I) -> Self {
+        Vec::from_iter(vals).into()
+    }
+}
+impl IntoIterator for List {
+    type Item = Val;
+    type IntoIter = std::vec::IntoIter<Val>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+impl<'a> IntoIterator for &'a List {
+    type Item = &'a Val;
+    type IntoIter = std::slice::Iter<'a, Val>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.vals.iter()
+    }
+}
+impl PartialEq for List {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.vals == other.0.vals
+    }
+}
+impl std::fmt::Debug for List {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.vals.fmt(f)
+    }
 }
 
 /// A path: `rels[i]` joins `nodes[i]` and `nodes[i + 1]`.
@@ -97,9 +215,7 @@ impl Val {
         std::mem::size_of::<Val>().saturating_add(match self {
             Val::Str(s) => s.len(),
             Val::Bytes(b) => b.len(),
-            Val::List(items) => items
-                .iter()
-                .fold(0usize, |sum, v| sum.saturating_add(v.bytes())),
+            Val::List(items) => items.bytes(),
             Val::Map(map) => map.iter().fold(0usize, |sum, (k, v)| {
                 sum.saturating_add(64)
                     .saturating_add(k.len())
@@ -147,7 +263,7 @@ pub(crate) fn compare(a: &Val, b: &Val) -> Option<Ordering> {
         (Val::Rel(a), Val::Rel(b)) => Some(a.cmp(b)),
         (Val::Temporal(a), Val::Temporal(b)) => a.compare(b),
         (Val::List(a), Val::List(b)) => {
-            for (x, y) in a.iter().zip(b) {
+            for (x, y) in a.iter().zip(b.iter()) {
                 match compare(x, y)? {
                     Ordering::Equal => continue,
                     other => return Some(other),
@@ -299,7 +415,8 @@ pub(crate) fn same(a: &Val, b: &Val) -> bool {
         (Val::Null, Val::Null) => true,
         (Val::Float(x), Val::Float(y)) if x.is_nan() && y.is_nan() => true,
         (Val::List(x), Val::List(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
+            Arc::ptr_eq(&x.0, &y.0)
+                || x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q))
         }
         (Val::Map(x), Val::Map(y)) => {
             x.len() == y.len()
@@ -312,24 +429,29 @@ pub(crate) fn same(a: &Val, b: &Val) -> bool {
     }
 }
 
-fn hash_val<H: Hasher>(v: &Val, state: &mut H) {
+/// The first float past every integer.
+const TWO_63: f64 = 9223372036854775808.0;
+
+/// [`hash_val`] of the string `s`.
+pub(crate) fn hash_str<H: Hasher>(s: &str, state: &mut H) {
+    (4u8, s).hash(state);
+}
+
+/// Values that Cypher finds equal, and those [`same`] does, hash alike.
+pub(crate) fn hash_val<H: Hasher>(v: &Val, state: &mut H) {
     match v {
         Val::Null => 0u8.hash(state),
         Val::Bool(b) => (1u8, b).hash(state),
         // Integral floats hash as their integer so 1 and 1.0 group together.
         Val::Int(i) => (2u8, i).hash(state),
-        Val::Float(f) if f.fract() == 0.0 && *f >= -9.2e18 && *f <= 9.2e18 => {
+        Val::Float(f) if f.fract() == 0.0 && (-TWO_63..TWO_63).contains(f) => {
             (2u8, *f as i64).hash(state)
         }
+        Val::Float(f) if f.is_nan() => 3u8.hash(state),
         Val::Float(f) => (3u8, f.to_bits()).hash(state),
-        Val::Str(s) => (4u8, s).hash(state),
+        Val::Str(s) => hash_str(s, state),
         Val::Bytes(b) => (11u8, b).hash(state),
-        Val::List(items) => {
-            (5u8, items.len()).hash(state);
-            for item in items {
-                hash_val(item, state);
-            }
-        }
+        Val::List(items) => (5u8, items.len(), items.hash()).hash(state),
         Val::Map(map) => {
             (6u8, map.len()).hash(state);
             for (k, item) in map {

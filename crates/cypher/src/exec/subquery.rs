@@ -837,6 +837,6 @@ pub(super) fn value(ctx: &Context<'_, '_>, id: usize, row: &[Val]) -> Result<Val
     Ok(match kind {
         SubqueryKind::Exists => Val::Bool(count > 0),
         SubqueryKind::Count => Val::Int(count),
-        SubqueryKind::Collect => Val::List(values),
+        SubqueryKind::Collect => Val::List(values.into()),
     })
 }

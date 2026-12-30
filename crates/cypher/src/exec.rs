@@ -284,7 +284,7 @@ type Binding = val::Val;
 /// One result row of a procedure: a value for each `YIELD` item, in order.
 type Bindings = Vec<Binding>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Relationship {
+pub(crate) struct Relationship {
     source: NodeId,
     edge_type: brainwire_core::ids::EdgeTypeId,
     target: NodeId,

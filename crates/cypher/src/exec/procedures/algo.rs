@@ -756,7 +756,10 @@ fn bfs(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
         }
         reached += 1;
     }
-    Ok(vec![bind(vec![Val::List(nodes), Val::List(edges)])?])
+    Ok(vec![bind(vec![
+        Val::List(nodes.into()),
+        Val::List(edges.into()),
+    ])?])
 }
 
 struct Partial {
@@ -1114,7 +1117,7 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     trees
         .into_iter()
         .filter(|(_, nodes)| !nodes.is_empty())
-        .map(|(edges, nodes)| bind(vec![Val::List(edges), Val::List(nodes)]))
+        .map(|(edges, nodes)| bind(vec![Val::List(edges.into()), Val::List(nodes.into())]))
         .collect()
 }
 
@@ -1266,8 +1269,8 @@ fn max_flow(
     let nodes = nodes.into_iter().map(|v| Val::Node(net.ids[v])).collect();
     Ok(vec![bind(vec![
         Val::List(nodes),
-        Val::List(edges),
-        Val::List(flows),
+        Val::List(edges.into()),
+        Val::List(flows.into()),
         num(total),
     ])?])
 }

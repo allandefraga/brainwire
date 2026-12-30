@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`x IN list` is as fast on a long list as on a short one** when the list is a parameter, or came from
+  `collect()` or a `WITH`: it is looked up, not read from the start for every row, and rows share the
+  list instead of copying it.
 - **Graph algorithms need far less memory.** `algo.*` keep 4 to 12 bytes per relationship instead of 150 or more, and
   `graph.*` 8, with the same results, so graphs of tens of millions of relationships fit in a small
   server. `graph.*` accept up to 10 million nodes and 1 billion relationships when asked. New and
