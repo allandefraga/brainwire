@@ -320,8 +320,17 @@ reported as not comparable, and so is a query that reaches `server.query_timeout
 `memory.query`. Give `ORDER BY` a unique last key: with a tie, another order counts as a
 difference. The copies are made in the data directory as `.acl-verify-<graph>`, need room for what is
 deleted, and are removed at the end; those of a run that was killed go at the next run. Virtual
-and hybrid graphs are refused, and so is a login with `visibility_delegate`: copy the visibility
-of one caller into a login of a policy file made for the test.
+and hybrid graphs are refused.
+
+A login with `visibility_delegate` reads as whoever its application asks for. Test one of those
+people by giving the visibility the application would send, the value of `brainwire_visibility`,
+as a JSON file:
+
+```sh
+brainwire acl verify tickets --as app --visibility alice.json --queries questions.cypher
+```
+
+What this does not test is whether the application sends the right visibility for that person.
 
 ## Hiding a property by the table that wrote it
 

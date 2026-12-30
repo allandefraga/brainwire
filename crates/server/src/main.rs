@@ -451,6 +451,10 @@ enum AclCommands {
         /// The login to test: the `id` of a principal in the policy file.
         #[arg(long = "as", value_name = "LOGIN")]
         login: String,
+        /// For a login with visibility_delegate: a JSON file with the visibility of one caller,
+        /// as the application sends it in brainwire_visibility.
+        #[arg(long, value_name = "FILE")]
+        visibility: Option<PathBuf>,
         /// Cypher queries that only read, separated by `;`. Without it, some made from the schema.
         #[arg(long, value_name = "FILE")]
         queries: Option<PathBuf>,
@@ -899,11 +903,19 @@ fn main() {
                 AclCommands::Verify {
                     name,
                     login,
+                    visibility,
                     queries,
                     json,
                     config,
                 },
-        } => match acl_verify::run(&name, &login, queries.as_deref(), json, config.as_deref()) {
+        } => match acl_verify::run(
+            &name,
+            &login,
+            visibility.as_deref(),
+            queries.as_deref(),
+            json,
+            config.as_deref(),
+        ) {
             Ok(0) => Ok(()),
             Ok(code) => std::process::exit(code),
             Err(message) => Err(message),

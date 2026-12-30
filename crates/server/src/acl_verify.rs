@@ -44,12 +44,13 @@ pub(crate) const NOTHING_TESTED: i32 = 4;
 pub fn run(
     name: &str,
     login: &str,
+    visibility: Option<&Path>,
     queries: Option<&Path>,
     json: bool,
     config: Option<&Path>,
 ) -> Result<i32, String> {
     let config = crate::config::load_here(config, None)?.config;
-    let report = verify(&config, name, login, queries, None)?;
+    let report = verify(&config, name, login, visibility, queries, None)?;
     let text = if json {
         format!("{:#}\n", report.json())
     } else {
@@ -68,6 +69,7 @@ fn verify(
     config: &Config,
     name: &str,
     login: &str,
+    visibility: Option<&Path>,
     queries: Option<&Path>,
     instead: Option<ReadVisibility>,
 ) -> Result<Report, String> {
@@ -83,7 +85,7 @@ fn verify(
              because it cannot take rows away from a live table"
         ));
     }
-    let (policy, judge) = reader(config, name, login)?;
+    let (policy, judge) = reader(config, name, login, visibility)?;
     let policy = instead.unwrap_or(policy);
     let asked = queries.map(read_questions).transpose()?;
 
@@ -154,8 +156,14 @@ fn verify(
     })
 }
 
-/// The policy of `login` as the server resolves it, and the same one for [`Judge`].
-fn reader(config: &Config, graph: &str, login: &str) -> Result<(ReadVisibility, Judge), String> {
+/// The policy of `login` as the server resolves it, and the same one for [`Judge`]. For a
+/// `visibility_delegate` it is the one in the file `visibility`, as a transaction would send it.
+fn reader(
+    config: &Config,
+    graph: &str,
+    login: &str,
+    visibility: Option<&Path>,
+) -> Result<(ReadVisibility, Judge), String> {
     let path = config.server.auth_file.as_deref();
     let path = path.ok_or("server.auth_file is not set: there is no login to test")?;
     let file = crate::credentials::read_file(path, "authentication policy")?;
@@ -165,25 +173,49 @@ fn reader(config: &Config, graph: &str, login: &str) -> Result<(ReadVisibility, 
         .principal(login)
         .filter(|principal| principal.access(graph).is_some())
         .ok_or_else(|| format!("the policy file has no login {login:?} that reads {graph:?}"))?;
-    if principal.visibility_delegate {
-        return Err(format!(
-            "{login:?} sends the visibility of its caller with each transaction, so the policy \
-             file does not say what it reads. Copy that visibility into the node_visibility of a \
-             login of its own, in a policy file for this test"
-        ));
-    }
+    let sent = match (principal.visibility_delegate, visibility) {
+        (true, Some(path)) => Some(sent_visibility(path)?),
+        (true, None) => {
+            return Err(format!(
+                "{login:?} sends the visibility of its caller with each transaction, so the \
+                 policy file does not say what it reads: give one caller's with --visibility"
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(format!(
+                "{login:?} may not send a visibility: it reads under its own, so --visibility \
+                 would test what the server refuses"
+            ))
+        }
+        (false, None) => None,
+    };
     let unrestricted = || format!("{login:?} reads everything: there is nothing to test");
-    let policy = principal.node_visibility.ok_or_else(unrestricted)?;
-    let raw = raw["principals"]
-        .as_array()
-        .and_then(|all| all.iter().find(|p| p["id"] == login))
-        .map(|p| p["node_visibility"].clone())
-        .ok_or("invalid authentication policy file")?;
+    let (policy, raw) = match sent {
+        Some(sent) => sent,
+        None => (
+            principal.node_visibility.ok_or_else(unrestricted)?,
+            raw["principals"]
+                .as_array()
+                .and_then(|all| all.iter().find(|p| p["id"] == login))
+                .map(|p| p["node_visibility"].clone())
+                .ok_or("invalid authentication policy file")?,
+        ),
+    };
     let judge = Judge::new(raw)?;
     if judge.reads_everything() {
         return Err(unrestricted());
     }
     Ok((policy, judge))
+}
+
+/// What a delegate would send as `tx_metadata.brainwire_visibility`, checked as the server does.
+fn sent_visibility(path: &Path) -> Result<(ReadVisibility, serde_json::Value), String> {
+    let error = |e: &dyn std::fmt::Display| format!("visibility {}: {e}", path.display());
+    let text = std::fs::read(path).map_err(|e| error(&e))?;
+    let policy: ReadVisibility = serde_json::from_slice(&text).map_err(|e| error(&e))?;
+    policy.validate().map_err(|e| error(&e))?;
+    let raw = serde_json::from_slice(&text).map_err(|e| error(&e))?;
+    Ok((policy, raw))
 }
 
 /// The directory of the copies, gone when this is dropped.

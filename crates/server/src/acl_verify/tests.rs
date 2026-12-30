@@ -68,7 +68,7 @@ impl Fixture {
             std::fs::write(&path, text).unwrap();
             path
         });
-        let report = verify(&self.config, "g", "reader", file.as_deref(), instead);
+        let report = verify(&self.config, "g", "reader", None, file.as_deref(), instead);
         let left = std::fs::read_dir(&self.config.server.data_dir).unwrap();
         let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, ["g"], "the work directory is still there");
@@ -381,6 +381,44 @@ fn an_engine_that_shows_too_much_or_too_little_is_noticed() {
 }
 
 #[test]
+fn a_caller_of_a_delegate_is_tested_as_a_login_with_that_policy() {
+    let fixture = small();
+    let ana = json!({"principals": ["ana"]});
+    let own = fixture.verify(&ana, None).unwrap();
+    let file = json!({"principals": [{"id": "app", "token_sha256": "b".repeat(64),
+        "graphs": {"g": "read"}, "instance_admin": false, "visibility_delegate": true}]});
+    std::fs::write(fixture.dir.path().join("policy.json"), file.to_string()).unwrap();
+    let path = fixture.dir.path().join("caller.json");
+    let ask = |visibility: &str, instead| {
+        std::fs::write(&path, visibility).unwrap();
+        verify(&fixture.config, "g", "app", Some(&path), None, instead)
+    };
+    let sent = ask(&ana.to_string(), None).unwrap();
+    assert_eq!(
+        (sent.code(), sent.policy, sent.nodes),
+        (0, own.policy, own.nodes)
+    );
+    // An engine that shows this caller too much.
+    let all = serde_json::from_value(json!({"allow_all": true, "principals": ["ana"]})).unwrap();
+    assert_eq!(ask(&ana.to_string(), Some(all)).unwrap().code(), DIFFERENT);
+    // What the server refuses in a transaction, and what hides nothing.
+    for (visibility, message) in [
+        (r#"{"a_new_field": 1}"#, "a_new_field"),
+        (r#"{"principals": ["ana"], "principals": []}"#, "duplicate"),
+        (r#"{"principals": [""]}"#, "visibility"),
+        (r#"{"allow_all": true}"#, "reads everything"),
+        ("", "visibility"),
+    ] {
+        let error = ask(visibility, None).err().unwrap();
+        assert!(error.contains(message), "{visibility}: {error}");
+    }
+    // A login with a policy of its own may not send one.
+    fixture.policy(&ana);
+    let error = verify(&fixture.config, "g", "reader", Some(&path), None, None);
+    assert!(error.err().unwrap().contains("may not send"));
+}
+
+#[test]
 fn the_graph_is_not_changed() {
     let mut rng = Rng(7);
     let fixture = Fixture::new(|db| random_graph(db, &mut rng, 20));
@@ -463,7 +501,7 @@ fn refusals_say_why_and_leave_nothing_behind() {
     assert!(error(&json!({"allow_all": true}), None).contains("reads everything"));
     // Not in the policy file, or no policy of its own.
     fixture.policy(&ana);
-    let of = |login| reader(&fixture.config, "g", login).err().unwrap();
+    let of = |login| reader(&fixture.config, "g", login, None).err().unwrap();
     assert!(of("somebody").contains("no login"));
     let file = json!({"principals": [{"id": "all", "token_sha256": "a".repeat(64),
         "graphs": {"g": "read"}, "instance_admin": false, "legacy_unrestricted": true},
@@ -475,7 +513,7 @@ fn refusals_say_why_and_leave_nothing_behind() {
     let hybrid = brainwire_virtual::hybrid::definitions_dir(&fixture.config.server.data_dir);
     std::fs::create_dir_all(&hybrid).unwrap();
     std::fs::write(hybrid.join("g.json"), "{}").unwrap();
-    let error = verify(&fixture.config, "g", "reader", None, None)
+    let error = verify(&fixture.config, "g", "reader", None, None, None)
         .err()
         .unwrap();
     assert!(error.contains("hybrid"), "{error}");
