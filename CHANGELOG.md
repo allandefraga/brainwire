@@ -5,7 +5,7 @@
 - **`x IN list` is as fast on a long list as on a short one** when the list is a parameter, or came from
   `collect()` or a `WITH`: it is looked up, not read from the start for every row, and rows share the
   list instead of copying it.
-- **The order of the patterns in a `MATCH` no longer matters for speed**: the engine starts from what is found
+- **The order you write the patterns of a `MATCH` in matters much less for speed**: the engine starts from what is found
   by key or index and joins the rest to it, and picks the end of a pattern with less to read. Rows
   without `ORDER BY` may come in another order. See
   [How queries are planned](docs/local-cypher.md#how-queries-are-planned).
