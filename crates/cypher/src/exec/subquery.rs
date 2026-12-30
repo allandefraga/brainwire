@@ -479,10 +479,19 @@ fn run_part(
             unreachable!("a subquery only reads")
         };
         let before = ctx.budget.working() as i64;
-        let acc = accumulate(ctx, &ops[start..end], projection, &mut || {
-            next_row(ctx, &mut input, start > 0 && sub.keeps, &import)
-        })?;
-        input = acc.finish(ctx)?;
+        let again = start > 0 && sub.keeps;
+        let segment = &ops[start..end];
+        let shared = match again {
+            true => None,
+            false => super::parallel::project(ctx, segment, projection, input.held())?,
+        };
+        input = match shared {
+            Some(rows) => rows,
+            None => accumulate(ctx, segment, projection, &mut || {
+                next_row(ctx, &mut input, again, &import)
+            })?
+            .finish(ctx)?,
+        };
         *held += ctx.budget.working() as i64 - before;
         start = end + 1;
     }

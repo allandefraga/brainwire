@@ -1053,7 +1053,9 @@ impl<'db> QueryTransaction<'db> {
                 }
                 return Ok((LazyRun::Streamed, false));
             }
-            if let Some(scan) = parallel::streaming_scan(&env.ctx(txn), &part.ops)? {
+            if let Some(scan) =
+                parallel::streaming_scan(&env.ctx(txn), &part.ops, parallel::MIN_NODES)?
+            {
                 if fields(&part.columns) {
                     parallel::stream_leased(&env.ctx(txn), part, scan, &cancellation, rows)?;
                 }

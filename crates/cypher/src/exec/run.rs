@@ -1061,7 +1061,7 @@ impl Rows {
         matches!(self, Self::Sorted(_))
     }
     /// The rows in memory; none for a result on disk.
-    fn held(&self) -> &[Row] {
+    pub(super) fn held(&self) -> &[Row] {
         match self {
             Self::Held(rows) => rows.as_slice(),
             Self::Sorted(_) => &[],
@@ -2287,6 +2287,38 @@ pub(super) fn run_match(
     Ok(())
 }
 
+/// The steps `range` of a `MATCH` that is not optional, for a row the steps before went through.
+pub(super) fn match_to(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    range: std::ops::Range<usize>,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if range.start == 0 {
+        for test in &plan.pre {
+            if !predicate(test, &row, ctx)? {
+                return Ok(());
+            }
+        }
+        if match_hidden(ctx, &plan.steps)? {
+            return Ok(());
+        }
+    }
+    steps(ctx, &plan.steps[range], row, emit)
+}
+
+/// The rest of such a `MATCH`.
+pub(super) fn match_from(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    from: usize,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    steps(ctx, &plan.steps[from..], row, emit)
+}
+
 fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool, ExecError> {
     for test in &step.filters {
         if !predicate(test, row, ctx)? {
@@ -2296,7 +2328,12 @@ fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool,
     Ok(true)
 }
 
-fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) -> Result<(), Flow> {
+pub(super) fn steps(
+    ctx: &Context<'_, '_>,
+    list: &[Step],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
     let Some((step, rest)) = list.split_first() else {
         return emit(row);
     };

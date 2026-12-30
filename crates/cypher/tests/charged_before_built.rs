@@ -160,7 +160,8 @@ fn a_long_pattern_is_refused_before_it_fills_the_memory() {
             timeout: None,
         };
         let query = format!(
-            "MATCH (:Z {{entity_id: '0'}}){} RETURN count(*)",
+            // Rows that are not gathered into groups: those may be made a hop at a time.
+            "MATCH (:Z {{entity_id: '0'}}){} RETURN 1",
             "-[:N]->()".repeat(hops)
         );
         let mut tx = QueryTransaction::begin_with_limits(&db, limits).unwrap();

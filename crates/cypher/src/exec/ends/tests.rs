@@ -1,5 +1,6 @@
 //! Answers from the relationships kept in memory are those of the store.
 use super::super::order::tests::{begin, graph, query, rows, Rng};
+use super::super::parallel::tests as parallel;
 use std::cell::Cell;
 
 thread_local! {
@@ -36,6 +37,8 @@ fn pairs(rng: &mut Rng) -> String {
 fn known_ends_are_joined_alike_from_memory_and_from_the_store() {
     let mut rng = Rng(11);
     let mut found = 0;
+    // Another thread does not know what is off.
+    parallel::OFF.set(true);
     ANSWERED.set(0);
     for case in 0..30 {
         let (_dir, db) = graph(&mut rng, case % 3 != 0);
@@ -84,6 +87,7 @@ fn a_change_is_seen_at_once() {
 #[test]
 fn one_node_asked_for_many_ends_is_read_once() {
     let (_dir, db) = graph(&mut Rng(5), true);
+    parallel::OFF.set(true);
     ANSWERED.set(0);
     let query = "MATCH (b:B) MATCH (a:A) WHERE (a)-[:R]->(b) RETURN count(*)";
     rows(&mut begin(&db, None), query).unwrap();
