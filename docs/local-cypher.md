@@ -623,8 +623,8 @@ node named by its key comes first and a pattern joined to it before another scan
 
 Unless a node is found by its key, a reader without restrictions also gets a choice by size: the
 stored counts of nodes per label and relationships per type tell how much each start would
-read, and another one is taken when it is clearly cheaper and the query is not a small one. The plan of a restricted
-reader does not use them, since they count what is hidden from it.
+read. Another start is taken when it is clearly cheaper and the query is not a small one. The
+plan of a restricted reader does not use the counts, since they include what is hidden from it.
 
 `WHERE` conjuncts run right after the step that binds their variables; one that holds
 a pattern waits for the hops that only join two known nodes.
