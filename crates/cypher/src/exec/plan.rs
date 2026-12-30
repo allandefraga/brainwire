@@ -156,6 +156,8 @@ pub(super) struct MatchPlan {
     pub steps: Vec<Step>,
     /// Slots this clause binds; OPTIONAL MATCH sets them to null on no match.
     pub binds: Vec<usize>,
+    /// The rows that share an end may share the walk from it.
+    pub meeting: Option<super::meet::Meeting>,
 }
 
 pub(super) struct Step {
@@ -2196,12 +2198,30 @@ impl Planner<'_, '_, '_> {
         for step in &mut steps {
             self.index_first(step);
         }
+        let meeting = self.meeting(&steps, &before);
         Ok(MatchPlan {
             optional,
             pre,
             steps,
             binds,
+            meeting,
         })
+    }
+
+    fn meeting(&self, steps: &[Step], before: &Scope) -> Option<super::meet::Meeting> {
+        if self.as_written() {
+            return None;
+        }
+        let bound: BTreeSet<usize> = before.keys().filter_map(|v| self.vars.slot(v)).collect();
+        // Another answer each time, or one that takes a search of its own.
+        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"));
+        let reads = |e: &Expr| {
+            let mut names = BTreeSet::new();
+            free_vars(e, &mut names);
+            let slots = names.iter().filter_map(|name| self.vars.slot(name));
+            (!e.reads_graph() && !e.any(&fickle)).then(|| slots.collect())
+        };
+        super::meet::Meeting::of(steps, &|slot| bound.contains(&slot), &reads)
     }
 
     #[allow(clippy::too_many_arguments)]

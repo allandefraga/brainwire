@@ -19,6 +19,7 @@ pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMem
 pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
+mod meet;
 mod order;
 mod parallel;
 mod pattern;
@@ -365,6 +366,8 @@ struct NodeCache(
     procedures::KeptNet,
     /// The relationships of the nodes that keep being asked for theirs with a known end.
     ends::Ends,
+    /// What the walks of a `MATCH` with both ends known came to, for the rows that share one.
+    meet::Meetings,
 );
 
 impl NodeCache {
@@ -376,6 +379,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

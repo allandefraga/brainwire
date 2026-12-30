@@ -351,6 +351,7 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     env.cache.6.take();
     env.cache.7.clear(env.budget);
     env.cache.8.clear();
+    env.cache.9.clear();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -2265,14 +2266,14 @@ pub(super) fn run_match(
     }
     if !plan.optional {
         return if pre && !match_hidden(ctx, &plan.steps)? {
-            steps(ctx, &plan.steps, row, emit)
+            match_steps(ctx, plan, row, emit)
         } else {
             Ok(())
         };
     }
     let mut found = false;
     if pre {
-        steps(ctx, &plan.steps, row.clone(), &mut |row| {
+        match_steps(ctx, plan, row.clone(), &mut |row| {
             found = true;
             emit(row)
         })?;
@@ -2285,6 +2286,19 @@ pub(super) fn run_match(
         emit(row)?;
     }
     Ok(())
+}
+
+/// Every step of a `MATCH`, for one row.
+fn match_steps(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    match super::meet::run(ctx, plan, row, emit)? {
+        Some(row) => steps(ctx, &plan.steps, row, emit),
+        None => Ok(()),
+    }
 }
 
 /// The steps `range` of a `MATCH` that is not optional, for a row the steps before went through.
@@ -2319,7 +2333,11 @@ pub(super) fn match_from(
     steps(ctx, &plan.steps[from..], row, emit)
 }
 
-fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool, ExecError> {
+pub(super) fn filters_pass(
+    ctx: &Context<'_, '_>,
+    step: &Step,
+    row: &[Val],
+) -> Result<bool, ExecError> {
     for test in &step.filters {
         if !predicate(test, row, ctx)? {
             return Ok(false);
@@ -3574,7 +3592,7 @@ fn hop_ok(
 /// Try one adjacency entry of `from`; binds the relationship and target.
 /// `value` is the stored row of the target when the caller has it.
 #[allow(clippy::too_many_arguments)]
-fn try_edge(
+pub(super) fn try_edge(
     ctx: &Context<'_, '_>,
     expand: &Expand,
     row: &[Val],
