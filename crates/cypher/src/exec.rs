@@ -7,6 +7,9 @@
 //! Writes, grouped aggregates and CALL remain eager. A read returning graph entities
 //! can keep them as handles and materialize them per page (`QueryTransaction::fetch`).
 //! Conservative guards and an optional shared pool are not process RSS caps.
+// A list keeps its size and its hash, which say nothing of what it equals.
+#![allow(clippy::mutable_key_type)]
+
 mod budget;
 mod eval;
 mod fair;

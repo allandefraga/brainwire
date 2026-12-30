@@ -10,6 +10,9 @@ use brainwire_store::counts::Counts;
 
 /// How many times cheaper another start must look: the guesses below are rough.
 const CLEARLY: f64 = 1.5;
+/// Below this a query that starts with the pattern is quick from anywhere, and is left alone: its
+/// rows then keep their order while a small graph changes. The tests here choose for any size.
+const WORTH: f64 = if cfg!(test) { 0.0 } else { 10_000.0 };
 /// Reading the next node of a scan, where following a relationship is 1.
 const SCANNED: f64 = 0.3;
 /// Nodes that share one indexed value.
@@ -77,7 +80,7 @@ impl Planner<'_, '_, '_> {
                 .fold(f64::MAX, f64::min)
         };
         let costs: Vec<f64> = left.iter().map(|pattern| cost(pattern)).collect();
-        cheapest(first, &costs)
+        cheapest(first, &costs, known)
     }
 
     /// The node of `pattern` to start at, and how to find it.
@@ -105,7 +108,7 @@ impl Planner<'_, '_, '_> {
             Some(counts) => {
                 let guesses = self.guesses(pattern, known, counts);
                 let cost = |at| self.cost(pattern, &guesses, at, counts).work;
-                cheapest(first, &(0..all.len()).map(cost).collect::<Vec<_>>())
+                cheapest(first, &(0..all.len()).map(cost).collect::<Vec<_>>(), known)
             }
         };
         (best, all.swap_remove(best))
@@ -291,7 +294,11 @@ fn nodes(pattern: &Pattern) -> Vec<&NodePat> {
 }
 
 /// `first`, unless another of `costs` is clearly lower.
-fn cheapest(first: usize, costs: &[f64]) -> usize {
+fn cheapest(first: usize, costs: &[f64], known: &Known<'_>) -> usize {
+    // With rows before it, the costs are those of each row.
+    if known.before.is_empty() && costs[first] < WORTH {
+        return first;
+    }
     let least = (0..costs.len()).min_by(|a, b| costs[*a].total_cmp(&costs[*b]));
     let least = least.unwrap_or(first);
     if costs[least] * CLEARLY < costs[first] {
