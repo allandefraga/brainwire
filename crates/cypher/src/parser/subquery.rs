@@ -209,15 +209,11 @@ impl Parser<'_> {
     ) -> Result<ParsedExpr, ParseError> {
         self.nested_expr(start, SubqueryKind::Collect, |p| {
             p.expect(Tok::LBracket, "'['")?;
-            let pattern = p.parse_pattern()?;
+            let (pattern, alts) = p.with_alternatives(Self::parse_pattern)?;
             if pattern.hops.is_empty() {
                 return Err(p.error_at(start, "a pattern comprehension needs a relationship"));
             }
-            let where_ = if p.eat_keyword("WHERE") {
-                Some(p.parse_expr()?)
-            } else {
-                None
-            };
+            let where_ = p.parse_labelled_where(alts)?;
             p.expect(Tok::Pipe, "'|'")?;
             let value = p.parse_expr()?;
             if value.has_aggregate() {

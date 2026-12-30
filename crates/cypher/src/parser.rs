@@ -252,6 +252,9 @@ fn check_length(query: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Label alternatives, as `(variable, labels)`.
+type Alternatives = Vec<(String, Vec<String>)>;
+
 struct Parser<'a> {
     room: Room<'a>,
     src: &'a str,
@@ -260,9 +263,9 @@ struct Parser<'a> {
     /// Bracket-only nesting depth (parens/list/map/function args), capped at
     /// `MAX_NESTING`. Bounds the parser's own recursion.
     depth: usize,
-    /// Inside a MATCH pattern: label alternatives `(n:A|B)` met so far, as `(variable, labels)`.
-    /// `None` elsewhere, where they are refused.
-    alts: Option<Vec<(String, Vec<String>)>>,
+    /// Inside the patterns of a MATCH or a pattern comprehension: label alternatives `(n:A|B)`
+    /// met so far. `None` elsewhere, where they are refused.
+    alts: Option<Alternatives>,
     /// Subqueries open at the cursor.
     subqueries: usize,
     /// Depth of the deepest expression a clause or a pattern held so far: what a subquery
@@ -563,11 +566,29 @@ impl<'a> Parser<'a> {
 
     /// `pattern [, pattern] [WHERE expr]`.
     fn parse_match_body(&mut self, optional: bool) -> Result<Clause, ParseError> {
+        let (patterns, alts) = self.with_alternatives(Self::parse_patterns)?;
+        let where_ = self.parse_labelled_where(alts)?;
+        Ok(Clause::Match {
+            optional,
+            patterns,
+            where_,
+        })
+    }
+
+    /// What `patterns` parses, and the label alternatives it met.
+    fn with_alternatives<T>(
+        &mut self,
+        patterns: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<(T, Alternatives), ParseError> {
         // A subquery inside a property map has alternatives of its own.
         let outer = self.alts.replace(vec![]);
-        let patterns = self.parse_patterns();
+        let patterns = patterns(self);
         let alts = std::mem::replace(&mut self.alts, outer).unwrap_or_default();
-        let patterns = patterns?;
+        Ok((patterns?, alts))
+    }
+
+    /// `[WHERE expr]` after the patterns that `alts` are of.
+    fn parse_labelled_where(&mut self, alts: Alternatives) -> Result<Option<Expr>, ParseError> {
         let where_ = if self.eat_keyword("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -585,12 +606,7 @@ impl<'a> Parser<'a> {
             conjuncts.extend(join(labels, Expr::Or));
         }
         conjuncts.extend(where_);
-        let where_ = join(conjuncts, Expr::And);
-        Ok(Clause::Match {
-            optional,
-            patterns,
-            where_,
-        })
+        Ok(join(conjuncts, Expr::And))
     }
 
     fn parse_patterns(&mut self) -> Result<Vec<Pattern>, ParseError> {
@@ -1306,7 +1322,9 @@ impl<'a> Parser<'a> {
                 // The position names it: one name in two patterns would join them.
                 let at = p.current_span().0;
                 let Some(alts) = p.alts.as_mut() else {
-                    return Err(p.error_here("label alternatives are only supported in MATCH"));
+                    return Err(p.error_here(
+                        "label alternatives are only supported in MATCH and pattern comprehensions",
+                    ));
                 };
                 if alternatives.len() < 2 {
                     return Err(p.error_here("expected a label after '|'"));

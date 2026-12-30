@@ -888,3 +888,75 @@ fn every_subquery_judges_every_node_and_relationship() {
         }
     }
 }
+
+/// `[(a)--(b:A|B) | ...]` says what a `MATCH` with the same labels does, to every reader.
+#[test]
+fn a_pattern_comprehension_takes_label_alternatives() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let schema = r#"{"version":"1","nodes":[{"label":"A","properties":["n"]},
+        {"label":"B","properties":["n"]},{"label":"C","properties":["n"]}],"edges":[
+        {"type":"T","from":{"label":"A"},"to":{"label":"B"}},
+        {"type":"T","from":{"label":"B"},"to":{"label":"C"}},
+        {"type":"T","from":{"label":"C"},"to":{"label":"A"}}]}"#;
+    db.apply_ontology(&serde_json::from_str(schema).unwrap())
+        .unwrap();
+    for (label, next) in [("A", "B"), ("B", "C"), ("C", "A")] {
+        for i in 0..7 {
+            run(
+                &db,
+                &format!("MERGE (:{label} {{entity_id: '{label}{i}', n: {i}}})"),
+            );
+            run(
+                &db,
+                &format!("MERGE (:{next} {{entity_id: '{next}{i}', n: {i}}})"),
+            );
+        }
+    }
+    for (from, to, step) in [("A", "B", 3), ("B", "C", 2), ("C", "A", 5), ("A", "B", 1)] {
+        for i in 0..7 {
+            let j = (i * step + 1) % 7;
+            run(&db, &format!("MATCH (a:{from} {{entity_id: '{from}{i}'}}), (b:{to} {{entity_id: '{to}{j}'}}) MERGE (a)-[:T]->(b)"));
+        }
+    }
+    for label in ["A", "B", "C"] {
+        for i in 0..7 {
+            let reader = if i % 3 == 0 { "bob" } else { "ana" };
+            run(&db, &format!("CALL db.setNodeAcl({{label: '{label}', entityId: '{label}{i}', allow: ['{reader}'], deny: []}}) YIELD updated RETURN updated"));
+        }
+    }
+    let policy = ReadVisibility {
+        principals: vec!["ana".into()],
+        ..Default::default()
+    };
+    for (pattern, where_) in [
+        ("(a)--(b:A|B)", ""),
+        ("(a)-->(b:A|B)", " WHERE b.n > 2"),
+        ("(a)<--(b:C|A)", " WHERE b.n = 1 OR b.n > a.n"),
+        ("(a)-->(:A|B)-->(b:C|B)", ""),
+        ("(a)-[:T*1..2]->(b:A|C)", ""),
+        ("(a:A|B)--(b:C)", ""),
+        ("(a)--(b:A|Missing)", ""),
+    ] {
+        let list = format!("[{pattern}{where_} | b.entity_id]");
+        let query = format!(
+            "MATCH (a) WITH a, {list} AS found, {{in: [{list}]}} AS nested, \
+             COLLECT {{ MATCH {pattern}{where_} RETURN b.entity_id }} AS expected \
+             RETURN a.entity_id, list.sort(found), list.sort(nested.in[0]), list.sort(expected) ORDER BY a.entity_id"
+        );
+        let mut some = 0;
+        for reader in [None, Some(policy.clone())] {
+            let mut tx = QueryTransaction::begin(&db).unwrap();
+            if let Some(policy) = reader {
+                tx = tx.with_read_visibility(policy).unwrap();
+            }
+            let out = tx.run(&query, &BTreeMap::new());
+            for row in out.unwrap_or_else(|e| panic!("{query}: {e}")).rows {
+                assert_eq!(row[1], row[3], "{query}");
+                assert_eq!(row[2], row[3], "{query}");
+                some += usize::from(row[1] != Out::Value(Value::List(vec![])));
+            }
+        }
+        assert!(some > 0, "{query}");
+    }
+}

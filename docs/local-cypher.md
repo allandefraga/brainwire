@@ -745,7 +745,8 @@ immediate-cancellation guarantee is added.
 > computed middle (`1 < v.x + 1 < 9`) is refused; write it as two comparisons.
 
 **Label alternatives.** `MATCH (n:Person|Company)` matches a node with either
-label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
+label. Pattern comprehensions take them too: `[(p)--(x:Person|Company) | x.name]`.
+`CREATE` and `MERGE` refuse them. A node has one label.
 
 **Names.** Function names are not case sensitive. Dotted names such as
 `string.join` work. `pi()`, `e()` and `rand()` work.
