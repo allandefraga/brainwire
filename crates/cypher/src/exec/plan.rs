@@ -313,6 +313,8 @@ pub(super) struct Expand {
     pub then: Vec<(Direction, Vec<brainwire_core::ids::EdgeTypeId>)>,
     /// Set while most of the nodes offered pass, so that their next hop is taken.
     pub passes: RowHint,
+    /// The rows of its relationships are read, so they are fetched a batch at a time.
+    pub rows: RowHint,
     /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
     /// at its least distance, as for every way to it.
     pub nearest: bool,
@@ -1273,6 +1275,7 @@ impl Planner<'_, '_, '_> {
                 continue;
             };
             step.filters.extend(projection.where_.take());
+            self.onward(&mut matched.steps);
         }
     }
 
@@ -2480,6 +2483,7 @@ impl Planner<'_, '_, '_> {
                     onward: None,
                     then: vec![],
                     passes: RowHint::default(),
+                    rows: RowHint::default(),
                 }),
                 filters: vec![],
             });

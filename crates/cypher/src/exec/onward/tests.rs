@@ -60,6 +60,8 @@ fn onward(rng: &mut Rng) -> String {
     if !tests.is_empty() {
         query += &format!(" WHERE {}", tests.join(" AND "));
     }
+    // What a `WITH` asks is asked with the last step.
+    query += rng.pick(&["", "", " WITH * WHERE z.k < a.j", " WITH * WHERE a.k >= 1"]);
     let ids: Vec<_> = names.iter().map(|name| format!("id({name})")).collect();
     if query.contains("[e:") && rng.below(2) == 0 {
         return query + " RETURN type(e), id(e), " + &ids.join(", ");
@@ -99,7 +101,7 @@ fn rows_that_come_to_one_node_get_what_each_would_alone() {
     }
     let found = FOUND.get();
     assert!(
-        some > 700 && failed > 50 && found > 10_000,
+        some > 600 && failed > 50 && found > 10_000,
         "{some} {failed} {found}"
     );
 }
