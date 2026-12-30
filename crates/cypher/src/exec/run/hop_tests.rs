@@ -9,6 +9,7 @@ thread_local! {
     pub(in crate::exec) static OFF: Cell<bool> = const { Cell::new(false) };
     pub(super) static COPIED: Cell<usize> = const { Cell::new(0) };
     pub(super) static AHEAD: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PAST: Cell<usize> = const { Cell::new(0) };
     pub(super) static ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -172,5 +173,66 @@ fn relationships_read_together_are_those_read_one_by_one() {
     assert!(
         found > 800 && failed > 20 && read > 800,
         "{found} {failed} {read}"
+    );
+}
+
+#[test]
+fn a_page_leaves_out_only_what_is_past_it() {
+    let mut rng = Rng(37);
+    let (mut found, mut failed) = (0, 0);
+    parallel::OFF.set(true);
+    PAST.set(0);
+    for case in 0..40 {
+        let (_dir, db) = graph(&mut rng, case % 3 != 0);
+        for _ in 0..40 {
+            let mut query = String::from(rng.pick(&["", "MATCH (z:B) CALL { WITH z "]));
+            let inside = !query.is_empty();
+            query += rng.pick(&[
+                "MATCH (a)--(b)--(c)",
+                "MATCH (a:B)-[:P]-(b)<-[:R]-(c)",
+                "MATCH (a)-[:P]-(b)-[:S]-(c)",
+                "MATCH (a) MATCH (a)-[:R|P]-(b)--(c)",
+                "MATCH (a)--(b) OPTIONAL MATCH (b)--(c)",
+                "MATCH (a:B), (b:C), (a)--(c)--(b)",
+            ]);
+            query += rng.pick(&["", "", " WHERE c.k >= 1", " WITH * WHERE a.k < c.j"]);
+            if inside {
+                query += rng.pick(&["", " WITH * WHERE a = z"]);
+            }
+            query += rng.pick(&[
+                " RETURN c.k AS x, id(a) AS i, id(b) AS j",
+                " RETURN c.k AS x, a.k AS i, b.entity_id AS j",
+                " RETURN c.k AS x, a.j AS i, coalesce(c.j, a.k) AS j",
+                " RETURN a.k AS x, c.j AS i, b.k AS j",
+                " RETURN 6 / c.k AS x, a.j AS i, b.j AS j",
+                " RETURN c.entity_id AS x, 1 / a.j AS i, b.j AS j",
+            ]);
+            query += rng.pick(&[
+                " ORDER BY x",
+                " ORDER BY x DESC, i",
+                " ORDER BY x, j DESC, i",
+                " ORDER BY c.k",
+                " ORDER BY c.j DESC, x",
+                " ORDER BY c.j + 1",
+            ]);
+            query += rng.pick(&[" LIMIT 3", " LIMIT 1", " SKIP 2 LIMIT 4", " LIMIT 0"]);
+            if inside {
+                query += " } RETURN id(z), x, i, j";
+            }
+            for reader in [None, Some("alice")] {
+                let [plain, page] = [true, false].map(|off| {
+                    OFF.set(off);
+                    rows(&mut begin(&db, reader), &query)
+                });
+                assert_eq!(page, plain, "{reader:?}: {query}");
+                failed += usize::from(plain.is_err());
+                found += usize::from(plain.is_ok_and(|rows| !rows.is_empty()));
+            }
+        }
+    }
+    let past = PAST.get();
+    assert!(
+        found > 1000 && failed > 50 && past > 5000,
+        "{found} {failed} {past}"
     );
 }

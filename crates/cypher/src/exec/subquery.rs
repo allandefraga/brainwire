@@ -621,6 +621,7 @@ pub(super) fn in_transactions(
         where_: None,
         presorted: false,
         by_entity: false,
+        page: None,
     };
     let mut out = Accumulator::new(&everything, ctx)?;
     let mut changes = Changes::default();

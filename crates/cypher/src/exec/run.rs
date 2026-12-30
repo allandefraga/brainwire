@@ -354,6 +354,7 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     env.cache.8.clear();
     env.cache.9.clear();
     env.cache.10.clear();
+    env.cache.12.take();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -856,6 +857,7 @@ struct Sorter {
     /// Bytes retained for `rows`.
     bytes: usize,
     runs: Vec<spill::Run>,
+    page: Option<std::sync::Arc<Page>>,
 }
 
 impl Sorter {
@@ -879,6 +881,13 @@ impl Sorter {
             self.bytes -= bytes;
         }
         self.full = self.unordered && self.keep > 0 && self.rows.len() == self.keep;
+        if let (true, Some(page), Some(cache)) = (self.full, &self.page, ctx.cache) {
+            // A long text is not worth keeping twice.
+            let last = &self.rows[self.keep - 1].0[0];
+            if last.bytes() <= 256 {
+                *cache.12.borrow_mut() = Some((page.clone(), last.clone()));
+            }
+        }
     }
 
     fn push(&mut self, ctx: &Context<'_, '_>, row: Placed) -> Result<(), ExecError> {
@@ -1132,6 +1141,13 @@ impl<'p> Accumulator<'p> {
                 .filter(|&item| slots.contains(&Some(plan.items[item].1)))
                 .collect()
         });
+        // Another page starts: what was left out for the last one may be on this.
+        if let Some(cache) = ctx.cache.filter(|_| plan.page.is_some()) {
+            if cache.12.take().is_some() {
+                cache.9.clear();
+                cache.10.clear();
+            }
+        }
         Ok(Self {
             plan,
             skip,
@@ -1141,6 +1157,7 @@ impl<'p> Accumulator<'p> {
                 keep: skip.saturating_add(limit),
                 descending: plan.order.iter().map(|(_, d)| *d).collect(),
                 unordered: !plan.order.is_empty() && !plan.presorted,
+                page: plan.page.clone().filter(|_| early),
                 ..Sorter::default()
             },
             distinct: HashSet::new(),
@@ -1416,9 +1433,13 @@ impl<'p> Accumulator<'p> {
         };
         let items = &self.plan.items;
         let rest = |item: &usize| !first.contains(item);
+        let element = |name: &str| {
+            let at = ctx.vars.slot(name);
+            at.is_some_and(|at| matches!(row[at], Val::Null | Val::Node(_) | Val::Rel(_)))
+        };
         if !(0..items.len())
             .filter(rest)
-            .all(|item| cannot_fail(&items[item].0, row, ctx))
+            .all(|item| cannot_fail(&items[item].0, &element))
         {
             return Ok(false);
         }
@@ -2201,17 +2222,14 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     Ok(false)
 }
 
-/// Whether evaluating `e` on `row` cannot fail in a transaction that wrote nothing.
-fn cannot_fail(e: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> bool {
+/// Whether evaluating `e` cannot fail in a transaction that wrote nothing. `element` tells the
+/// variables that are null, a node or a relationship.
+pub(super) fn cannot_fail(e: &Expr, element: &dyn Fn(&str) -> bool) -> bool {
     match e {
         Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
-        Expr::Prop(base, _) => {
-            matches!(base.as_ref(), Expr::Var(v) if ctx.vars.slot(v).is_some_and(|slot| {
-                matches!(row[slot], Val::Null | Val::Node(_) | Val::Rel(_))
-            }))
-        }
+        Expr::Prop(base, _) => matches!(base.as_ref(), Expr::Var(v) if element(v)),
         Expr::Call { name, args, .. } => {
-            name == "coalesce" && args.iter().all(|e| cannot_fail(e, row, ctx))
+            name == "coalesce" && args.iter().all(|e| cannot_fail(e, element))
         }
         _ => false,
     }
@@ -3615,6 +3633,34 @@ fn hop_ok(
     )
 }
 
+/// Whether the node just bound is past the page that its rows are put on.
+fn past_page(ctx: &Context<'_, '_>, page: &Page, row: &[Val]) -> Result<bool, ExecError> {
+    let Some(cache) = ctx.cache else {
+        return Ok(false);
+    };
+    let last = cache.12.borrow();
+    let Some((of, last)) = last.as_ref() else {
+        return Ok(false);
+    };
+    if !std::ptr::eq(&**of, page) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return Ok(false);
+    }
+    let _scope = ctx.budget.scope();
+    let key = eval(&page.key, row, ctx)?;
+    let by = super::val::sort_cmp(last, &key);
+    let past = match page.descending {
+        true => by.is_gt(),
+        false => by.is_lt(),
+    };
+    #[cfg(test)]
+    hop_tests::PAST.set(hop_tests::PAST.get() + usize::from(past));
+    Ok(past)
+}
+
 /// Try one adjacency entry of `from`: binds the relationship and target in a copy of `row` that
 /// passes `filters`. An error may leave them in `row`.
 /// `value` is the stored row of the target when the caller has it.
@@ -3648,7 +3694,11 @@ pub(super) fn try_edge(
         };
         let slots = [(expand.rel, Val::Rel(rel)), (expand.to.slot, end)];
         let before = slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
-        let copy = match filters_pass(ctx, filters, row)? {
+        let mut passes = filters_pass(ctx, filters, row)?;
+        if let (true, Some(page)) = (passes, &expand.page) {
+            passes = !past_page(ctx, page, row)?;
+        }
+        let copy = match passes {
             // Each hop of a pattern keeps its row until the hops after it are done, so a long
             // pattern holds hops times slots: the caller's scope gives it back.
             true => ctx.budget.row(row).map(|()| Some(row.to_vec()))?,
@@ -4626,6 +4676,7 @@ mod merge_budget_tests {
             where_: None,
             presorted: false,
             by_entity: false,
+            page: None,
         }
     }
 

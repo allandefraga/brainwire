@@ -373,6 +373,8 @@ struct NodeCache(
     onward::Onwards,
     /// The room taken for relationship rows read together.
     run::EdgeRows,
+    /// The value to beat in the first ORDER BY column, while a page is full.
+    std::cell::RefCell<Option<(std::sync::Arc<plan::Page>, val::Val)>>,
 );
 
 impl NodeCache {
@@ -384,6 +386,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

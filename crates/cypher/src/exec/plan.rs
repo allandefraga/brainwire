@@ -177,6 +177,13 @@ pub(super) struct Step {
     pub filters: Vec<Expr>,
 }
 
+/// The first ORDER BY column of a `RETURN ... ORDER BY ... LIMIT`, when it reads the last node
+/// come to alone and nothing the page needs can fail: a node past a full page goes no further.
+pub(super) struct Page {
+    pub key: Expr,
+    pub descending: bool,
+}
+
 pub(super) enum StepKind {
     Anchor(NodeStep),
     Expand(Expand),
@@ -320,6 +327,8 @@ pub(super) struct Expand {
     pub nearest: bool,
     /// What follows from the node it ends on depends on that node alone.
     pub onward: Option<super::onward::Onward>,
+    /// The page that the rows of this hop, the last of a `MATCH`, are put on.
+    pub page: Option<Arc<Page>>,
 }
 
 pub(super) struct ProjectPlan {
@@ -337,6 +346,8 @@ pub(super) struct ProjectPlan {
     /// (see [`run::label_first`]). For a restricted reader that is decided at run time: the
     /// answer depends on nodes it is not shown, and `EXPLAIN` shows the plan.
     pub by_entity: bool,
+    /// See [`Expand::page`].
+    pub page: Option<Arc<Page>>,
 }
 
 impl ProjectPlan {
@@ -1119,6 +1130,7 @@ impl Planner<'_, '_, '_> {
                             where_: after,
                             presorted: false,
                             by_entity: false,
+                            page: None,
                         })));
                     }
                 }
@@ -1216,6 +1228,7 @@ impl Planner<'_, '_, '_> {
         }
         self.filter_sooner(&mut ops);
         self.presort(&mut ops);
+        self.past_page(&mut ops);
         self.count_last_hop(&mut ops);
         self.reach_once(&mut ops);
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
@@ -1276,6 +1289,87 @@ impl Planner<'_, '_, '_> {
             };
             step.filters.extend(projection.where_.take());
             self.onward(&mut matched.steps);
+        }
+    }
+
+    /// `MATCH ... (n) RETURN ... ORDER BY n.x LIMIT 20`: see [`Page`].
+    fn past_page(&self, ops: &mut [Op]) {
+        if self.as_written() {
+            return;
+        }
+        for at in 1..ops.len() {
+            let (before, after) = ops.split_at_mut(at);
+            let (Some(Op::Match(matched)), Op::Project(projection)) =
+                (before.last_mut(), &mut after[0])
+            else {
+                continue;
+            };
+            if matched.optional
+                || projection.limit.is_none()
+                || projection.presorted
+                || projection.distinct
+                || projection.aggregate.is_some()
+                || projection.where_.is_some()
+            {
+                continue;
+            }
+            // Nodes and relationships, whatever the row has: a hop starts from a node.
+            let mut elements = BTreeSet::new();
+            for step in &matched.steps {
+                match &step.kind {
+                    StepKind::Anchor(node) => elements.extend([node.slot]),
+                    StepKind::Expand(hop) => {
+                        elements.extend([hop.from, hop.to.slot]);
+                        elements.extend(hop.length.is_none().then_some(hop.rel));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(StepKind::Expand(last)) = matched.steps.last_mut().map(|step| &mut step.kind)
+            else {
+                continue;
+            };
+            let slot = |name: &str| self.vars.slot(name);
+            let safe = |e: &Expr| {
+                super::run::cannot_fail(e, &|name| {
+                    slot(name).is_some_and(|slot| elements.contains(&slot))
+                })
+            };
+            // ORDER BY reads the columns first, and what they leave as it was.
+            let items = &projection.items;
+            let first = |e: &Expr| {
+                if let Expr::Var(name) = e {
+                    if let Some(item) = items.iter().find(|(_, at)| Some(*at) == slot(name)) {
+                        return Some(item.0.clone());
+                    }
+                }
+                let slots = self.reads(e)?;
+                let kept = |(item, at): &(Expr, usize)| {
+                    !slots.contains(at)
+                        || matches!(item, Expr::Var(name) if slot(name) == Some(*at))
+                };
+                items.iter().all(kept).then(|| e.clone())
+            };
+            let keys: Option<Vec<_>> = projection.order.iter().map(|(e, _)| first(e)).collect();
+            let Some(keys) = keys
+                .filter(|keys| keys.iter().all(safe) && items.iter().all(|(item, _)| safe(item)))
+            else {
+                continue;
+            };
+            let Some(key) = keys.into_iter().next() else {
+                continue;
+            };
+            let end = !last.to.bound && last.length.is_none();
+            if end
+                && self
+                    .reads(&key)
+                    .is_some_and(|slots| slots == [last.to.slot])
+            {
+                let descending = projection.order[0].1;
+                let page = Some(Arc::new(Page { key, descending }));
+                projection.page.clone_from(&page);
+                last.page = page;
+            }
         }
     }
 
@@ -1878,6 +1972,7 @@ impl Planner<'_, '_, '_> {
                 where_,
                 presorted: false,
                 by_entity: false,
+                page: None,
             },
             next,
             columns,
@@ -2481,6 +2576,7 @@ impl Planner<'_, '_, '_> {
                     counted: false,
                     nearest: false,
                     onward: None,
+                    page: None,
                     then: vec![],
                     passes: RowHint::default(),
                     rows: RowHint::default(),
