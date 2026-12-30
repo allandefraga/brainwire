@@ -613,7 +613,7 @@ fn worker_error() -> EngineError {
 }
 
 fn worker(
-    receiver: mpsc::Receiver<Command>,
+    mut receiver: mpsc::Receiver<Command>,
     databases: Arc<Databases>,
     default_database: String,
     mut access: AccessContext,
@@ -1063,16 +1063,15 @@ fn worker(
                                     }
                                     drop(own);
                                     ran_query = true;
-                                    let (back, lazy) = lazy_run(
-                                        transaction,
-                                        &receiver,
+                                    let lazy = lazy_run(
+                                        &mut transaction,
+                                        &mut receiver,
                                         deadline,
                                         &admission.gone,
                                         (&query, &params, query_access),
                                         name,
                                         &reply,
                                     );
-                                    transaction = back;
                                     if transaction.outlasts_rollback() {
                                         admission.lasts(Lasting::Partly);
                                     }
@@ -1433,119 +1432,44 @@ impl LazyRows {
     }
 }
 
-/// Runs a RUN on a scoped producer thread (docs/design/lazy-executor.md). A plan that
-/// streams answers RUN with its fields and no records; PULL drains the bounded
-/// producer queue (at most two pages). Any other command stops the
-/// producer and is handed back; the transaction always comes back.
-#[allow(clippy::too_many_arguments)]
-fn lazy_run<'db>(
-    transaction: QueryTransaction<'db>,
-    receiver: &mpsc::Receiver<Command>,
+/// What a helper hands back once a lazy result ended.
+struct Served {
+    receiver: mpsc::Receiver<Command>,
+    /// The fields were sent: RUN is answered.
+    started: bool,
+    interrupted: Option<Command>,
+}
+
+/// Runs a RUN here while a helper thread answers the client (docs/design/lazy-executor.md). A
+/// plan that streams answers RUN with its fields and no records; PULL drains the bounded queue
+/// of the rows found (at most two pages). Any other command stops the RUN and is handed back.
+fn lazy_run(
+    transaction: &mut QueryTransaction<'_>,
+    receiver: &mut mpsc::Receiver<Command>,
     deadline: Option<Instant>,
     gone: &Arc<AtomicBool>,
     (query, params, access): (&str, &BTreeMap<String, Value>, QueryAccess),
     name: &str,
     reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
-) -> (QueryTransaction<'db>, Lazy) {
+) -> Lazy {
+    let helper = match brainwire_core::threads::helper() {
+        Ok(helper) => helper,
+        Err(refused) => return Lazy::Output(Err(refused.into())),
+    };
     let lease = transaction.output_memory_lease();
     let page_limit = lease.output_page_bytes();
-    let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let producer_cancel = Arc::clone(&cancellation);
-    // The producer takes it from here; if the system gives no thread, it is still here.
-    let transaction = std::sync::Mutex::new(Some(transaction));
-    let take = || {
-        let mut transaction = transaction.lock().unwrap_or_else(|e| e.into_inner());
-        transaction.take().expect("taken once")
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let stop = StopRun {
+        gone: Arc::clone(gone),
+        cancellation: Arc::clone(&cancellation),
     };
-    std::thread::scope(|scope| {
-        let (pages, produced) = mpsc::sync_channel::<Produced>(2);
-        let producer = brainwire_core::threads::spawn_scoped(scope, move || {
-            let mut transaction = take();
-            let header = pages.clone();
-            let mut page = Vec::new();
-            let mut page_bytes = 0;
-            let mut producer_page_limit = page_limit;
-            let mut failed = None;
-            let mut started = false;
-            let result = transaction.run_lazy_leased_with_access(
-                query,
-                params,
-                access,
-                &mut |fields| {
-                    started = true;
-                    header.send(Produced::Fields(fields.to_vec())).is_ok()
-                },
-                producer_cancel,
-                &mut |row, bytes, reservation| {
-                    producer_page_limit = producer_page_limit.min(reservation.output_page_bytes());
-                    match row.into_iter().map(out_to_pack).collect::<Result<_, _>>() {
-                        Ok(row) => page.push((row, reservation, bytes)),
-                        Err(error) => {
-                            failed = Some(error);
-                            return false;
-                        }
-                    }
-                    page_bytes += bytes;
-                    if page.len() < LAZY_PAGE && page_bytes < producer_page_limit {
-                        return true;
-                    }
-                    let full = Produced::Page(std::mem::take(&mut page));
-                    page_bytes = 0;
-                    pages.send(full).is_ok()
-                },
-            );
-            let outcome = match result {
-                Ok(LazyRun::Streamed) => {
-                    if let Some(error) = failed {
-                        transaction.rollback();
-                        let _ = pages.send(Produced::Failed(error));
-                    } else {
-                        if !page.is_empty() {
-                            let _ = pages.send(Produced::Page(page));
-                        }
-                        let _ = pages.send(Produced::Done);
-                    }
-                    None
-                }
-                Ok(LazyRun::Output(output)) => Some(Ok(output)),
-                Err(error) if started => {
-                    let _ = pages.send(Produced::Failed(execution_error(error)));
-                    None
-                }
-                Err(error) => Some(Err(error)),
-            };
-            (transaction, outcome)
-        });
-        let producer = match producer {
-            Ok(producer) => producer,
-            Err(refused) => return (take(), Lazy::Output(Err(refused.into()))),
-        };
-        let join = |producer: std::thread::ScopedJoinHandle<'_, _>| {
-            producer
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        };
-        let stop = StopRun {
-            gone: Arc::clone(gone),
-            cancellation: Arc::clone(&cancellation),
-        };
-        let Some(Produced::Fields(fields)) = stop.next(&produced) else {
-            let stopped = stop.stopped();
-            cancellation.store(true, std::sync::atomic::Ordering::Release);
-            drop(produced);
-            let (transaction, outcome) = join(producer);
-            let output = outcome.filter(|_| !stopped).unwrap_or_else(|| {
-                if stopped {
-                    return Err(ExecError::TimedOut);
-                }
-                Ok(RunOutput::Ready(QueryOutput {
-                    fields: vec![],
-                    rows: vec![],
-                }))
-            });
-            return (transaction, Lazy::Output(output));
-        };
-        let mut lazy = LazyRows {
+    let (pages, produced) = mpsc::sync_channel::<Produced>(2);
+    let (hand_back, served) = mpsc::channel();
+    // Until it is handed back: if the helper dies the commands are gone, which ends the worker.
+    let commands = std::mem::replace(receiver, mpsc::channel().1);
+    let (name, reply) = (name.to_string(), reply.clone());
+    helper.run(move || {
+        let lazy = LazyRows {
             produced,
             stop,
             buffer: Default::default(),
@@ -1554,65 +1478,154 @@ fn lazy_run<'db>(
             open: true,
             failure: None,
         };
-        // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
-        // a parallel scan with no matches must remain cancellable before its first page.
-        let _ = reply.send(Ok((
-            // Only a read answers before it is done.
-            described(
-                QueryResult {
-                    memory: Some(OutputMemory::new(lease)),
-                    fields,
-                    rows: vec![],
-                    summary: vec![],
-                },
-                name,
-                "r",
-                NONE,
-            ),
-            LAZY_OPEN,
-        )));
-        let interrupted = loop {
-            let command = match deadline {
-                Some(deadline) => receiver
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok(),
-                None => receiver.recv().ok(),
-            };
-            let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            match command {
-                Some(Command::Check(check)) if !late => {
-                    let _ = check.send(Ok(()));
+        let (started, interrupted) = serve_lazy(lazy, &commands, deadline, lease, &name, &reply);
+        let _ = hand_back.send(Served {
+            receiver: commands,
+            started,
+            interrupted,
+        });
+    });
+    let mut page = Vec::new();
+    let mut page_bytes = 0;
+    let mut producer_page_limit = page_limit;
+    let mut failed = None;
+    let mut started = false;
+    let result = transaction.run_lazy_leased_with_access(
+        query,
+        params,
+        access,
+        &mut |fields| {
+            started = true;
+            pages.send(Produced::Fields(fields.to_vec())).is_ok()
+        },
+        Arc::clone(&cancellation),
+        &mut |row, bytes, reservation| {
+            producer_page_limit = producer_page_limit.min(reservation.output_page_bytes());
+            match row.into_iter().map(out_to_pack).collect::<Result<_, _>>() {
+                Ok(row) => page.push((row, reservation, bytes)),
+                Err(error) => {
+                    failed = Some(error);
+                    return false;
                 }
-                Some(Command::Pull(n, discard, pull)) if !late => {
-                    if discard && n == LAZY_OPEN {
-                        let _ = pull.send(Ok((vec![], 0, None, 0)));
-                        break None;
-                    }
-                    lazy.fill(n);
-                    if let Some(error) = lazy.failure.take() {
-                        let _ = pull.send(Err(error));
-                        break None;
-                    }
-                    let (rows, remaining, memory, consumed) = lazy.take(n);
-                    let (rows, memory) = if discard {
-                        (vec![], None)
-                    } else {
-                        (rows, memory)
-                    };
-                    let _ = pull.send(Ok((rows, remaining, memory, consumed)));
-                    if remaining == 0 {
-                        break None;
-                    }
-                }
-                // Cancellation is observed inside scans, even without output.
-                other => break other,
             }
+            page_bytes += bytes;
+            if page.len() < LAZY_PAGE && page_bytes < producer_page_limit {
+                return true;
+            }
+            let full = Produced::Page(std::mem::take(&mut page));
+            page_bytes = 0;
+            pages.send(full).is_ok()
+        },
+    );
+    let outcome = match result {
+        Ok(LazyRun::Streamed) => {
+            if let Some(error) = failed {
+                transaction.rollback();
+                let _ = pages.send(Produced::Failed(error));
+            } else {
+                if !page.is_empty() {
+                    let _ = pages.send(Produced::Page(page));
+                }
+                let _ = pages.send(Produced::Done);
+            }
+            None
+        }
+        Ok(LazyRun::Output(output)) => Some(Ok(output)),
+        Err(error) if started => {
+            let _ = pages.send(Produced::Failed(execution_error(error)));
+            None
+        }
+        Err(error) => Some(Err(error)),
+    };
+    drop(pages);
+    let Ok(served) = served.recv() else {
+        return Lazy::Output(Err(ExecError::TimedOut));
+    };
+    *receiver = served.receiver;
+    if served.started {
+        return Lazy::Finished(served.interrupted);
+    }
+    if cancellation.load(Ordering::Acquire) {
+        return Lazy::Output(Err(ExecError::TimedOut));
+    }
+    Lazy::Output(outcome.unwrap_or_else(|| {
+        Ok(RunOutput::Ready(QueryOutput {
+            fields: vec![],
+            rows: vec![],
+        }))
+    }))
+}
+
+/// Answers the client from what a lazy RUN finds, until the result ends or a command interrupts
+/// it. Whether the RUN was answered, and that command.
+fn serve_lazy(
+    mut lazy: LazyRows,
+    receiver: &mpsc::Receiver<Command>,
+    deadline: Option<Instant>,
+    lease: impl Send + Sync + 'static,
+    name: &str,
+    reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
+) -> (bool, Option<Command>) {
+    let Some(Produced::Fields(fields)) = lazy.stop.next(&lazy.produced) else {
+        return (false, None);
+    };
+    // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
+    // a parallel scan with no matches must remain cancellable before its first page.
+    let _ = reply.send(Ok((
+        // Only a read answers before it is done.
+        described(
+            QueryResult {
+                memory: Some(OutputMemory::new(lease)),
+                fields,
+                rows: vec![],
+                summary: vec![],
+            },
+            name,
+            "r",
+            NONE,
+        ),
+        LAZY_OPEN,
+    )));
+    let interrupted = loop {
+        let command = match deadline {
+            Some(deadline) => receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => receiver.recv().ok(),
         };
-        cancellation.store(true, std::sync::atomic::Ordering::Release);
-        drop(lazy);
-        let (transaction, _) = join(producer);
-        (transaction, Lazy::Finished(interrupted))
-    })
+        let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        match command {
+            Some(Command::Check(check)) if !late => {
+                let _ = check.send(Ok(()));
+            }
+            Some(Command::Pull(n, discard, pull)) if !late => {
+                if discard && n == LAZY_OPEN {
+                    let _ = pull.send(Ok((vec![], 0, None, 0)));
+                    break None;
+                }
+                lazy.fill(n);
+                if let Some(error) = lazy.failure.take() {
+                    let _ = pull.send(Err(error));
+                    break None;
+                }
+                let (rows, remaining, memory, consumed) = lazy.take(n);
+                let (rows, memory) = if discard {
+                    (vec![], None)
+                } else {
+                    (rows, memory)
+                };
+                let _ = pull.send(Ok((rows, remaining, memory, consumed)));
+                if remaining == 0 {
+                    break None;
+                }
+            }
+            // Cancellation is observed inside scans, even without output.
+            other => break other,
+        }
+    };
+    // The RUN sees it inside scans, even without output.
+    lazy.stop.cancellation.store(true, Ordering::Release);
+    (true, interrupted)
 }
 
 /// The instant a transaction must end by: the earlier of the client's and the server's timeout.

@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
 /// What Neo4j answers when it has no thread; drivers try again.
@@ -69,6 +70,46 @@ pub fn spawn<T: Send + 'static>(
     })
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+type Jobs = mpsc::Sender<(Job, Helper)>;
+
+/// Helpers with nothing to do that are kept for the next request.
+const IDLE: usize = 64;
+static HELPERS: Mutex<Vec<Helper>> = Mutex::new(Vec::new());
+
+/// A thread for one job that outlives it: a new one for each short request costs more than the
+/// request. Dropped without a job, its thread ends.
+pub struct Helper(Jobs);
+
+/// An idle helper, or a new one.
+pub fn helper() -> Result<Helper, Refused> {
+    if LEFT.get() == usize::MAX {
+        if let Some(idle) = HELPERS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Ok(idle);
+        }
+    }
+    let (jobs, given) = mpsc::channel::<(Job, Helper)>();
+    spawn("brainwire-helper", move || {
+        // It has its own sender only while it works, so one that is dropped ends it.
+        while let Ok((job, own)) = given.recv() {
+            job();
+            let mut idle = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+            if LEFT.get() == usize::MAX && idle.len() < IDLE {
+                idle.push(own);
+            }
+        }
+    })?;
+    Ok(Helper(jobs))
+}
+
+impl Helper {
+    pub fn run(self, job: impl FnOnce() + Send + 'static) {
+        let jobs = self.0.clone();
+        // The thread waits for it: it has not had a job since it was idle.
+        let _ = jobs.send((Box::new(job), self));
+    }
+}
+
 /// [`Scope::spawn`] without its panic.
 pub fn spawn_scoped<'scope, T: Send + 'scope>(
     scope: &'scope Scope<'scope, '_>,
@@ -85,6 +126,28 @@ pub fn spawn_scoped<'scope, T: Send + 'scope>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_works_again_and_one_that_panics_does_not() {
+        let (told, who) = mpsc::channel();
+        let ask = || {
+            let told = told.clone();
+            let job = move || told.send(std::thread::current().id()).unwrap();
+            helper().unwrap().run(job);
+            who.recv().unwrap()
+        };
+        let first = ask();
+        let again = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            ask() == first
+        });
+        assert!(again, "it was not kept");
+        helper().unwrap().run(|| panic!("one job"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ask();
+        drop(helper().unwrap());
+        ask();
+    }
 
     #[test]
     fn a_refused_thread_is_an_error_and_counted() {
