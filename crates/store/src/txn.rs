@@ -12,13 +12,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, ReadaheadPlace, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
 use crate::intents::{Claim, Wanted};
 use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
-use brainwire_core::schema::Catalog;
 
 /// Keys a range scan reads through the block cache before it switches to an
 /// uncached, read-ahead iterator (see `visit_matching`).
@@ -884,31 +883,6 @@ impl<'db> Txn<'db> {
 
     fn cold(&self, cf: Cf) -> bool {
         self.cold_reads && matches!(cf, Cf::Node | Cf::Pk)
-    }
-
-    /// The catalog of this snapshot. Every query asks for it and it seldom changes, so it is
-    /// decoded again only when its stored bytes are not those of the last one.
-    pub fn catalog(&self) -> Result<Arc<Catalog>, StoreError> {
-        self.with_get(Cf::Meta, crate::graph::CATALOG_KEY, |stored| {
-            let stored = stored.unwrap_or_default();
-            let last = || self.db.catalog.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, catalog)) = last().as_ref().filter(|(bytes, _)| bytes == stored) {
-                return Ok(Arc::clone(catalog));
-            }
-            let catalog = Arc::new(match stored {
-                [] => Catalog {
-                    version: 0,
-                    node_types: vec![],
-                    edge_types: vec![],
-                    streams: vec![],
-                    virtual_source: None,
-                },
-                _ => serde_json::from_slice(stored)
-                    .map_err(|e| StoreError::Catalog(e.to_string()))?,
-            });
-            *last() = Some((stored.to_vec(), Arc::clone(&catalog)));
-            Ok(catalog)
-        })
     }
 
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
