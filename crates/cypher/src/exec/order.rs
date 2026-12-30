@@ -342,4 +342,4 @@ fn share(test: &Expr) -> f64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

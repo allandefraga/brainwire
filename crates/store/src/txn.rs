@@ -1091,6 +1091,11 @@ impl<'db> Txn<'db> {
         Ok(())
     }
 
+    /// Whether this transaction changed anything that is not committed.
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
     fn staged_under(&self, cf: Cf, prefix: &[u8]) -> bool {
         let staged = |((family, key), _): (&Key, _)| *family == cf && key.starts_with(prefix);
         !self.writes.is_empty()

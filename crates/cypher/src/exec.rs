@@ -11,6 +11,7 @@
 #![allow(clippy::mutable_key_type)]
 
 mod budget;
+mod ends;
 mod eval;
 mod fair;
 use budget::Budget;
@@ -362,6 +363,8 @@ struct NodeCache(
     std::cell::Cell<(Option<NodeId>, bool)>,
     /// The projection the last whole-graph `algo.*` call loaded.
     procedures::KeptNet,
+    /// The relationships of the nodes that keep being asked for theirs with a known end.
+    ends::Ends,
 );
 
 impl NodeCache {
@@ -373,6 +376,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

@@ -4,7 +4,7 @@ use crate::{Out, QueryTransaction};
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
 use brainwire_store::db::{Database, Resources, StoreConfig};
-use brainwire_store::graph::{merge_edge, merge_node, set_node_acl};
+use brainwire_store::graph::{merge_edge, merge_keyed_edge, merge_node, set_node_acl};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -33,23 +33,23 @@ pub(super) fn chosen(len: usize, written: impl Fn() -> usize) -> Option<usize> {
     })
 }
 
-struct Rng(u64);
+pub(in crate::exec) struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         ((z ^ (z >> 31)) % n as u64) as usize
     }
-    fn pick(&mut self, items: &[&'static str]) -> &'static str {
+    pub fn pick(&mut self, items: &[&'static str]) -> &'static str {
         items[self.below(items.len())]
     }
 }
 
 /// Nodes named `a0`, `b0`...; `hidden` ones are for bob only.
-fn graph(rng: &mut Rng, hidden: bool) -> (tempfile::TempDir, Database) {
+pub(in crate::exec) fn graph(rng: &mut Rng, hidden: bool) -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let schema = r#"{"version":"1","nodes":[
@@ -58,7 +58,9 @@ fn graph(rng: &mut Rng, hidden: bool) -> (tempfile::TempDir, Database) {
         {"type":"R","from":{"label":"A"},"to":{"label":"B"}},
         {"type":"R","from":{"label":"B"},"to":{"label":"B"}},
         {"type":"S","from":{"label":"B"},"to":{"label":"C"}},
-        {"type":"T","from":{"label":"C"},"to":{"label":"A"}}]}"#;
+        {"type":"T","from":{"label":"C"},"to":{"label":"A"}},
+        {"type":"P","from":{"label":"B"},"to":{"label":"B"},"properties":["at"],
+         "merge_key_fields":["at"]}]}"#;
     let catalog = db
         .apply_ontology(&serde_json::from_str(schema).unwrap())
         .unwrap();
@@ -96,6 +98,13 @@ fn graph(rng: &mut Rng, hidden: bool) -> (tempfile::TempDir, Database) {
             merge_edge(&mut tx, &catalog, from, ty, to, &BTreeMap::new()).unwrap();
         }
     }
+    // Several from one node to another, and from a node to itself.
+    for at in 0..rng.below(14) {
+        let [from, to] = [0; 2].map(|_| nodes["B"][rng.below(nodes["B"].len())]);
+        let props = BTreeMap::from([("at".into(), Value::Str(format!("k{at}")))]);
+        let control = |_| Ok::<(), brainwire_store::graph::GraphError>(());
+        merge_keyed_edge(&mut tx, &catalog, from, "P", to, false, &props, control).unwrap();
+    }
     tx.commit().unwrap();
     (dir, db)
 }
@@ -122,7 +131,7 @@ fn node(rng: &mut Rng, used: &mut Vec<&'static str>) -> String {
 
 /// Patterns that share variables, a filter on some of them, maybe behind what a first `MATCH`
 /// binds, and every variable counted.
-fn query(rng: &mut Rng) -> String {
+pub(in crate::exec) fn query(rng: &mut Rng) -> String {
     let mut used = vec![];
     let mut query = String::new();
     if rng.below(2) == 0 {
@@ -151,6 +160,7 @@ fn query(rng: &mut Rng) -> String {
                 "<-[:S]-",
                 "-[:S]->",
                 "--",
+                "-[:P]-",
                 "-[:T]->",
                 "-[:R*1..2]->",
                 "<-[:R*0..2]-",
@@ -188,32 +198,43 @@ fn query(rng: &mut Rng) -> String {
     format!("{query} RETURN {}", columns.join(", "))
 }
 
+pub(in crate::exec) fn begin<'d>(db: &'d Database, reader: Option<&str>) -> QueryTransaction<'d> {
+    let tx = QueryTransaction::begin(db).unwrap();
+    let Some(reader) = reader else {
+        return tx;
+    };
+    let policy = ReadVisibility {
+        principals: vec![reader.into()],
+        ..Default::default()
+    };
+    tx.with_read_visibility(policy).unwrap()
+}
+
 fn answer(
     db: &Database,
     reader: Option<&str>,
     query: &str,
     choice: Choice,
 ) -> Result<Vec<String>, String> {
-    let mut tx = QueryTransaction::begin(db).unwrap();
-    if let Some(reader) = reader {
-        let policy = ReadVisibility {
-            principals: vec![reader.into()],
-            ..Default::default()
-        };
-        tx = tx.with_read_visibility(policy).unwrap();
-    }
+    let mut tx = begin(db, reader);
     CHOICE.with(|c| c.set(choice));
-    let out = tx.run(query, &BTreeMap::from([("k".into(), Value::Int(1))]));
+    let rows = rows(&mut tx, query);
     CHOICE.with(|c| c.set(Choice::Engine));
+    let mut rows = rows?;
+    rows.sort();
+    Ok(rows)
+}
+
+/// The rows of `query` in the order they come.
+pub(in crate::exec) fn rows(tx: &mut QueryTransaction, query: &str) -> Result<Vec<String>, String> {
+    let out = tx.run(query, &BTreeMap::from([("k".into(), Value::Int(1))]));
     let row = |row: Vec<Out>| format!("{row:?}");
-    let mut rows: Vec<String> = out
+    Ok(out
         .map_err(|e| e.to_string())?
         .rows
         .into_iter()
         .map(row)
-        .collect();
-    rows.sort();
-    Ok(rows)
+        .collect())
 }
 
 #[test]

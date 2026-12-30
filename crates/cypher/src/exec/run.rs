@@ -350,6 +350,7 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     env.cache.5.borrow_mut().0 = None;
     env.cache.6.take();
     env.cache.7.clear(env.budget);
+    env.cache.8.clear();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -3683,6 +3684,14 @@ pub(super) fn adjacency(
     types: &[brainwire_core::ids::EdgeTypeId],
     visit: &mut dyn FnMut(EdgeRef, Cf) -> Result<(), Flow>,
 ) -> Result<(), Flow> {
+    if let (Some(end), Some(cache)) = (end, ctx.cache) {
+        if let Some(held) = cache.8.between(ctx, (node, end), direction, types)? {
+            // An undirected self-loop is listed once.
+            let twice = |cf| direction == Direction::Both && cf == Cf::In && end == node;
+            let mut once = held.into_iter().filter(|(_, cf)| !twice(*cf));
+            return once.try_for_each(|(edge, cf)| visit(edge, cf));
+        }
+    }
     let families: &[Cf] = match direction {
         Direction::Out => &[Cf::Out],
         Direction::In => &[Cf::In],
