@@ -169,8 +169,8 @@ stored with `SET` on a property under a [vector index](vectors.md) and searched 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `embeddingDimension` | 128 (1-4096) | length of each vector |
-| `iterationWeights` | `[0.0, 1.0, 1.0]` | one weight per step (1-10 steps), the first for neighbours' mean |
-| `normalizationStrength` | 0 | start vectors are multiplied by degree to this power |
+| `iterationWeights` | `[0.0, 1.0, 1.0]` | one weight from 0 to 1e100 per step (1-10 steps), the first for neighbours' mean |
+| `normalizationStrength` | 0 | start vectors are multiplied by degree to this power, from -10 to 10 |
 | `randomSeed` | 42 | same seed and graph give the same vectors |
 
 Each vector has unit length, rounded to single precision as the vector index stores it; a node

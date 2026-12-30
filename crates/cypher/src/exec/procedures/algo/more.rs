@@ -664,8 +664,8 @@ pub(super) fn fast_rp_call(
             .iter()
             .map(|v| match v {
                 Val::Int(n) if *n >= 0 => Ok(*n as f64),
-                Val::Float(f) if f.is_finite() && *f >= 0.0 => Ok(*f),
-                _ => Err(semantic("iterationWeights must be non-negative numbers")),
+                Val::Float(f) if (0.0..=1e100).contains(f) => Ok(*f),
+                _ => Err(semantic("iterationWeights must be numbers from 0 to 1e100")),
             })
             .collect::<Result<Vec<_>, _>>()?,
         Some(_) => {
@@ -675,6 +675,10 @@ pub(super) fn fast_rp_call(
         }
     };
     let strength = number(&map, "normalizationStrength")?.unwrap_or(0.0);
+    // A degree to a larger power leaves the range of a float, and the vectors would not be numbers.
+    if strength.abs() > 10.0 {
+        return Err(semantic("normalizationStrength must be from -10 to 10"));
+    }
     let seed = match map.get("randomSeed") {
         None | Some(Val::Null) => 42,
         Some(Val::Int(n)) => *n as u64,

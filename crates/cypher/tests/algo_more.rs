@@ -717,6 +717,9 @@ fn fast_rp_refuses_bad_options() {
         "{iterationWeights:[]}",
         "{iterationWeights:[-1]}",
         "{iterationWeights:'a'}",
+        "{iterationWeights:[1e308]}",
+        "{normalizationStrength:1e308}",
+        "{normalizationStrength:-11}",
         "{randomSeed:'x'}",
         "{nope:1}",
     ] {

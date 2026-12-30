@@ -171,24 +171,10 @@ your own. None of the 13 others went wrong, and neither did the counts where `DI
 is the sum, for which `sum(DISTINCT o.amount)` is wrong too: it merges different orders of the same value.
 An average is off by little (0.6% to 1.5% here), which makes it harder to notice.
 
-Latency over the same kind of company with 999,920 nodes and 3,127,644 relationships, in a 1 GB container:
-median of three, in milliseconds. **This is a rehearsal**: the machine was busy with other work, so read the
-proportions, and those roughly.
-
-| Question | Best query by hand | The metric |
-| --- | ---: | ---: |
-| Orders and their value by status | 144 | 447 |
-| Value by month | 195 | 605 |
-| Value by customer region | 706 | 5,931 |
-| Value by category, each order once | 13,740 | 23,980 |
-| The same, for one month | 467 | 548 |
-| Ten customers with most value | 1,476 | 3,585 |
-| Total value of the orders with toys | 1,563 | 806 |
-
+A metric costs more than the best query that a careful person writes by hand, usually two to three times.
 The queries by hand give the right groups and nothing else. The metric reads the records again for the total,
-and keeps those without a group, which costs most on a path that reaches one record (eight times on region).
-The first request over a path that repeats records also pays for the attempt that found it out; the medians
-leave it out.
+and keeps those without a group, which costs most on a path that reaches one record: about eight times there.
+The first request over a path that repeats records also pays for the attempt that found it out.
 
 ## Compared with MetricFlow and Cube
 
