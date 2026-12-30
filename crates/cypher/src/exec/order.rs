@@ -296,7 +296,7 @@ fn nodes(pattern: &Pattern) -> Vec<&NodePat> {
 /// `first`, unless another of `costs` is clearly lower.
 fn cheapest(first: usize, costs: &[f64], known: &Known<'_>) -> usize {
     // With rows before it, the costs are those of each row.
-    if known.before.is_empty() && costs[first] < WORTH {
+    if known.bound.is_empty() && costs[first] < WORTH {
         return first;
     }
     let least = (0..costs.len()).min_by(|a, b| costs[*a].total_cmp(&costs[*b]));
