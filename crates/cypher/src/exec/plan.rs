@@ -2,6 +2,7 @@
 //! validate shapes before any row can disappear, choose how each pattern is
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
+use super::order::Known;
 use super::subquery::{clause_vars, Place, SubPlan};
 use super::*;
 use crate::ast::{Shortest, SubqueryKind};
@@ -418,6 +419,8 @@ pub(super) struct Planner<'c, 'a, 'db> {
     pub(super) needs: super::hybrid::Needs,
     /// Inside a subquery: the outer variables that a `WITH` does not hide.
     pub(super) outer: Scope,
+    /// What the store counts, once a choice asked.
+    pub(super) counted: std::cell::OnceCell<Option<brainwire_store::counts::Counts>>,
 }
 
 /// Variables an expression reads (excluding list-comprehension locals), with every name its
@@ -668,6 +671,7 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
             Default::default()
         },
         outer: Scope::new(),
+        counted: Default::default(),
     };
     let place = || {
         if query.unions.is_empty() {
@@ -2130,9 +2134,16 @@ impl Planner<'_, '_, '_> {
         let mut bound: BTreeSet<String> = before.keys().cloned().collect();
         let mut binds = vec![];
         let mut clause_rels: Vec<usize> = vec![];
-        for pattern in patterns {
+        let mut left: Vec<&Pattern> = patterns.iter().collect();
+        while !left.is_empty() {
+            let known = Known {
+                before: &before,
+                bound: &bound,
+                conjuncts: &conjunct_list,
+            };
+            let next = self.next_pattern(&left, &known);
             self.pattern_steps(
-                pattern,
+                left.remove(next),
                 &before,
                 &mut bound,
                 &conjunct_list,
@@ -2166,7 +2177,15 @@ impl Planner<'_, '_, '_> {
             });
             match position {
                 _ if needed.is_empty() => pre.push(conjunct),
-                Some(index) => steps[index].filters.push(conjunct),
+                Some(index) => {
+                    // A pattern is dearer to judge than whether two known nodes are joined.
+                    let joins = |step: &&Step| matches!(&step.kind, StepKind::Expand(e) if e.to.bound && e.length.is_none());
+                    let later = match conjunct.reads_graph() && !self.as_written() {
+                        true => steps[index + 1..].iter().take_while(joins).count(),
+                        false => 0,
+                    };
+                    steps[index + later].filters.push(conjunct)
+                }
                 None => steps
                     .last_mut()
                     .expect("a pattern step")
@@ -2254,16 +2273,12 @@ impl Planner<'_, '_, '_> {
                 self.expr(value, before, false)?;
             }
         }
-        // Choose the anchor: the cheapest access among the chain's nodes.
-        let mut best: Option<(u8, usize, Access)> = None;
-        for (index, node) in chain.iter().enumerate() {
-            let access = self.access(node, bound, before, conjunct_list);
-            let score = access.score();
-            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
-                best = Some((score, index, access));
-            }
-        }
-        let (_, anchor, access) = best.expect("a pattern has a node");
+        let known = Known {
+            before,
+            bound,
+            conjuncts: conjunct_list,
+        };
+        let (anchor, access) = self.anchor(pattern, &known);
         let is_bound = |node: &NodePat, bound: &BTreeSet<String>| {
             node.var.as_ref().is_some_and(|v| bound.contains(v))
         };
@@ -2477,7 +2492,7 @@ impl Planner<'_, '_, '_> {
     }
 
     /// The best index or id access for one node pattern given the conjuncts.
-    fn access(
+    pub(super) fn access(
         &self,
         node: &NodePat,
         bound: &BTreeSet<String>,

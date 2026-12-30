@@ -617,7 +617,17 @@ Each pattern starts from its cheapest node (the anchor), then expands:
 4. an indexed property with `=`, `IN`, a range or `STARTS WITH`;
 5. a label scan.
 
-`WHERE` conjuncts run right after the step that binds their variables.
+Patterns separated by commas in one `MATCH` are not matched in written order. The next one is
+the pattern with the cheapest start, counting the variables the ones before it bound, so a
+node named by its key comes first and a pattern joined to it before another scan.
+
+Unless a node is found by its key, a reader without restrictions also gets a choice by size: the
+stored counts of nodes per label and relationships per type tell how much each start would
+read, and another one is taken when it is clearly cheaper. The plan of a restricted
+reader does not use them, since they count what is hidden from it.
+
+`WHERE` conjuncts run right after the step that binds their variables; one that holds
+a pattern waits for the hops that only join two known nodes.
 A label scan expanded in one direction streams the adjacency column family
 without reading the nodes, and property reads decode one field instead of the
 whole row. `ORDER BY n.entity_id [WHERE n.entity_id > $after] LIMIT k` walks

@@ -15,6 +15,7 @@ pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMem
 pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
+mod order;
 mod parallel;
 mod pattern;
 mod plan;
