@@ -462,6 +462,11 @@
 - **An index on a list property finds its elements:** `'deploy' IN n.tags` reads the index
   instead of the label. An index made before v0.46 holds no lists: drop it and create it
   again to serve them.
+- **Long pattern queries over many rows are faster.** What the first hops of a pattern reach is
+  shared out among threads, not only the nodes of a large label. Rows that share the start of a
+  pattern walk it once, a node that keeps being asked whether it is joined to others is
+  answered from memory, the next hop of a batch of nodes is read in one call, and a row that
+  fails its `WHERE` is not copied. Answers, permissions and row order do not change.
 - **An index no longer slows a query down when a value is common:** an equality, range or list
   lookup that names more than one node in 16 of a large label is read by the parallel scan.
 - **`db apply-ontology` no longer refuses a new index with more than 100,000 entries.** The
