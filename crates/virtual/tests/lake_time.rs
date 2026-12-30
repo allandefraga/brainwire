@@ -693,7 +693,8 @@ fn the_past_of_a_restricted_reader_is_that_of_a_lake_without_the_hidden_rows() {
     for _ in 0..4 {
         // Three states of (name, n, access) by id, and of (from, to, weight); the last is now.
         type Docs = BTreeMap<u64, (String, u64, u64)>;
-        let mut states: Vec<(Docs, Vec<(u64, u64, u64)>)> = vec![];
+        type Cites = Vec<(u64, u64, u64)>;
+        let mut states: Vec<(Docs, Cites)> = vec![];
         for s in 0..3 {
             let (mut docs, mut cites) = states.last().cloned().unwrap_or_default();
             for id in 0..14 {
