@@ -656,13 +656,32 @@ fn stored_node_property(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result
     Ok(value)
 }
 
+/// The relationship row kept in a `NodeCache`.
+#[derive(Default)]
+pub(super) struct KeptEdge {
+    pub edge: Option<Relationship>,
+    row: Vec<u8>,
+    /// Something read it since it was put here.
+    pub asked: std::cell::Cell<bool>,
+}
+
+/// Whether the last relationship row read is that of `edge`.
+pub(super) fn edge_row_asked(ctx: &Context<'_, '_>, edge: &Relationship) -> bool {
+    ctx.cache.is_some_and(|cache| {
+        let kept = cache.5.borrow();
+        kept.edge == Some(*edge) && kept.asked.get()
+    })
+}
+
 /// Keep the encoded row of `edge`, just read, for the next reads of the same relationship.
-pub(super) fn keep_edge_row(ctx: &Context<'_, '_>, edge: &Relationship, bytes: &[u8]) {
+/// `asked`: something reads it now.
+pub(super) fn keep_edge_row(ctx: &Context<'_, '_>, edge: &Relationship, bytes: &[u8], asked: bool) {
     if let Some(cache) = ctx.cache.filter(|_| bytes.len() <= KEPT_ROW_BYTES) {
-        let (kept, row) = &mut *cache.5.borrow_mut();
-        *kept = Some(*edge);
-        row.clear();
-        row.extend_from_slice(bytes);
+        let kept = &mut *cache.5.borrow_mut();
+        kept.edge = Some(*edge);
+        kept.asked.set(asked);
+        kept.row.clear();
+        kept.row.extend_from_slice(bytes);
     }
 }
 
@@ -674,14 +693,15 @@ fn with_edge_row<R>(
 ) -> Result<R, ExecError> {
     if let Some(cache) = ctx.cache {
         let kept = cache.5.borrow();
-        if kept.0 == Some(*edge) {
-            return read(Some(&kept.1));
+        if kept.edge == Some(*edge) {
+            kept.asked.set(true);
+            return read(Some(&kept.row));
         }
     }
     let key = (edge.source, edge.edge_type, edge.target, edge.id);
     with_edge_bytes(ctx.txn, key, |bytes| {
         if let Some(bytes) = bytes {
-            keep_edge_row(ctx, edge, bytes);
+            keep_edge_row(ctx, edge, bytes, true);
         }
         read(bytes)
     })

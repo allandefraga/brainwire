@@ -348,7 +348,7 @@ pub(super) fn clear_caches(env: &Env<'_>) {
     *env.cache.0.borrow_mut() = None;
     env.cache.1.borrow_mut().clear();
     env.cache.2.borrow_mut().clear();
-    env.cache.5.borrow_mut().0 = None;
+    env.cache.5.borrow_mut().edge = None;
     env.cache.6.take();
     env.cache.7.clear(env.budget);
     env.cache.8.clear();
@@ -2773,7 +2773,7 @@ fn scan_edges(
             ctx.budget.row(&row)?;
         }
         if cf == Cf::Out {
-            graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value);
+            graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value, false);
         }
         let row = &mut row;
         row[node.slot] = Val::Node(owner);
@@ -3711,6 +3711,72 @@ fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) {
     }
 }
 
+/// Room for the relationship rows that hops hold while they are read together.
+#[derive(Default)]
+pub(super) struct EdgeRows {
+    admitted: std::cell::Cell<Option<bool>>,
+    /// Hops that hold some now.
+    open: std::cell::Cell<usize>,
+}
+
+impl EdgeRows {
+    /// Hops, one inside another, that may hold rows at once.
+    const HOPS: usize = 8;
+    /// The longest row held.
+    const ROW: usize = 256;
+
+    /// All of it is taken at once: how many rows are read may tell of hidden nodes.
+    fn admitted(&self, ctx: &Context<'_, '_>) -> bool {
+        self.admitted.get().unwrap_or_else(|| {
+            let room = Self::HOPS * HOP_BATCH * (Self::ROW + 64);
+            let admitted = ctx.budget.set_aside(room);
+            self.admitted.set(Some(admitted));
+            admitted
+        })
+    }
+}
+
+/// Reads the rows of `expand`'s relationships together from now on, when that of the visible
+/// `edge` was read.
+fn rows_asked(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    from: NodeId,
+    edge: EdgeRef,
+    cf: Cf,
+) -> Result<bool, ExecError> {
+    let asked = graph::edge_row_asked(ctx, &relationship(from, &edge, cf));
+    if asked
+        && !expand.rows.get()
+        && graph::visible(ctx, edge.other)?
+        && ctx.cache.is_some_and(|cache| cache.11.admitted(ctx))
+    {
+        expand.rows.set(true);
+    }
+    Ok(asked)
+}
+
+/// The rows of the relationships `held`, but for the long ones, read in one call.
+fn edge_rows(
+    ctx: &Context<'_, '_>,
+    from: NodeId,
+    held: &[(EdgeRef, Cf)],
+) -> Result<Vec<Option<Box<[u8]>>>, Flow> {
+    #[cfg(test)]
+    hop_tests::ROWS.set(hop_tests::ROWS.get() + 1);
+    let mut rows = Vec::with_capacity(held.len());
+    let key = |(edge, cf): &(EdgeRef, Cf)| {
+        let rel = relationship(from, edge, *cf);
+        (rel.source, rel.edge_type, rel.target, rel.id)
+    };
+    let keys: Vec<_> = held.iter().map(key).collect();
+    store::with_edges_bytes::<Flow>(ctx.txn, &keys, |_, row| {
+        rows.push(row.filter(|row| row.len() <= EdgeRows::ROW).map(Into::into));
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
 /// [`try_edge`], and what comes of it is kept for the next row that comes to the same node.
 #[allow(clippy::too_many_arguments)]
 fn try_one(
@@ -3755,19 +3821,42 @@ fn try_edges(
     if held.len() >= HOP_BATCH_FROM && expand.passes.get() {
         read_ahead(ctx, expand, held);
     }
-    let mut bytes = 0;
-    let mut each = |(edge, cf): (EdgeRef, Cf), value: Option<&[u8]>| {
-        bytes += value.map_or(0, <[u8]>::len);
-        try_one(ctx, expand, filters, row, from, on, (edge, cf), value, next)
+    let together = ctx.cache.map(|cache| &cache.11).filter(|room| {
+        held.len() >= HOP_BATCH_FROM
+            && expand.rows.get()
+            && room.open.get() < EdgeRows::HOPS
+            && room.admitted(ctx)
+    });
+    #[cfg(test)]
+    let together = together.filter(|_| !hop_tests::OFF.get());
+    let rows = match together {
+        Some(_) => edge_rows(ctx, from, held)?,
+        None => vec![],
     };
-    if held.len() < HOP_BATCH_FROM || !expand.to.batch.get() {
-        held.iter().try_for_each(|edge| each(*edge, None))?;
+    let (mut bytes, mut asked) = (0, false);
+    let mut each = |at: usize, value: Option<&[u8]>| {
+        let (edge, cf) = held[at];
+        bytes += value.map_or(0, <[u8]>::len);
+        if let Some(Some(row)) = rows.get(at) {
+            graph::keep_edge_row(ctx, &relationship(from, &edge, cf), row, false);
+        }
+        try_one(ctx, expand, filters, row, from, on, (edge, cf), value, next)?;
+        asked |= rows_asked(ctx, expand, from, edge, cf)?;
+        Ok(())
+    };
+    together.inspect(|room| room.open.set(room.open.get() + 1));
+    let done = if held.len() < HOP_BATCH_FROM || !expand.to.batch.get() {
+        (0..held.len()).try_for_each(|at| each(at, None))
     } else {
         let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
-        ctx.txn
-            .with_node_rows::<Flow>(&ids, |i, value| each(held[i], value))?;
-    }
+        ctx.txn.with_node_rows::<Flow>(&ids, &mut each)
+    };
+    together.inspect(|room| room.open.set(room.open.get() - 1));
+    done?;
     held.clear();
+    if together.is_some() && !asked {
+        expand.rows.set(false);
+    }
     if bytes > HOP_BATCH_BYTES {
         expand.to.batch.set(false);
     }
@@ -4047,7 +4136,7 @@ fn expand_from(
                     return handed;
                 }
                 if end.is_none()
-                    && (expand.to.batch.get() || ahead && expand.passes.get())
+                    && (expand.to.batch.get() || expand.rows.get() || ahead && expand.passes.get())
                     && !super::hybrid::is_virtual(edge.other)
                 {
                     held.push((edge, cf));
@@ -4058,17 +4147,10 @@ fn expand_from(
                 }
                 // Edges are tried in the order they are stored.
                 try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
-                try_one(
-                    ctx,
-                    expand,
-                    filters,
-                    &mut row,
-                    from,
-                    on,
-                    (edge, cf),
-                    None,
-                    next,
-                )
+                let one = (edge, cf);
+                try_one(ctx, expand, filters, &mut row, from, on, one, None, next)?;
+                rows_asked(ctx, expand, from, edge, cf)?;
+                Ok(())
             },
         )?;
         try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;

@@ -9,6 +9,7 @@ thread_local! {
     pub(in crate::exec) static OFF: Cell<bool> = const { Cell::new(false) };
     pub(super) static COPIED: Cell<usize> = const { Cell::new(0) };
     pub(super) static AHEAD: Cell<usize> = const { Cell::new(0) };
+    pub(super) static ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// `hub` with 100 leaves of `n` 0 to 99, each joined to the next.
@@ -122,5 +123,54 @@ fn a_condition_judged_sooner_and_a_hop_read_ahead_change_no_answer() {
     assert!(
         found > 1000 && failed > 50 && ahead > 500,
         "{found} {failed} {ahead}"
+    );
+}
+
+#[test]
+fn relationships_read_together_are_those_read_one_by_one() {
+    let mut rng = Rng(35);
+    let (mut found, mut failed) = (0, 0);
+    parallel::OFF.set(true);
+    ROWS.set(0);
+    for case in 0..40 {
+        let (_dir, db) = graph(&mut rng, case % 3 != 0);
+        for at in 0..40 {
+            let hop = |rng: &mut Rng, name: &str| {
+                let hop = rng.pick(&["-[_]-", "-[_:P]-", "-[_:P]->", "<-[_:P]-", "-[_:P|R]-"]);
+                hop.replace('_', name)
+            };
+            let mut query = format!("MATCH (a:B){}(b)", hop(&mut rng, "r"));
+            query += &format!("{}(c)", hop(&mut rng, "s"));
+            query += rng.pick(&[
+                "",
+                " WHERE r.at <> 'k3'",
+                " WHERE r.at < s.at",
+                " WHERE s.at > 'k2' AND b.k > 0",
+                " WHERE 1 / (size(s.at) - 2) < 1",
+            ]);
+            query += rng.pick(&[
+                " RETURN id(a), id(b), r.at, id(c)",
+                " RETURN id(b), s.at, properties(r)",
+                " RETURN id(a), max(s.at), count(r.at)",
+            ]);
+            for reader in [None, Some("alice")] {
+                let [plain, together] = [true, false].map(|off| {
+                    OFF.set(off);
+                    let mut tx = begin(&db, reader);
+                    if at % 4 == 0 && reader.is_none() {
+                        rows(&mut tx, "MATCH ()-[r:P]->() WHERE r.at > 'k4' DELETE r").unwrap();
+                    }
+                    rows(&mut tx, &query)
+                });
+                assert_eq!(together, plain, "{reader:?}: {query}");
+                failed += usize::from(plain.is_err());
+                found += usize::from(plain.is_ok_and(|rows| rows.len() > 1));
+            }
+        }
+    }
+    let read = ROWS.get();
+    assert!(
+        found > 800 && failed > 20 && read > 800,
+        "{found} {failed} {read}"
     );
 }

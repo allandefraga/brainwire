@@ -359,7 +359,7 @@ struct NodeCache(
     std::sync::Arc<graph::Verdicts>,
     /// The last relationship row read, encoded and at most `graph::KEPT_ROW_BYTES`: the
     /// properties of one relationship decode it instead of reading it again each.
-    std::cell::RefCell<(Option<Relationship>, Vec<u8>)>,
+    std::cell::RefCell<graph::KeptEdge>,
     /// The owner an edge scan is positioned on, and whether a property of an owner was read
     /// by a point read: the scan then brings the owners' rows along (into the first field).
     std::cell::Cell<(Option<NodeId>, bool)>,
@@ -371,6 +371,8 @@ struct NodeCache(
     meet::Meetings,
     /// What a `MATCH` goes on to from the nodes that many rows come to.
     onward::Onwards,
+    /// The room taken for relationship rows read together.
+    run::EdgeRows,
 );
 
 impl NodeCache {
@@ -382,6 +384,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

@@ -3067,6 +3067,19 @@ pub fn with_edge_bytes<E: From<StoreError>, R>(
     txn.with_get(Cf::Out, &edge_key(source, edge_type, target, id), visit)
 }
 
+/// [`with_edge_bytes`] for each of `edges` in order, read in one call.
+pub fn with_edges_bytes<E: From<StoreError>>(
+    txn: &Txn,
+    edges: &[(NodeId, EdgeTypeId, NodeId, EdgeId)],
+    visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+) -> Result<(), E> {
+    let key = |&(source, ty, target, id): &(NodeId, EdgeTypeId, NodeId, EdgeId)| {
+        edge_key(source, ty, target, id)
+    };
+    let keys: Vec<_> = edges.iter().map(key).collect();
+    txn.with_multi_get(Cf::Out, &keys, keys.is_sorted(), visit)
+}
+
 /// Decode a whole stored relationship row; `control` admits its allocation first.
 pub fn decode_edge_row_with_control<E: From<StoreError>>(
     bytes: &[u8],
