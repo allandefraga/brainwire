@@ -76,7 +76,17 @@ pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+#[inline]
 pub fn get_varint(input: &mut &[u8]) -> Result<u64, CodecError> {
+    // Nearly every one: a column id, a count or a short length.
+    if let [byte @ ..0x80, rest @ ..] = *input {
+        *input = rest;
+        return Ok(u64::from(*byte));
+    }
+    get_long_varint(input)
+}
+
+fn get_long_varint(input: &mut &[u8]) -> Result<u64, CodecError> {
     let mut result = 0u64;
     for shift in (0..64).step_by(7) {
         let (&byte, rest) = input.split_first().ok_or(CodecError::Truncated)?;
