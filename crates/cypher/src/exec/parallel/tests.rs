@@ -83,7 +83,7 @@ fn a_scan_after_a_with_is_shared_out() {
     for (after, shares) in [
         ("RETURN all, a.k, count(b), sum(b.k)", true),
         // Shared out, and then left to one thread.
-        ("RETURN all, a.k, sum(b.k * 0.1)", true),
+        ("RETURN all, sum(0.1)", true),
         ("RETURN all, a.k, avg(b.k)", false),
     ] {
         let query = format!("{before}{after}");
@@ -97,6 +97,28 @@ fn a_scan_after_a_with_is_shared_out() {
             assert_eq!(many, one, "{reader:?}: {query}");
             assert_eq!(SHARED.get() > 0, shares, "{query}");
         }
+    }
+}
+
+#[test]
+fn what_a_restricted_reader_adds_up_does_not_show_the_size_of_the_label() {
+    let mut rng = Rng(7);
+    let (_dir, db) = graph(&mut rng, true);
+    for (after, shares) in [
+        ("sum(b.k)", true),
+        // Shared out, and then left to one thread.
+        ("sum(0.1)", true),
+        ("avg(0.1)", false),
+    ] {
+        let query = format!("MATCH (a:A)--(b) UNWIND range(1, 9) AS i RETURN {after}");
+        let [one, many] = [true, false].map(|off| {
+            OFF.set(off);
+            SHARED.set(0);
+            rows(&mut begin(&db, Some("alice")), &query)
+        });
+        assert!(one.is_ok(), "{one:?}");
+        assert_eq!(many, one, "{query}");
+        assert_eq!(SHARED.get() > 0, shares, "{query}");
     }
 }
 

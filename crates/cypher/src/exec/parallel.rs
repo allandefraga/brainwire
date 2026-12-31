@@ -120,9 +120,15 @@ pub(super) fn project(
             let mut keys = agg.keys.iter().map(|key| &projection.items[*key].0);
             keys.any(|e| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor))
         });
+        // The shares of a scan are cut by the size of the label, hidden nodes included: the last
+        // digit of what a restricted reader adds up may not come from them.
+        let cut_blind = ctx.visibility.is_some() && input.len() < MIN_ROWS && !apart;
+        if cut_blind && adds("avg") {
+            return Ok(None);
+        }
         let few = Few {
             // The tests have no label large enough for the others.
-            scan: few || apart || cfg!(test) && past.is_some(),
+            scan: few || apart || cfg!(test) && (past.is_some() || cut_blind),
             rows: few,
         };
         let Some(mut partials) = split(ctx, segment, input, few, |index, worker, share| {
@@ -135,7 +141,7 @@ pub(super) fn project(
         };
         // One thread always did what follows a `WITH`: its sums of floats keep their last digit.
         let floats = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.may_sum_floats());
-        if past.is_some() && adds("sum") && partials.iter().any(floats) {
+        if (past.is_some() || cut_blind) && adds("sum") && partials.iter().any(floats) {
             drop(partials);
             let held = ctx.budget.retained().saturating_sub(retained);
             ctx.budget.release(held);

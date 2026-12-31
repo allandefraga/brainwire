@@ -9,7 +9,7 @@
   and one read by key is answered by the thread that ran it.
 - **A large scan after a `WITH` that makes one row is shared out among threads**, as one that comes first is:
   a query that counts everything and then groups it takes about half the time. Averages, and sums of
-  floats, are still added by one thread.
+  floats, are still added by one thread, and for a reader with node permissions they always are.
 - **An answer that is cut short is an error.** If the thread that runs a read dies midway, the client gets
   an error instead of the rows found so far as if they were all.
 - **A small query is no longer turned away because a few large ones share out their work.** The line for query memory
