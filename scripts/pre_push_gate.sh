@@ -11,6 +11,8 @@ export VIRTUAL_FEATURES=duckdb-engine SERVER_FEATURES=virtual-duckdb-engine
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
+"$PY" -m unittest discover -s scripts -p 'test_*.py'
+"$PY" scripts/check_docs_links.py
 
 # Virtual DuckDB job
 cargo test -p brainwire-virtual --features "$VIRTUAL_FEATURES" --locked

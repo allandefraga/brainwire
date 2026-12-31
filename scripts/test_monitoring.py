@@ -17,7 +17,7 @@ def exposed():
 
 
 def named(text):
-    return set(re.findall(r'\bbrainwire_[a-z_]+', text))
+    return set(re.findall(r'\bbrainwire_[a-z0-9_]+', text))
 
 
 class MonitoringNamesTests(unittest.TestCase):
