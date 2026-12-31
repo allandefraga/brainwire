@@ -222,6 +222,35 @@ impl RowHint {
     }
 }
 
+/// How many times to leave out what was of no use, shared by parallel workers: twice as many each
+/// time, until it is of use again. It only changes speed.
+#[derive(Default)]
+pub(super) struct Rests {
+    left: std::sync::atomic::AtomicU32,
+    span: std::sync::atomic::AtomicU32,
+}
+
+impl Rests {
+    const MOST: u32 = 255;
+
+    pub fn useless(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let span = (2 * self.span.load(Relaxed) + 1).min(Self::MOST);
+        self.span.store(span, Relaxed);
+        self.left.store(span, Relaxed);
+    }
+    pub fn useful(&self) {
+        self.span.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether to try now. One rest less when not.
+    pub fn over(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.left.load(Relaxed);
+        self.left.store(left.saturating_sub(1), Relaxed);
+        left == 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Access {
     /// An explicit read label is absent from this transaction catalog.
@@ -320,6 +349,12 @@ pub(super) struct Expand {
     pub then: Vec<(Direction, Vec<brainwire_core::ids::EdgeTypeId>)>,
     /// Set while most of the nodes offered pass, so that their next hop is taken.
     pub passes: RowHint,
+    /// Set while fewer pass, but not next to none: which do is found out before reading ahead.
+    pub sifts: RowHint,
+    /// Nodes to go on from before trying that again, where all was in memory.
+    pub rests: Rests,
+    /// What its conditions read is in the row or is a property: asking twice changes nothing.
+    pub plain: bool,
     /// The rows of its relationships are read, so they are fetched a batch at a time.
     pub rows: RowHint,
     /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
@@ -2359,6 +2394,8 @@ impl Planner<'_, '_, '_> {
 
     /// Tells each hop which follow from its end. `met`: the last one is not looked up by both ends.
     fn look_ahead(&self, steps: &mut [Step], met: bool) {
+        /// Of a variable length.
+        const MOST: u32 = 8;
         let last = steps.len() - 1;
         for at in 0..last {
             let mut then = vec![];
@@ -2378,7 +2415,11 @@ impl Planner<'_, '_, '_> {
                 {
                     break;
                 }
-                then.push((expand.direction, expand.types.clone()));
+                // Each hop of a variable length goes on from the ends of the one before.
+                let most = expand
+                    .length
+                    .map_or(1, |(_, max)| max.unwrap_or(MOST).min(MOST));
+                then.extend((0..most).map(|_| (expand.direction, expand.types.clone())));
                 let name = self.slot_name(expand.to.slot);
                 let labels = |test: &Expr| super::order::any_label(test, &name).is_some();
                 // Past a condition, fewer are read than would be ahead.
@@ -2391,9 +2432,14 @@ impl Planner<'_, '_, '_> {
                 }
                 from = expand.to.slot;
             }
-            let easy = steps[at].filters.is_empty();
-            if let StepKind::Expand(expand) = &mut steps[at].kind {
-                expand.passes.set(easy && expand.to.props.is_empty());
+            let Step { kind, filters } = &mut steps[at];
+            if let StepKind::Expand(expand) = kind {
+                expand
+                    .passes
+                    .set(filters.is_empty() && expand.to.props.is_empty());
+                let props = expand.to.props.iter().chain(&expand.rel_props);
+                let mut asked = props.map(|(_, value)| value).chain(&*filters);
+                expand.plain = asked.all(|e| self.reads(e).is_some());
                 expand.then = then;
             }
         }
@@ -2423,7 +2469,7 @@ impl Planner<'_, '_, '_> {
     /// The slots `e` reads. `None`: it gives another answer each time, or takes a search of its
     /// own.
     fn reads(&self, e: &Expr) -> Option<Vec<usize>> {
-        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"));
+        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid") || name.ends_with(".realtime"));
         let mut names = BTreeSet::new();
         free_vars(e, &mut names);
         let slots = names.iter().filter_map(|name| self.vars.slot(name));
@@ -2579,6 +2625,9 @@ impl Planner<'_, '_, '_> {
                     page: None,
                     then: vec![],
                     passes: RowHint::default(),
+                    sifts: RowHint::default(),
+                    rests: Rests::default(),
+                    plain: false,
                     rows: RowHint::default(),
                 }),
                 filters: vec![],

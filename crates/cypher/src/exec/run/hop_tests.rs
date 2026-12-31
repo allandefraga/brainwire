@@ -9,12 +9,13 @@ thread_local! {
     pub(in crate::exec) static OFF: Cell<bool> = const { Cell::new(false) };
     pub(super) static COPIED: Cell<usize> = const { Cell::new(0) };
     pub(super) static AHEAD: Cell<usize> = const { Cell::new(0) };
+    pub(super) static SIFTED: Cell<usize> = const { Cell::new(0) };
     pub(super) static PAST: Cell<usize> = const { Cell::new(0) };
     pub(super) static ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// `hub` with 100 leaves of `n` 0 to 99, each joined to the next.
-fn hub() -> (tempfile::TempDir, Database) {
+pub(in crate::exec) fn hub() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let schema = r#"{"version":"1","nodes":[{"label":"H"},{"label":"L","properties":["n"]}],"edges":[
@@ -77,18 +78,51 @@ fn the_next_hop_is_read_ahead_while_most_nodes_take_it() {
 }
 
 #[test]
+fn what_fails_a_condition_is_left_out_before_reading_ahead() {
+    let (_dir, db) = hub();
+    // The hop is taken twice: the first tells how many pass.
+    let twice =
+        "UNWIND [1, 2] AS i MATCH (h:H {entity_id: 'hub'})-[:HAS]->(l)-[:HAS|NEXT*0..]->(m)";
+    for (after, sifts) in [
+        ("WHERE l.n % 3 = 0 AND m.n > 90 RETURN i, l.n, m.n", true),
+        ("WHERE l.n = 7 RETURN i, l.n, m.n", false),
+        // It is not the same when asked again.
+        ("WHERE rand() * l.n < 30 RETURN count(*) > 0", false),
+        ("WHERE datetime.realtime().month * l.n < 400 AND l.n < 30 RETURN count(*) > 0", false),
+        // Fails at the node 10 of the second: after the rows before it, or not at all.
+        ("WHERE l.n % 2 = 0 AND 1 / (l.n - 10 + 200 * (2 - i)) >= 0 RETURN i, l.n, m.n", true),
+        ("WHERE l.n % 2 = 0 AND 1 / (l.n - 10 + 200 * (2 - i)) >= 0 RETURN i, l.n, m.n LIMIT 3000", true),
+    ] {
+        let query = format!("{twice} {after}");
+        SIFTED.set(0);
+        let [plain, sifted] = [true, false].map(|off| {
+            OFF.set(off);
+            rows(&mut begin(&db, None), &query)
+        });
+        assert_eq!(sifted, plain, "{query}");
+        assert_eq!(plain.is_err(), query.ends_with("- i)) >= 0 RETURN i, l.n, m.n"));
+        assert_eq!(SIFTED.get() > 0, sifts, "{query}");
+    }
+}
+
+#[test]
 fn a_condition_judged_sooner_and_a_hop_read_ahead_change_no_answer() {
     let mut rng = Rng(33);
     let (mut found, mut failed) = (0, 0);
     parallel::OFF.set(true);
     AHEAD.set(0);
+    SIFTED.set(0);
     for case in 0..40 {
         let (_dir, db) = graph(&mut rng, case % 3 != 0);
         for _ in 0..50 {
             let hop = |rng: &mut Rng| rng.pick(&["--", "--", "-->", "<--", "-[:R]-", "-[:P]-"]);
             let start = rng.pick(&["(a {entity_id: 'b0'})", "(a:B)", "(a)"]);
             let first = rng.pick(&["MATCH", "MATCH", "MATCH", "OPTIONAL MATCH"]);
-            let mut query = format!("{first} {start}{}(b){}(c)", hop(&mut rng), hop(&mut rng));
+            let next = match rng.below(4) {
+                0 => rng.pick(&["-[:R|P*0..2]->", "-[:R*1..3]->", "<-[:P*0..3]-"]),
+                _ => hop(&mut rng),
+            };
+            let mut query = format!("{first} {start}{}(b){next}(c)", hop(&mut rng));
             query += rng.pick(&["", "", "--(d)", "--(a)", " WHERE b.k > 0"]);
             query += rng.pick(&[
                 " WITH a, b, c",
@@ -122,8 +156,9 @@ fn a_condition_judged_sooner_and_a_hop_read_ahead_change_no_answer() {
     }
     let ahead = AHEAD.get();
     assert!(
-        found > 1000 && failed > 50 && ahead > 500,
-        "{found} {failed} {ahead}"
+        found > 1000 && failed > 50 && ahead > 500 && SIFTED.get() > 50,
+        "{found} {failed} {ahead} {}",
+        SIFTED.get()
     );
 }
 

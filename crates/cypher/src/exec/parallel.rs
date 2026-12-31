@@ -18,6 +18,9 @@ const MIN_STARTS: u64 = if cfg!(test) { 4 } else { 2_500 };
 pub(super) const MAX_WORKERS: usize = 8;
 /// Fewer rows than this are matched on the calling thread.
 const MIN_ROWS: usize = 256;
+/// Pieces of a scan for each thread. The nodes of a label are not equal work: the oldest often
+/// have most of the relationships.
+const PIECES: usize = 4;
 /// Rows of the first hops that are worth sharing out, and the most that are kept for that.
 const FANNED: usize = if cfg!(test) { 4 } else { 1024 };
 const MOST_FANNED: usize = 128 * FANNED;
@@ -118,7 +121,16 @@ pub(super) fn project(
         };
         let apart = projection.aggregate.as_ref().is_some_and(|agg| {
             let mut keys = agg.keys.iter().map(|key| &projection.items[*key].0);
-            keys.any(|e| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor))
+            let is = |e: &Expr| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor);
+            // Past a `WITH` that leaves it out, the name may be of something else.
+            let kept = |op: &Op| match op {
+                Op::Project(plan) => plan
+                    .items
+                    .iter()
+                    .any(|(e, to)| is(e) && Some(*to) == anchor),
+                _ => true,
+            };
+            keys.any(is) && segment.iter().all(kept)
         });
         // The shares of a scan are cut by the size of the label, hidden nodes included: the last
         // digit of what a restricted reader adds up may not come from them.
@@ -129,6 +141,9 @@ pub(super) fn project(
         let few = Few {
             // The tests have no label large enough for the others.
             scan: few || apart || cfg!(test) && (past.is_some() || cut_blind),
+            // No two of them hold the same group. Which pieces a thread has decides when it
+            // spills, and so how the sums of floats are cut.
+            pieces: apart && few,
             rows: few,
         };
         let Some(mut partials) = split(ctx, segment, input, few, |index, worker, share| {
@@ -141,7 +156,11 @@ pub(super) fn project(
         };
         // One thread always did what follows a `WITH`: its sums of floats keep their last digit.
         let floats = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.may_sum_floats());
-        if (past.is_some() || cut_blind) && adds("sum") && partials.iter().any(floats) {
+        // What spills is cut where the memory ended, which the size of a share decides.
+        let spilt = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.has_spilled());
+        let blind_spill = ctx.visibility.is_some() && !few.rows && partials.iter().any(spilt);
+        let again = (past.is_some() || cut_blind) && adds("sum") && partials.iter().any(floats);
+        if again || blind_spill {
             drop(partials);
             let held = ctx.budget.retained().saturating_sub(retained);
             ctx.budget.release(held);
@@ -258,6 +277,8 @@ fn each(ctx: &Context<'_, '_>, share: Share<'_, '_>, emit: &mut Emit<'_>) -> Res
 struct Few {
     /// A scan of fewer nodes, but for the hops from them.
     scan: bool,
+    /// A scan is cut into more pieces than there are threads, which take the next when done.
+    pieces: bool,
     /// The rows that the first hops make.
     rows: bool,
 }
@@ -290,7 +311,7 @@ fn split<'p, T: Send>(
     let by_rows = |share: Share<'p, '_>| {
         let size = share.rows.len().div_ceil(threads);
         let rows: Vec<&[Row]> = share.rows.chunks(size).collect();
-        run_workers(ctx, vec![None; rows.len()], |index, worker| {
+        run_workers(ctx, rows.len(), vec![None; rows.len()], |index, worker| {
             let rows = rows[index];
             work(index, worker, Share { rows, ..share })
         })
@@ -306,14 +327,17 @@ fn split<'p, T: Send>(
     }
     if input.len() == 1 {
         let least = if few.scan { MIN_STARTS } else { MIN_NODES };
-        if let Some(scan) = streaming_scan(ctx, segment, least)? {
+        if let Some(scan) = cut_scan(ctx, segment, least, few.pieces)? {
+            let workers = threads.min(scan.ranges.len());
             let partitions = scan
                 .ranges
                 .iter()
                 .map(|&(start, end)| Some((scan.slot, start, end)))
                 .collect();
-            return run_workers(ctx, partitions, |index, worker| work(index, worker, whole))
-                .map(Some);
+            return run_workers(ctx, workers, partitions, |index, worker| {
+                work(index, worker, whole)
+            })
+            .map(Some);
         }
     }
     if !few.rows {
@@ -475,21 +499,25 @@ pub(super) fn on_workers<T: Send>(
     if workers < 2 {
         return Ok(vec![work(0, ctx)?]);
     }
-    run_workers(ctx, vec![None; workers], work)?
+    run_workers(ctx, workers, vec![None; workers], work)?
         .into_iter()
         .collect()
 }
 
+/// `work` for each of `partitions`, in their order. Every worker has one to begin with and takes
+/// the next of those left when it is done, until one of them fails.
 fn run_workers<T: Send>(
     ctx: &Context<'_, '_>,
+    workers: usize,
     partitions: Vec<Option<(usize, NodeId, NodeId)>>,
     work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
 ) -> Result<Vec<Result<T, ExecError>>, ExecError> {
-    let workers = partitions.len();
+    let next = AtomicUsize::new(workers);
     #[cfg(test)]
     tests::SHARED.set(tests::SHARED.get() + 1);
-    let mut reservations: Vec<_> = partitions
-        .iter()
+    #[cfg(test)]
+    tests::LEFT.set(tests::LEFT.get() + partitions.len() - workers);
+    let mut reservations: Vec<_> = (0..workers)
         .map(|_| ctx.budget.worker_reservation())
         .collect();
     let budgets: Vec<_> = reservations
@@ -507,35 +535,44 @@ fn run_workers<T: Send>(
         ctx.visibility,
     );
     let verdicts = ctx.cache.map(|cache| cache.4.clone()).unwrap_or_default();
-    let work = &work;
+    let (work, next, partitions) = (&work, &next, &partitions);
     // Memory of this thread, and of each worker that is done, waits for the last worker.
     let parked = ctx.budget.park();
     let partials: Result<Vec<_>, ExecError> = std::thread::scope(|scope| {
-        let handles: Result<Vec<_>, _> = partitions
+        let handles: Result<Vec<_>, _> = budgets
             .into_iter()
-            .zip(budgets)
             .enumerate()
-            .map(|(index, (partition, budget))| {
+            .map(|(first, budget)| {
                 let verdicts = verdicts.clone();
                 spawn_scoped(scope, move || {
                     let cache = NodeCache::worker(verdicts);
-                    let worker = Context {
-                        txn,
-                        catalog,
-                        params,
-                        budget: &budget,
-                        visibility,
-                        checkpoint_dir,
-                        vars,
-                        cache: Some(&cache),
-                        param_vals,
-                        in_sets,
-                        partition,
-                        hybrid: None,
-                    };
-                    let result = work(index, &worker);
+                    let mut results = vec![];
+                    let mut index = first;
+                    while let Some(&partition) = partitions.get(index) {
+                        let worker = Context {
+                            txn,
+                            catalog,
+                            params,
+                            budget: &budget,
+                            visibility,
+                            checkpoint_dir,
+                            vars,
+                            cache: Some(&cache),
+                            param_vals,
+                            in_sets,
+                            partition,
+                            hybrid: None,
+                        };
+                        let result = work(index, &worker);
+                        if result.is_err() {
+                            // Those before it are all taken, and none after it counts.
+                            next.store(partitions.len(), Ordering::Relaxed);
+                        }
+                        results.push((index, result));
+                        index = next.fetch_add(1, Ordering::Relaxed);
+                    }
                     // What still coexists with the merge: a spilled worker gave its peak back.
-                    (result, budget.held(), budget.park())
+                    (results, budget.held(), budget.park())
                 })
             })
             .collect();
@@ -554,7 +591,9 @@ fn run_workers<T: Send>(
         drop(partials);
         return Err(error);
     }
-    Ok(partials.into_iter().map(|(result, ..)| result).collect())
+    let mut results: Vec<_> = partials.into_iter().flat_map(|(done, ..)| done).collect();
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 /// Immutable partitioning decided before any streaming output is emitted.
@@ -566,6 +605,15 @@ pub(super) fn streaming_scan(
     ctx: &Context<'_, '_>,
     segment: &[Op],
     least: u64,
+) -> Result<Option<StreamingScan>, ExecError> {
+    cut_scan(ctx, segment, least, false)
+}
+
+fn cut_scan(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    least: u64,
+    pieces: bool,
 ) -> Result<Option<StreamingScan>, ExecError> {
     // Virtual values live in a per-RUN arena the workers cannot share.
     if ctx.hybrid.is_some() {
@@ -621,12 +669,13 @@ pub(super) fn streaming_scan(
     if !matches!(anchor.access, Access::Scan) && !super::run::wide_lookup(ctx, anchor, 0, share)? {
         return Ok(None);
     }
-    let chunk = bound.div_ceil(workers as u64);
-    let mut starts = Vec::with_capacity(workers + 1);
+    let parts = if pieces { PIECES * workers } else { workers };
+    let chunk = bound.div_ceil(parts as u64);
+    let mut starts = Vec::with_capacity(parts + 1);
     let (mut before, mut end) = (0, NodeId(0));
     for (&ty, &nodes) in types.iter().zip(&bounds) {
         let (lo, inclusive_hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
-        while starts.len() < workers && starts.len() as u64 * chunk < before + nodes {
+        while starts.len() < parts && starts.len() as u64 * chunk < before + nodes {
             starts.push(NodeId(lo.0 + starts.len() as u64 * chunk - before));
         }
         before += nodes;
