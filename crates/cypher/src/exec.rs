@@ -783,6 +783,12 @@ impl<'db> QueryTransaction<'db> {
         self.outlasts
     }
 
+    /// True if this transaction has nothing to commit or to undo, nor will be refused for what
+    /// another one wrote.
+    pub fn only_reads(&self) -> bool {
+        !self.wrote && !self.has_guards && !self.outlasts
+    }
+
     /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
     /// and returns rows, `s` changes the schema), and what it wrote.
     pub fn take_summary(&mut self) -> (&'static str, Changes) {

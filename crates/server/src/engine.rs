@@ -954,6 +954,7 @@ fn worker(
                             let params = admission
                                 .admit(deadline, ran_query.then_some(&transaction))
                                 .and_then(|()| params_from_pack(params));
+                            let mut alone = false;
                             let output = match params {
                                 Err(error) => Err(error),
                                 Ok(params) => {
@@ -1118,31 +1119,25 @@ fn worker(
                                     if transaction.outlasts_rollback() {
                                         admission.lasts(Lasting::Partly);
                                     }
+                                    // A read on its own is over once its rows are found: nobody
+                                    // has to ask for its COMMIT.
+                                    alone = autocommit
+                                        && deadline.is_none()
+                                        && replica.is_none()
+                                        && standalone_request.is_none();
                                     match lazy {
                                         Lazy::Finished(next) => {
                                             pending = next;
                                             continue;
                                         }
                                         Lazy::Answered(output) => {
-                                            // A read on its own is over once its rows are
-                                            // found: nobody has to ask for its COMMIT.
-                                            let over = autocommit
-                                                && deadline.is_none()
-                                                && replica.is_none()
-                                                && standalone_request.is_none();
                                             let answer = (described(output, name, "r", NONE), 0);
-                                            if over {
-                                                let read = transaction
-                                                    .snapshot_sequence()
-                                                    .filter(|_| !restricted);
-                                                let result = transaction.commit();
-                                                drop(transaction);
-                                                let result = result.map_err(commit_error);
-                                                if result.is_ok() {
-                                                    *admission.ended() =
-                                                        Some(read.map(|n| bookmark(name, n)));
-                                                }
-                                                let _ = reply.send(result.map(|_| answer));
+                                            if alone && transaction.only_reads() {
+                                                let read = end_read(transaction, name, restricted);
+                                                let _ = reply.send(read.map(|bookmark| {
+                                                    *admission.ended() = Some(bookmark);
+                                                    answer
+                                                }));
                                                 break;
                                             }
                                             let result = transaction.check_transaction_deadline();
@@ -1198,6 +1193,18 @@ fn worker(
                             if result.is_err() {
                                 stream = None;
                                 transaction.rollback();
+                            }
+                            if alone
+                                && result.is_ok()
+                                && stream.is_none()
+                                && transaction.only_reads()
+                            {
+                                let read = end_read(transaction, name, restricted);
+                                let _ = reply.send(read.and_then(|bookmark| {
+                                    *admission.ended() = Some(bookmark);
+                                    result
+                                }));
+                                break;
                             }
                             let _ = reply.send(result);
                         }
@@ -1380,6 +1387,17 @@ fn worker(
             }
         }
     }
+}
+
+/// Ends a transaction that only read. Returns its bookmark: the last commit it saw.
+fn end_read(
+    mut transaction: QueryTransaction<'_>,
+    name: &str,
+    restricted: bool,
+) -> Result<Option<String>, EngineError> {
+    let read = transaction.snapshot_sequence().filter(|_| !restricted);
+    transaction.commit().map_err(commit_error)?;
+    Ok(read.map(|n| bookmark(name, n)))
 }
 
 /// A RUN whose text and parameters are no longer than this is copied for the worker unasked.
@@ -2533,6 +2551,14 @@ mod tests {
             assert!(engine.commit().unwrap().is_some(), "a read has a bookmark");
         }
         assert!(whole > 0, "a helper answered every one");
+        // So is one that has to find every row first, and it can be read again and again.
+        for _ in 0..3 {
+            let (result, told) = run_alone(&mut engine, "MATCH (c:Customer) RETURN count(c)");
+            let result = result.unwrap();
+            assert!(told);
+            assert_eq!(result.rows, [[PackValue::Int(3)]]);
+            assert!(engine.commit().unwrap().is_some());
+        }
         // A write is over at its COMMIT, and a transaction asked for goes on.
         let (result, told) = run_alone(&mut engine, "CREATE (:Customer {entity_id: 'new'})");
         result.unwrap();
