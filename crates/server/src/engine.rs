@@ -84,11 +84,17 @@ pub(crate) struct RunAdmission {
     gone: Arc<AtomicBool>,
     /// What the last RUN did that a rollback does not undo.
     lasting: Arc<std::sync::Mutex<Lasting>>,
+    /// The last RUN was a read of its own that is over, and this its bookmark if it has one.
+    ended: Arc<std::sync::Mutex<Option<Option<String>>>>,
 }
 
 impl RunAdmission {
     fn lasts(&self, lasting: Lasting) {
         *self.lasting.lock().unwrap_or_else(|e| e.into_inner()) = lasting;
+    }
+
+    fn ended(&self) -> std::sync::MutexGuard<'_, Option<Option<String>>> {
+        self.ended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Ok when process and container memory let a new RUN start, after waiting in the query
@@ -141,6 +147,10 @@ pub struct DbEngine {
     last_pull_consumed: Option<usize>,
     /// The open transaction had a successful RUN.
     ran: bool,
+    /// What an autocommit BEGIN answers, read with the answer of its RUN: one wait, not two.
+    begun: Option<mpsc::Receiver<Result<(), EngineError>>>,
+    /// Nothing the worker answered since the last transaction ended was an error.
+    sound: bool,
 }
 
 impl DbEngine {
@@ -202,6 +212,7 @@ impl DbEngine {
             pool: databases.query_pool(),
             gone: Arc::default(),
             lasting: Arc::default(),
+            ended: Arc::default(),
         };
         Self {
             databases,
@@ -216,12 +227,14 @@ impl DbEngine {
             pull_memory: None,
             last_pull_consumed: None,
             ran: false,
+            begun: None,
+            sound: true,
         }
     }
 
     fn started(&mut self) -> Result<&mpsc::SyncSender<Command>, EngineError> {
         if self.sender.is_none() {
-            let (sender, receiver) = mpsc::sync_channel(1);
+            let (sender, receiver) = mpsc::sync_channel(2);
             let (databases, name) = (Arc::clone(&self.databases), self.default_database.clone());
             let (access, replica) = (self.access.clone(), self.replica.clone());
             let admission = self.admission.clone();
@@ -243,7 +256,14 @@ impl DbEngine {
         self.started()?
             .send(command(reply))
             .map_err(|_| worker_error())?;
-        receiver.recv().map_err(|_| worker_error())?
+        let answer = receiver.recv().unwrap_or_else(|_| Err(worker_error()));
+        // Without a BEGIN what came after it means nothing.
+        let answer = match self.begun.take().map(|begun| begun.recv()) {
+            Some(Ok(Err(refused))) => Err(refused),
+            _ => answer,
+        };
+        self.sound &= answer.is_ok();
+        answer
     }
 }
 
@@ -337,6 +357,7 @@ impl QueryEngine for DbEngine {
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
         self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
+        *self.admission.ended() = None;
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -362,8 +383,9 @@ impl QueryEngine for DbEngine {
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
         self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
-        self.ask(|reply| {
-            Command::Begin(
+        let (reply, begun) = mpsc::channel();
+        self.started()?
+            .send(Command::Begin(
                 db.map(str::to_owned),
                 read_only,
                 request_id.map(str::to_owned),
@@ -371,11 +393,17 @@ impl QueryEngine for DbEngine {
                 timeout,
                 true,
                 reply,
-            )
-        })
+            ))
+            .map_err(|_| worker_error())?;
+        self.begun = Some(begun);
+        Ok(())
     }
 
     fn check_transaction(&mut self) -> Result<(), EngineError> {
+        // Only a deadline ends a transaction whose last RUN went well.
+        if self.ran && self.sound && self.deadline.is_none() {
+            return Ok(());
+        }
         self.ask(Command::Check)
     }
 
@@ -392,10 +420,14 @@ impl QueryEngine for DbEngine {
         self.deferred = 0;
         self.last_pull_consumed = None;
         self.admission.lasts(Lasting::No);
-        // A later RUN of an open transaction is admitted by the worker, which knows its place.
-        if !self.ran {
+        *self.admission.ended() = None;
+        // The worker admits every RUN before it converts its parameters. One with much to copy
+        // is asked here too, before it is copied; a later RUN of an open transaction is not,
+        // for only the worker knows its place.
+        if !self.ran && query.len() + pack_bytes(params) > COPIED_FREELY {
             if let Err(refusal) = self.admission.admit(self.deadline, None) {
                 // Direct engine callers also must not commit writes from a failed RUN.
+                self.begun = None;
                 self.ask(Command::Abort)?;
                 return Err(refusal);
             }
@@ -411,6 +443,10 @@ impl QueryEngine for DbEngine {
         self.ran = true;
         self.deferred = deferred;
         Ok(result)
+    }
+
+    fn all_told(&self) -> bool {
+        self.deferred == 0 && self.sound && self.admission.ended().is_some()
     }
 
     fn describe(&self, query: &str) -> Option<(&'static str, String)> {
@@ -467,6 +503,10 @@ impl QueryEngine for DbEngine {
         self.deferred = 0;
         self.ran = false;
         self.last_pull_consumed = None;
+        self.sound = true;
+        if let Some(bookmark) = self.admission.ended().take() {
+            return Ok(bookmark);
+        }
         self.ask(Command::Commit)
     }
 
@@ -474,6 +514,9 @@ impl QueryEngine for DbEngine {
         self.deferred = 0;
         self.ran = false;
         self.last_pull_consumed = None;
+        self.begun = None;
+        self.sound = true;
+        *self.admission.ended() = None;
         if self.sender.is_none() {
             return Ok(());
         }
@@ -1080,6 +1123,37 @@ fn worker(
                                             pending = next;
                                             continue;
                                         }
+                                        Lazy::Answered(output) => {
+                                            // A read on its own is over once its rows are
+                                            // found: nobody has to ask for its COMMIT.
+                                            let over = autocommit
+                                                && deadline.is_none()
+                                                && replica.is_none()
+                                                && standalone_request.is_none();
+                                            let answer = (described(output, name, "r", NONE), 0);
+                                            if over {
+                                                let read = transaction
+                                                    .snapshot_sequence()
+                                                    .filter(|_| !restricted);
+                                                let result = transaction.commit();
+                                                drop(transaction);
+                                                let result = result.map_err(commit_error);
+                                                if result.is_ok() {
+                                                    *admission.ended() =
+                                                        Some(read.map(|n| bookmark(name, n)));
+                                                }
+                                                let _ = reply.send(result.map(|_| answer));
+                                                break;
+                                            }
+                                            let result = transaction.check_transaction_deadline();
+                                            if result.is_err() {
+                                                transaction.rollback();
+                                            }
+                                            let _ = reply.send(
+                                                result.map(|()| answer).map_err(execution_error),
+                                            );
+                                            continue;
+                                        }
                                         Lazy::Output(output) => output.map_err(execution_error),
                                     }
                                 }
@@ -1308,6 +1382,9 @@ fn worker(
     }
 }
 
+/// A RUN whose text and parameters are no longer than this is copied for the worker unasked.
+const COPIED_FREELY: usize = 64 << 10;
+
 /// Output pages are bounded and own their accounting until transport delivery.
 const LAZY_PAGE: usize = 1000;
 const LAZY_OPEN: usize = usize::MAX;
@@ -1328,6 +1405,8 @@ enum Lazy {
     /// The RUN was answered lazily and its result has ended (consumed, discarded or
     /// interrupted). Carries the command that interrupted it, if any.
     Finished(Option<Command>),
+    /// It was over before a helper took it: all its rows, for the RUN to answer with.
+    Answered(QueryResult),
     /// Not a lazy plan (or refused before its fields): the ordinary path's output.
     Output(Result<RunOutput, ExecError>),
 }
@@ -1441,9 +1520,22 @@ struct Served {
     interrupted: Option<Command>,
 }
 
+/// How long a RUN may work before a helper answers for it. Most reads by key are over by then,
+/// and each time a thread waits for another costs them more than their own work.
+const HEAD_START: Duration = Duration::from_millis(1);
+
+/// What a helper needs to answer the client while the RUN goes on.
+struct Serving {
+    lazy: LazyRows,
+    commands: mpsc::Receiver<Command>,
+    lease: brainwire_cypher::exec::QueryMemoryLease,
+    hand_back: mpsc::Sender<Served>,
+}
+
 /// Runs a RUN here while a helper thread answers the client (docs/design/lazy-executor.md). A
 /// plan that streams answers RUN with its fields and no records; PULL drains the bounded queue
 /// of the rows found (at most two pages). Any other command stops the RUN and is handed back.
+/// A RUN that ends within [`HEAD_START`] and one page has no use for the helper.
 fn lazy_run(
     transaction: &mut QueryTransaction<'_>,
     receiver: &mut mpsc::Receiver<Command>,
@@ -1466,20 +1558,40 @@ fn lazy_run(
     };
     let (pages, produced) = mpsc::sync_channel::<Produced>(2);
     let (hand_back, served) = mpsc::channel();
+    let lazy = LazyRows {
+        produced,
+        stop,
+        buffer: Default::default(),
+        bytes: 0,
+        page_limit,
+        open: true,
+        failure: None,
+    };
     // Until it is handed back: if the helper dies the commands are gone, which ends the worker.
-    let commands = std::mem::replace(receiver, mpsc::channel().1);
-    let (name, reply) = (name.to_string(), reply.clone());
+    let serving = Arc::new(std::sync::Mutex::new(Some(Serving {
+        lazy,
+        commands: std::mem::replace(receiver, mpsc::channel().1),
+        lease,
+        hand_back,
+    })));
+    // Whoever takes it answers the client.
+    let take = |serving: &std::sync::Mutex<Option<Serving>>| {
+        serving.lock().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    let (go, told) = mpsc::channel::<()>();
+    let (name, answer, theirs) = (name.to_string(), reply.clone(), Arc::clone(&serving));
     helper.run(move || {
-        let lazy = LazyRows {
-            produced,
-            stop,
-            buffer: Default::default(),
-            bytes: 0,
-            page_limit,
-            open: true,
-            failure: None,
+        let _ = told.recv_timeout(HEAD_START);
+        let Some(Serving {
+            lazy,
+            commands,
+            lease,
+            hand_back,
+        }) = take(&theirs)
+        else {
+            return;
         };
-        let (started, interrupted) = serve_lazy(lazy, &commands, deadline, lease, &name, &reply);
+        let (started, interrupted) = serve_lazy(lazy, &commands, deadline, lease, &name, &answer);
         let _ = hand_back.send(Served {
             receiver: commands,
             started,
@@ -1490,13 +1602,14 @@ fn lazy_run(
     let mut page_bytes = 0;
     let mut producer_page_limit = page_limit;
     let mut failed = None;
-    let mut started = false;
+    let mut started = None;
+    let mut paged = false;
     let result = transaction.run_lazy_leased_with_access(
         query,
         params,
         access,
         &mut |fields| {
-            started = true;
+            started = Some(fields.to_vec());
             pages.send(Produced::Fields(fields.to_vec())).is_ok()
         },
         Arc::clone(&cancellation),
@@ -1515,9 +1628,37 @@ fn lazy_run(
             }
             let full = Produced::Page(std::mem::take(&mut page));
             page_bytes = 0;
+            if !std::mem::replace(&mut paged, true) {
+                let _ = go.send(());
+            }
             pages.send(full).is_ok()
         },
     );
+    // An error behind the columns belongs to the PULL, as it does when it comes later.
+    let whole = !paged && failed.is_none() && (started.is_none() || result.is_ok());
+    if let Some(serving) = whole.then(|| take(&serving)).flatten() {
+        *receiver = serving.commands;
+        return match result {
+            Ok(LazyRun::Streamed) => {
+                let mut leases = Vec::with_capacity(page.len());
+                let rows = (page.into_iter())
+                    .map(|(row, lease, _)| {
+                        leases.push(lease);
+                        row
+                    })
+                    .collect();
+                Lazy::Answered(QueryResult {
+                    memory: Some(OutputMemory::new((serving.lease, leases))),
+                    fields: started.unwrap_or_default(),
+                    rows,
+                    summary: vec![],
+                })
+            }
+            Ok(LazyRun::Output(output)) => Lazy::Output(Ok(output)),
+            Err(error) => Lazy::Output(Err(error)),
+        };
+    }
+    drop(go);
     let outcome = match result {
         Ok(LazyRun::Streamed) => {
             if let Some(error) = failed {
@@ -1532,7 +1673,7 @@ fn lazy_run(
             None
         }
         Ok(LazyRun::Output(output)) => Some(Ok(output)),
-        Err(error) if started => {
+        Err(error) if started.is_some() => {
             let _ = pages.send(Produced::Failed(execution_error(error)));
             None
         }
@@ -2319,7 +2460,8 @@ mod tests {
             .run(
                 None,
                 "CREATE (:Customer {entity_id:'never'})",
-                &PackValue::Bytes(vec![1]),
+                // Long enough to be asked about before it is copied for the worker too.
+                &PackValue::Bytes(vec![1; COPIED_FREELY + 1]),
             )
             .err()
             .unwrap();
@@ -2327,6 +2469,109 @@ mod tests {
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
         engine.abort().unwrap();
+    }
+
+    #[test]
+    fn a_small_run_is_refused_under_memory_pressure_before_parameter_conversion() {
+        let (_dir, databases, mut engine, pressured) = pressure_fixture();
+        pressured.store(true, std::sync::atomic::Ordering::SeqCst);
+        for autocommit in [true, false] {
+            if autocommit {
+                engine
+                    .begin_autocommit_with_timeout(None, false, None, None, None)
+                    .unwrap();
+            } else {
+                engine.begin(None).unwrap();
+            }
+            let error = engine
+                .run(
+                    None,
+                    "CREATE (:Customer {entity_id:'never'})",
+                    &PackValue::Bytes(vec![1]),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "Neo.TransientError.General.MemoryPressure");
+            assert!(!engine.all_told());
+            engine.abort().unwrap();
+        }
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
+    }
+
+    /// Begins an autocommit transaction, runs `query` in it and says whether nothing was left
+    /// to wait for.
+    fn run_alone(engine: &mut DbEngine, query: &str) -> (Result<QueryResult, EngineError>, bool) {
+        engine
+            .begin_autocommit_with_timeout(None, false, None, None, None)
+            .unwrap();
+        let result = engine.run(None, query, &PackValue::Map(vec![]));
+        (result, engine.all_told())
+    }
+
+    #[test]
+    fn a_short_read_is_over_when_its_run_answers() {
+        let (_dir, databases, session) = streaming_session(64 << 20);
+        drop(session);
+        seed_customers(&databases, 3, 8);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        // How fast the machine is decides who answers; what is answered may not depend on it.
+        let mut whole = 0;
+        for _ in 0..200 {
+            let (result, told) =
+                run_alone(&mut engine, "MATCH (c:Customer) RETURN c.entity_id AS id");
+            let mut result = result.unwrap();
+            assert_eq!(result.fields, ["id"]);
+            engine.check_transaction().unwrap();
+            if told {
+                whole += 1;
+                assert_eq!(engine.deferred_rows(), 0);
+            } else {
+                result.rows.extend(engine.pull(usize::MAX, false).unwrap());
+                engine.take_pull_memory();
+            }
+            assert_eq!(result.rows.len(), 3);
+            assert!(engine.commit().unwrap().is_some(), "a read has a bookmark");
+        }
+        assert!(whole > 0, "a helper answered every one");
+        // A write is over at its COMMIT, and a transaction asked for goes on.
+        let (result, told) = run_alone(&mut engine, "CREATE (:Customer {entity_id: 'new'})");
+        result.unwrap();
+        assert!(!told);
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 3);
+        assert!(engine.commit().unwrap().is_some());
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 4);
+        engine.begin(None).unwrap();
+        for _ in 0..2 {
+            engine
+                .run(None, "RETURN 1 AS one", &PackValue::Map(vec![]))
+                .unwrap();
+            assert!(!engine.all_told());
+        }
+        engine.abort().unwrap();
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_begin_that_fails_is_told_by_its_run() {
+        let (_dir, databases, session) = streaming_session(64 << 20);
+        drop(session);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        let explicit = engine.begin(Some("nowhere")).unwrap_err();
+        engine.abort().unwrap();
+        engine
+            .begin_autocommit_with_timeout(Some("nowhere"), false, None, None, None)
+            .unwrap();
+        let refused = engine.run(None, "RETURN 1", &PackValue::Map(vec![]));
+        let refused = refused.err().expect("there is no such database");
+        assert_eq!(
+            (refused.code, refused.message),
+            (explicit.code, explicit.message)
+        );
+        assert!(!engine.all_told());
+        engine.abort().unwrap();
+        let (result, _) = run_alone(&mut engine, "RETURN 1");
+        result.unwrap();
+        engine.commit().unwrap();
     }
 
     #[test]
@@ -3228,7 +3473,11 @@ mod tests {
         let output = engine
             .run(None, "MATCH (n:Customer) RETURN count(n)", &none)
             .unwrap();
-        assert_eq!(engine.pull(10, false).unwrap(), [[PackValue::Int(300)]]);
+        let rows = match engine.deferred_rows() {
+            0 => output.rows.clone(),
+            _ => engine.pull(10, false).unwrap(),
+        };
+        assert_eq!(rows, [[PackValue::Int(300)]]);
         drop((output, engine.take_pull_memory()));
         engine.commit().unwrap();
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);

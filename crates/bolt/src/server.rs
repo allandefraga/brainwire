@@ -1534,44 +1534,52 @@ async fn handle_connection_with_ingress<
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
                         let lease = admission.take();
                         let worker_started = tokio::time::Instant::now();
-                        let mut work = tokio::task::spawn_blocking(move || {
-                            let _admission = lease;
-                            let mut session = session;
-                            if signal == Some(Signal::Reset) && !commit {
-                                session.interrupt();
-                            }
-                            let (responses, continuation) = session.handle_page(req);
-                            (session, responses, continuation)
-                        });
-                        // The engine stops waiting and working for a client that left or sent
-                        // RESET, and when the server must go. A COMMIT goes to its end.
-                        let worked = async {
-                            tokio::select! {
-                                biased;
-                                worked = &mut work => worked,
-                                () = async {
+                        let (next, responses, continuation) =
+                            if signal.is_none() && session.at_hand(&req) {
+                                // Two threads that wait for each other cost more than these rows.
+                                let _admission = lease;
+                                let (responses, continuation) = session.handle_page(req);
+                                (session, responses, continuation)
+                            } else {
+                                let mut work = tokio::task::spawn_blocking(move || {
+                                    let _admission = lease;
+                                    let mut session = session;
+                                    if signal == Some(Signal::Reset) && !commit {
+                                        session.interrupt();
+                                    }
+                                    let (responses, continuation) = session.handle_page(req);
+                                    (session, responses, continuation)
+                                });
+                                // The engine stops waiting and working for a client that left or sent
+                                // RESET, and when the server must go. A COMMIT goes to its end.
+                                let worked = async {
                                     tokio::select! {
-                                        _ = input.watch() => {}
-                                        () = reached(&mut draining, Drain::Over) => {}
+                                        biased;
+                                        worked = &mut work => worked,
+                                        () = async {
+                                            tokio::select! {
+                                                _ = input.watch() => {}
+                                                () = reached(&mut draining, Drain::Over) => {}
+                                            }
+                                        }, if stoppable => {
+                                            if let Some(gone) = &gone {
+                                                gone.store(true, Ordering::Release);
+                                            }
+                                            work.await
+                                        }
                                     }
-                                }, if stoppable => {
-                                    if let Some(gone) = &gone {
-                                        gone.store(true, Ordering::Release);
-                                    }
-                                    work.await
-                                }
-                            }
-                        };
-                        let worked = keeping_alive(
-                            &mut output,
-                            (limits.keep_alive, limits.keep_alive),
-                            limits.io_timeout,
-                            worked,
-                        )
-                        .await?;
-                        let (next, responses, continuation) = worked.map_err(|err| {
-                            std::io::Error::other(format!("query worker failed: {err}"))
-                        })?;
+                                };
+                                let worked = keeping_alive(
+                                    &mut output,
+                                    (limits.keep_alive, limits.keep_alive),
+                                    limits.io_timeout,
+                                    worked,
+                                )
+                                .await?;
+                                worked.map_err(|err| {
+                                    std::io::Error::other(format!("query worker failed: {err}"))
+                                })?
+                            };
                         // Authenticated engine work is excluded from the IO budget,
                         // including work between pages of the same PULL.
                         if response_deadline.is_none() {

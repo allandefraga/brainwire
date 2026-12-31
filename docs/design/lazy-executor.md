@@ -6,7 +6,9 @@ Linux memory qualification remain release gates; see `PRODUCTION-v0.12.md`.
 ## Execution
 
 The thread of the session owns the transaction and its immutable snapshot and
-does the RUN, while a helper thread answers the client from what it finds.
+does the RUN, while a helper thread answers the client from what it finds. A RUN that ends
+within a millisecond and one page answers by itself, with all its rows, and a read that is a
+transaction of its own is then over: its PULL waits for no other thread.
 Helpers are kept (at most 64 idle ones) and go from one RUN to the next, because
 starting a thread costs more than a key lookup. Eligible plans have one
 read-only part and no blocking projection, aggregation, DISTINCT, SKIP/LIMIT,

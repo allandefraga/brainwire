@@ -431,6 +431,11 @@ pub trait QueryEngine {
     fn deferred_rows(&self) -> usize {
         0
     }
+    /// Whether the session has every row of the last RUN, and neither `check_transaction` nor
+    /// `commit` has to wait for anything.
+    fn all_told(&self) -> bool {
+        false
+    }
     /// Up to *n* more of the last RUN's deferred rows, or drop *n* of them unread
     /// when *discard*. Only called while [`QueryEngine::deferred_rows`] is nonzero.
     /// Transfer accounting for the rows returned by the last pull. It follows
@@ -1248,6 +1253,15 @@ impl<E: QueryEngine> Session<E> {
             memory,
             settled: self.settled,
         }
+    }
+
+    /// Whether `req` asks for rows that are here, and nothing else is left to do: it needs no
+    /// thread that may block. An audit log is written to a file.
+    pub(crate) fn at_hand(&self, req: &Request) -> bool {
+        matches!(req, Request::Pull { .. })
+            && self.state == State::Streaming
+            && self.audit.is_none()
+            && self.engine.all_told()
     }
 
     /// Bound each transport batch even when the client asks for every remaining row.

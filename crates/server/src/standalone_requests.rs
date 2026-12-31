@@ -364,6 +364,14 @@ mod integration_tests {
         );
     }
 
+    /// Whether a transaction of one RUN is, which tells it when that is asked for.
+    fn refused(engine: &mut DbEngine, read_only: bool, request: Option<&str>) -> bool {
+        engine
+            .begin_autocommit_with_timeout(None, read_only, request, None, None)
+            .and_then(|()| engine.run(None, "RETURN 1", &PackValue::Map(vec![])))
+            .is_err()
+    }
+
     #[test]
     fn missing_auth_grant_visibility_and_non_explicit_identity_are_denied() {
         let (_root, _config, databases) = fixture();
@@ -384,9 +392,7 @@ mod integration_tests {
             _ => unreachable!(),
         };
         let mut e = engine(&databases, no_grant.clone());
-        assert!(e
-            .begin_autocommit_with_timeout(None, true, None, None, None)
-            .is_err());
+        assert!(refused(&mut e, true, None));
         e.abort().unwrap();
         for delegated in [false, true] {
             if let AccessContext::Authenticated(p) = &mut no_grant {
@@ -436,9 +442,7 @@ mod integration_tests {
             }
         }
         let mut e = engine(&databases, principal("writer", GraphAccess::Write));
-        assert!(e
-            .begin_autocommit_with_timeout(None, false, Some("seed"), None, None)
-            .is_err());
+        assert!(refused(&mut e, false, Some("seed")));
         e.abort().unwrap();
         assert!(e.begin_with_request_id(None, true, Some("seed")).is_err());
         e.abort().unwrap();
