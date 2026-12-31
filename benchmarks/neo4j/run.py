@@ -370,15 +370,20 @@ def l1_brainwire(eng: Engine, man: dict, data_dir: Path) -> tuple:
     batch, workers = eng.a.bulk_batch, eng.a.bulk_workers
     with ProcessPoolExecutor(workers) as pool:
         def send(kind, name, ends, files):
-            futs = [pool.submit(dataset.bulk_send, eng.port, "benchmark", sid, kind, name, ends, str(data_dir / f), batch, D.__name__) for f in files]
+            return [pool.submit(dataset.bulk_send, eng.port, "benchmark", sid, kind, name, ends, str(data_dir / f), batch, D.__name__) for f in files]
+
+        def total(futs):
             res = [f.result() for f in futs]
             return sum(r[0] for r in res), sum(r[1] for r in res)
+        # Every node before the first relationship; within each, no type waits for another.
+        sent_nodes = {label: send("nodes", label, (), man["files"][label]) for label in labels}
         for label in labels:
-            got, _ = send("nodes", label, (), man["files"][label])
+            got, _ = total(sent_nodes[label])
             if got != man["label_counts"][label]:
                 raise RuntimeError(f"bulk nodes {label}: accepted {got}, expected {man['label_counts'][label]}")
-        for rel, (s, d, _) in D.RELS.items():
-            got, missing = send("edges", rel, (s, d), man["files"]["rel:" + rel])
+        sent_rels = {rel: send("edges", rel, (s, d), man["files"]["rel:" + rel]) for rel, (s, d, _) in D.RELS.items()}
+        for rel in D.RELS:
+            got, missing = total(sent_rels[rel])
             if got != man["rel_counts"][rel] or missing:
                 raise RuntimeError(f"bulk edges {rel}: accepted {got}, missing {missing}, expected {man['rel_counts'][rel]}")
     sent = time.perf_counter() - t
@@ -803,8 +808,10 @@ def do_run(args) -> int:
                       "L1.online_store_mib": round(l1["disk_breakdown_bytes"]["/d/benchmark"] / 2**20)})
             l1 = {**direct, "index_seconds": 0.0, "total_seconds": direct["load_seconds"]}
         report["raw"]["L1"] = l1
-        m.update({"L1.total_seconds": round(l1["total_seconds"], 2), "L1.load_seconds": round(l1["load_seconds"], 2),
-                  "L1.peak_cgroup_mib": l1["peak_cgroup_mib"], "L1.peak_anon_mib": l1["peak_anon_mib"],
+        # An online load is never put beside an offline import: it gets names of its own.
+        way = "L1.online_" if args.engine == "brainwire" and not direct else "L1."
+        m.update({f"{way}total_seconds": round(l1["total_seconds"], 2), f"{way}load_seconds": round(l1["load_seconds"], 2),
+                  f"{way}peak_cgroup_mib": l1["peak_cgroup_mib"], f"{way}peak_anon_mib": l1["peak_anon_mib"],
                   "L1.disk_mib": round(l1["disk_bytes"] / 2**20),
                   "L1.store_mib": round(l1["disk_breakdown_bytes"]["/d/databases" if args.engine == "neo4j" else "/d/benchmark"] / 2**20)})
         dg["L1.counts"] = verify_counts(conn, man)
