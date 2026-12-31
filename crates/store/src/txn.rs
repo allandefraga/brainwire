@@ -1108,20 +1108,21 @@ impl<'db> Txn<'db> {
 
     /// Reads the lists of `prefixes`, all of one length, that are not in memory and leaves
     /// there those of up to `limit` keys, for the visits that follow: an iterator for them all
-    /// instead of one each. `seen` gets the keys of each, without the prefix.
+    /// instead of one each. `seen` gets the keys of each, without the prefix. Whether it had
+    /// to read.
     pub(crate) fn adjacency_ahead(
         &self,
         cf: Cf,
         prefixes: &[Vec<u8>],
         limit: usize,
         seen: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
         let mut wanted = Vec::with_capacity(prefixes.len());
         for prefix in prefixes {
             let known = self.record(cf, prefix);
             let Some((records, seq, record)) = known.filter(|_| self.writes.is_empty()) else {
-                return Ok(());
+                return Ok(false);
             };
             match records.get(record, seq) {
                 Some(Some(list)) => seen(&list),
@@ -1130,13 +1131,13 @@ impl<'db> Txn<'db> {
         }
         // One is read as well by its visit.
         if wanted.len() < 2 {
-            return Ok(());
+            return Ok(false);
         }
         wanted.sort_unstable_by_key(|(prefix, _)| *prefix);
         wanted.dedup_by_key(|(prefix, _)| *prefix);
         let (records, seq) = match self.record(cf, wanted[0].0) {
             Some((records, seq, _)) => (records, seq),
-            None => return Ok(()),
+            None => return Ok(false),
         };
         let mut options = rocksdb::ReadOptions::default();
         if let Some(upper) = prefix_end(wanted[wanted.len() - 1].0) {
@@ -1171,7 +1172,7 @@ impl<'db> Txn<'db> {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The keys [`Self::visit_adjacency`] visits, in order and without their `prefix`, when

@@ -3283,14 +3283,15 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
 
 /// Reads the relationships of `nodes` that visits are about to ask for into the memory they are
 /// answered from, and adds the nodes at their other end to `ends`. It changes no answer: what
-/// is not read here, for being long or for an error, is read by its visit.
+/// is not read here, for being long or for an error, is read by its visit. `false` when the
+/// lists were in memory, but for one at most.
 pub fn read_edges_ahead(
     txn: &Txn,
     cf: Cf,
     nodes: &[NodeId],
     types: &[EdgeTypeId],
     ends: &mut Vec<NodeId>,
-) {
+) -> bool {
     let mut read = |ty: Option<&EdgeTypeId>| {
         let prefix = |node: &NodeId| {
             let mut prefix = node.0.to_be_bytes().to_vec();
@@ -3310,11 +3311,13 @@ pub fn read_edges_ahead(
             }
         };
         // The visit meets the error, if it comes to that node.
-        let _ = txn.adjacency_ahead(cf, &prefixes, SHORT_LIST, &mut seen);
+        txn.adjacency_ahead(cf, &prefixes, SHORT_LIST, &mut seen)
+            .unwrap_or(false)
     };
     match types {
         [] => read(None),
-        types => types.iter().for_each(|ty| read(Some(ty))),
+        // Each of them, whatever the first says.
+        types => types.iter().filter(|ty| read(Some(ty))).count() > 0,
     }
 }
 

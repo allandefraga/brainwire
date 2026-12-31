@@ -1,5 +1,6 @@
 //! Shared out or not, a query gives the same rows in the same order, or the same error.
 use super::super::order::tests::{begin, graph, query, rows, Rng};
+use super::super::run::hop_tests::hub;
 use super::{AtomicUsize, Lanes, Ordering};
 use std::cell::Cell;
 
@@ -8,6 +9,8 @@ thread_local! {
     pub(in crate::exec) static OFF: Cell<bool> = const { Cell::new(false) };
     /// Queries whose rows, or whose scan, were shared out.
     pub(super) static SHARED: Cell<usize> = const { Cell::new(0) };
+    /// Pieces of a scan beyond one for each thread.
+    pub(super) static LEFT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A few hops from a few nodes, and something that gathers the rows.
@@ -97,6 +100,27 @@ fn a_scan_after_a_with_is_shared_out() {
             assert_eq!(many, one, "{reader:?}: {query}");
             assert_eq!(SHARED.get() > 0, shares, "{query}");
         }
+    }
+}
+
+#[test]
+fn pieces_of_a_scan_come_back_in_its_order() {
+    let (_dir, db) = hub();
+    for (query, pieces) in [
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, count(m), sum(m.n * 0.1)", true),
+        ("MATCH (l:L)--(m) WITH l, collect(m.n) AS ns RETURN l.n, ns", true),
+        // The first of two errors, wherever its thread is.
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, sum(CASE WHEN l.n < 60 THEN 1 / (l.n - 40) ELSE date(l.n) END)", true),
+        // Groups that two pieces would share, so memory would be taken for both.
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l.n % 7, count(m)", false),
+    ] {
+        LEFT.set(0);
+        let [one, many] = [true, false].map(|off| {
+            OFF.set(off);
+            rows(&mut begin(&db, None), query)
+        });
+        assert_eq!(many, one, "{query}");
+        assert_eq!(LEFT.get() > 0, pieces, "{query}");
     }
 }
 

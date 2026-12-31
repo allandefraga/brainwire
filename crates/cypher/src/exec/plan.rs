@@ -320,6 +320,10 @@ pub(super) struct Expand {
     pub then: Vec<(Direction, Vec<brainwire_core::ids::EdgeTypeId>)>,
     /// Set while most of the nodes offered pass, so that their next hop is taken.
     pub passes: RowHint,
+    /// Set while fewer pass, but not next to none: which do is found out before reading ahead.
+    pub sifts: RowHint,
+    /// What its conditions read is in the row or is a property: asking twice changes nothing.
+    pub plain: bool,
     /// The rows of its relationships are read, so they are fetched a batch at a time.
     pub rows: RowHint,
     /// Of a variable length from 0 or 1: what follows gives the same answer for each end once,
@@ -2359,6 +2363,8 @@ impl Planner<'_, '_, '_> {
 
     /// Tells each hop which follow from its end. `met`: the last one is not looked up by both ends.
     fn look_ahead(&self, steps: &mut [Step], met: bool) {
+        /// Of a variable length.
+        const MOST: u32 = 8;
         let last = steps.len() - 1;
         for at in 0..last {
             let mut then = vec![];
@@ -2378,7 +2384,11 @@ impl Planner<'_, '_, '_> {
                 {
                     break;
                 }
-                then.push((expand.direction, expand.types.clone()));
+                // Each hop of a variable length goes on from the ends of the one before.
+                let most = expand
+                    .length
+                    .map_or(1, |(_, max)| max.unwrap_or(MOST).min(MOST));
+                then.extend((0..most).map(|_| (expand.direction, expand.types.clone())));
                 let name = self.slot_name(expand.to.slot);
                 let labels = |test: &Expr| super::order::any_label(test, &name).is_some();
                 // Past a condition, fewer are read than would be ahead.
@@ -2391,9 +2401,14 @@ impl Planner<'_, '_, '_> {
                 }
                 from = expand.to.slot;
             }
-            let easy = steps[at].filters.is_empty();
-            if let StepKind::Expand(expand) = &mut steps[at].kind {
-                expand.passes.set(easy && expand.to.props.is_empty());
+            let Step { kind, filters } = &mut steps[at];
+            if let StepKind::Expand(expand) = kind {
+                expand
+                    .passes
+                    .set(filters.is_empty() && expand.to.props.is_empty());
+                let props = expand.to.props.iter().chain(&expand.rel_props);
+                let mut asked = props.map(|(_, value)| value).chain(&*filters);
+                expand.plain = asked.all(|e| self.reads(e).is_some());
                 expand.then = then;
             }
         }
@@ -2579,6 +2594,8 @@ impl Planner<'_, '_, '_> {
                     page: None,
                     then: vec![],
                     passes: RowHint::default(),
+                    sifts: RowHint::default(),
+                    plain: false,
                     rows: RowHint::default(),
                 }),
                 filters: vec![],

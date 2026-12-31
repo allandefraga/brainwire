@@ -3733,17 +3733,20 @@ const HOP_BATCH_BYTES: usize = 128 << 10;
 
 /// The relationships that the hops after `expand` take from the nodes of `held`, and from the
 /// nodes those come to, read together: they are in memory when each node asks for its own.
-fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) {
+/// Whether some were not before.
+fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) -> bool {
     /// Nodes read for at once.
     const MOST: usize = 8 * HOP_BATCH;
     #[cfg(test)]
     if hop_tests::OFF.get() {
-        return;
+        return false;
     }
     #[cfg(test)]
     hop_tests::AHEAD.set(hop_tests::AHEAD.get() + 1);
     let mut nodes: Vec<NodeId> = held.iter().map(|(edge, _)| edge.other).collect();
-    for (direction, types) in &expand.then {
+    let mut any = false;
+    for (at, hop) in expand.then.iter().enumerate() {
+        let (direction, types) = hop;
         let seen = |node: &NodeId| {
             !super::hybrid::is_virtual(*node)
                 && (ctx.visibility.is_none() || matches!(graph::visible(ctx, *node), Ok(true)))
@@ -3753,19 +3756,73 @@ fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) {
         nodes.dedup();
         nodes.truncate(MOST);
         if nodes.len() < 2 {
-            return;
+            return any;
         }
         let families: &[Cf] = match direction {
             Direction::Out => &[Cf::Out],
             Direction::In => &[Cf::In],
             Direction::Both => &[Cf::Out, Cf::In],
         };
-        let mut ends = vec![];
+        let (mut ends, mut read) = (vec![], false);
         for &cf in families {
-            store::read_edges_ahead(ctx.txn, cf, &nodes, types, &mut ends);
+            read |= store::read_edges_ahead(ctx.txn, cf, &nodes, types, &mut ends);
+        }
+        any |= read;
+        // What a chain goes on to is in memory too, most likely.
+        if !read && expand.then.get(at + 1) == Some(hop) {
+            return any;
         }
         nodes = ends;
     }
+    any
+}
+
+/// Leaves out of `held` the relationships that `expand` does not take, so that only what follows
+/// from the others is read ahead. One whose conditions fail stays, with all after it: the error
+/// is raised when, and if, it is come to. Nothing is written while a `MATCH` runs, so the
+/// conditions of a [`Expand::plain`] hop answer the same when they are asked again.
+fn sift(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
+    from: NodeId,
+    held: &mut Vec<(EdgeRef, Cf)>,
+) {
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return;
+    }
+    #[cfg(test)]
+    hop_tests::SIFTED.set(hop_tests::SIFTED.get() + 1);
+    let mut passes = Vec::with_capacity(held.len());
+    let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
+    let _ = ctx.txn.with_node_rows::<Flow>(&ids, |at, value| {
+        ctx.budget.tick()?;
+        let _scope = ctx.budget.scope();
+        let (edge, cf) = held[at];
+        let rel = relationship(from, &edge, cf);
+        let judge = || {
+            if !hop_ok(ctx, expand, edge.other, &rel, row)? {
+                return Ok(false);
+            }
+            let slots = [
+                (expand.rel, Val::Rel(rel)),
+                (expand.to.slot, Val::Node(edge.other)),
+            ];
+            let before =
+                slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+            let passes = filters_pass(ctx, filters, row);
+            for (slot, value) in before.into_iter().rev() {
+                row[slot] = value;
+            }
+            passes
+        };
+        passes.push(graph::with_bound_node(ctx, edge.other, value, judge).0?);
+        Ok(())
+    });
+    let mut passes = passes.into_iter();
+    held.retain(|_| passes.next().unwrap_or(true));
 }
 
 /// Room for the relationship rows that hops hold while they are read together.
@@ -3875,8 +3932,16 @@ fn try_edges(
     if held.is_empty() {
         return Ok(());
     }
-    if held.len() >= HOP_BATCH_FROM && expand.passes.get() {
-        read_ahead(ctx, expand, held);
+    // A node that fails is remembered as well, while what follows is kept.
+    let sifts = on.is_none() && expand.sifts.get() && expand.to.batch.get();
+    if held.len() >= HOP_BATCH_FROM && (sifts || expand.passes.get()) {
+        if sifts {
+            sift(ctx, expand, filters, row, from, held);
+        }
+        if !read_ahead(ctx, expand, held) && held.len() > 1 {
+            // Nothing is gained where all is in memory: the next node tries again.
+            expand.sifts.set(false);
+        }
     }
     let together = ctx.cache.map(|cache| &cache.11).filter(|room| {
         held.len() >= HOP_BATCH_FROM
@@ -4212,7 +4277,11 @@ fn expand_from(
         )?;
         try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
         if ahead && offered >= HOP_BATCH_FROM {
-            expand.passes.set(4 * passed.get() >= 3 * offered);
+            let most = 4 * passed.get() >= 3 * offered;
+            expand.passes.set(most);
+            expand
+                .sifts
+                .set(!most && expand.plain && 8 * passed.get() >= offered);
         }
         return Ok(());
     };

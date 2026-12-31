@@ -10,6 +10,9 @@
 - **A large scan after a `WITH` that makes one row is shared out among threads**, as one that comes first is:
   a query that counts everything and then groups it takes about half the time. Averages, and sums of
   floats, are still added by one thread, and for a reader with node permissions they always are.
+- **A chain of relationships followed from many nodes is faster** (`(m)-[:REPLY_OF*0..]->(post)` for every message of
+  each person): its hops are read together, also when a condition leaves many of the nodes out, and
+  threads that finish their part of a scan take over some of what is left.
 - **An answer that is cut short is an error.** If the thread that runs a read dies midway, the client gets
   an error instead of the rows found so far as if they were all.
 - **A small query is no longer turned away because a few large ones share out their work.** The line for query memory
