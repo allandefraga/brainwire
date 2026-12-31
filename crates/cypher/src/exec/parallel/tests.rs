@@ -19,6 +19,7 @@ fn gathered(rng: &mut Rng) -> String {
         "MATCH (a)-[:P]->(z) WITH a ",
         "MATCH (z:B) WITH collect(z) AS all UNWIND all AS a ",
         "UNWIND [1, 2, 0] AS x MATCH (a:B {k: x}) ",
+        "MATCH (z:B) WITH count(z) AS all WITH all + 1 AS all MATCH (a:A) ",
         "MATCH (z:B) WITH collect(z) AS all CALL { WITH all UNWIND all AS a MATCH (a)--(b)--(c) RETURN a, count(c) AS cs } ",
     ]);
     let hop = |rng: &mut Rng| {
@@ -72,6 +73,31 @@ fn no_more_threads_are_taken_than_there_are_cpus() {
     drop(first);
     assert!(Lanes::take(&busy, 8, 10).is_some());
     assert_eq!(busy.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_scan_after_a_with_is_shared_out() {
+    let mut rng = Rng(7);
+    let (_dir, db) = graph(&mut rng, true);
+    let before = "MATCH (z) WITH count(z) AS all WITH all * 2 AS all MATCH (a:A)--(b) ";
+    for (after, shares) in [
+        ("RETURN all, a.k, count(b), sum(b.k)", true),
+        // Shared out, and then left to one thread.
+        ("RETURN all, a.k, sum(b.k * 0.1)", true),
+        ("RETURN all, a.k, avg(b.k)", false),
+    ] {
+        let query = format!("{before}{after}");
+        for reader in [None, Some("alice")] {
+            let [one, many] = [true, false].map(|off| {
+                OFF.set(off);
+                SHARED.set(0);
+                rows(&mut begin(&db, reader), &query)
+            });
+            assert!(one.is_ok(), "{one:?}");
+            assert_eq!(many, one, "{reader:?}: {query}");
+            assert_eq!(SHARED.get() > 0, shares, "{query}");
+        }
+    }
 }
 
 #[test]

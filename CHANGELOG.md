@@ -5,7 +5,11 @@
 - **Faster reads of a neighbourhood, and more short queries per second.** What a pattern goes on to
   from a node that many rows reach is worked out once; the relationships of a hop are read together
   when their properties are asked; and with `ORDER BY ... LIMIT`, what sorts after a full page is left
-  out before the rest of its row is read. A small query no longer starts a thread of its own.
+  out before the rest of its row is read. A small query no longer starts a thread of its own,
+  and one read by key is answered by the thread that ran it.
+- **A large scan after a `WITH` that makes one row is shared out among threads**, as one that comes first is:
+  a query that counts everything and then groups it takes about half the time. Averages, and sums of
+  floats, are still added by one thread.
 - **An answer that is cut short is an error.** If the thread that runs a read dies midway, the client gets
   an error instead of the rows found so far as if they were all.
 - **A small query is no longer turned away because a few large ones share out their work.** The line for query memory

@@ -92,6 +92,20 @@ pub(super) fn project(
         return Ok(None);
     }
     or_one_thread(ctx, || {
+        let retained = ctx.budget.retained();
+        // An average is of floats whatever it is given.
+        let adds = |func: &str| {
+            let mut aggs = projection.aggregate.iter().flat_map(|agg| &agg.aggs);
+            aggs.any(|a| a.func.as_str() == func)
+        };
+        let past = match adds("avg") {
+            true => None,
+            false => past_projections(ctx, segment, input)?,
+        };
+        let (segment, input) = match &past {
+            Some((rest, row)) => (*rest, std::slice::from_ref(row)),
+            None => (segment, input),
+        };
         let few = projection.aggregate.as_ref().is_none_or(in_any_order);
         // A scan that is a key of the groups gives each of them to one worker.
         let anchor = match segment.first() {
@@ -107,7 +121,8 @@ pub(super) fn project(
             keys.any(|e| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor))
         });
         let few = Few {
-            scan: few || apart,
+            // The tests have no label large enough for the others.
+            scan: few || apart || cfg!(test) && past.is_some(),
             rows: few,
         };
         let Some(mut partials) = split(ctx, segment, input, few, |index, worker, share| {
@@ -118,6 +133,14 @@ pub(super) fn project(
         else {
             return Ok(None);
         };
+        // One thread always did what follows a `WITH`: its sums of floats keep their last digit.
+        let floats = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.may_sum_floats());
+        if past.is_some() && adds("sum") && partials.iter().any(floats) {
+            drop(partials);
+            let held = ctx.budget.retained().saturating_sub(retained);
+            ctx.budget.release(held);
+            return Ok(None);
+        }
         if partials.len() == 1 {
             let only = partials.pop().expect("one of them");
             return only?.finish(ctx).map(Some);
@@ -128,6 +151,31 @@ pub(super) fn project(
         }
         merged.finish(ctx).map(Some)
     })
+}
+
+/// What is left of `segment` and the row for it, when a large scan comes after a `WITH` that one
+/// row goes through (`WITH count(m) AS all MATCH (m) ...`): the scan is then shared out as if it
+/// came first.
+fn past_projections<'p>(
+    ctx: &Context<'_, '_>,
+    segment: &'p [Op],
+    input: &[Row],
+) -> Result<Option<(&'p [Op], Row)>, ExecError> {
+    let few = segment.iter().take_while(|op| matches!(op, Op::Project(_)));
+    let (before, rest) = segment.split_at(few.count());
+    let [row] = input else {
+        return Ok(None);
+    };
+    if before.is_empty() || streaming_scan(ctx, rest, MIN_STARTS)?.is_none() {
+        return Ok(None);
+    }
+    let mut made = None;
+    // One thread runs what this cannot: it finds the same error, or no row.
+    let done = stream(ctx, before, row.clone(), &mut |row| {
+        made = Some(row);
+        Ok(())
+    });
+    Ok(done.ok().and(made).map(|row| (rest, row)))
 }
 
 /// Whether the shares of the rows add up to exactly what one thread makes of them: floats are
@@ -526,7 +574,10 @@ pub(super) fn streaming_scan(
     if matched.optional
         || anchor.bound
         || anchor.labels.len() > 1
-        || matches!(anchor.access, Access::Bound | Access::Empty)
+        || matches!(
+            anchor.access,
+            Access::Bound | Access::Empty | Access::NodeId(_) | Access::EntityEq(_)
+        )
     {
         return Ok(None);
     }

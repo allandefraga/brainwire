@@ -1109,6 +1109,13 @@ pub(super) struct Accumulator<'p> {
 }
 
 impl<'p> Accumulator<'p> {
+    /// Whether the order of the rows may show in the last digit of a sum. What is on disk is
+    /// not looked at.
+    pub(super) fn may_sum_floats(&self) -> bool {
+        let float = |state: &AggState| matches!(state, AggState::Sum { floats: true, .. });
+        self.spilled.is_some() || self.group_list.iter().any(|g| g.states.iter().any(float))
+    }
+
     pub(super) fn new(plan: &'p ProjectPlan, ctx: &Context<'_, '_>) -> Result<Self, ExecError> {
         let skip = plan
             .skip
