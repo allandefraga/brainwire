@@ -24,6 +24,9 @@ const MAX_WAITERS: usize = 128;
 const WAIT_POLL: Duration = Duration::from_millis(50);
 /// What a waiter takes beyond its need when there is room.
 const WAIT_STEP: usize = 64 << 10;
+/// A query that has this much grows by [`WAIT_STEP`] while the pool is half empty: one that
+/// collects a row at a time would otherwise look at the whole process for each.
+const GROWS_BY_STEPS: usize = 1 << 20;
 /// A coordinator taking over its finished workers looks blocked for a moment.
 const STALL_GRACE: Duration = Duration::from_millis(20);
 /// When every query waits, one that runs once and holds less than `1 / LIGHT_SHARE` of what the
@@ -1460,6 +1463,15 @@ impl<'a> Budget<'a> {
         if bytes > own {
             reservation.turn.grow(bytes - own)?;
         }
+        let pool = &reservation.pool;
+        if (GROWS_BY_STEPS..bytes).contains(&own)
+            && pool.reserved.load(Ordering::Relaxed) < pool.limit / 2
+            && reservation
+                .try_grow(bytes.saturating_add(WAIT_STEP))
+                .is_ok()
+        {
+            return Ok(());
+        }
         let patience = self.patience.get();
         if patience.is_zero() || bytes > reservation.pool.limit {
             return reservation.grow_to(bytes);
@@ -2077,6 +2089,32 @@ mod tests {
         // Every call still sees at once that the client left.
         gone.store(true, Ordering::Release);
         assert!(matches!(budget.charge(100), Err(ExecError::TimedOut)));
+    }
+    /// What a query collects a row at a time takes room in steps, but only while there is plenty,
+    /// and it is refused at the same byte as ever.
+    #[test]
+    fn a_large_query_grows_by_steps_while_the_pool_is_half_empty() {
+        let (row, limit) = (100, 4 * GROWS_BY_STEPS);
+        let pool = Arc::new(QueryMemoryPool::new(limit));
+        let own = Reservation::new(Arc::clone(&pool));
+        let limits = ExecutionLimits {
+            memory_bytes: 2 * limit,
+            timeout: None,
+        };
+        let budget = Budget::new(limits, Some(&own));
+        let held = || pool.usage().reserved_bytes;
+        budget.charge(GROWS_BY_STEPS).unwrap();
+        assert_eq!(held(), GROWS_BY_STEPS);
+        let before = GROWS.get();
+        (0..1000).for_each(|_| budget.charge(row).unwrap());
+        assert_eq!(GROWS.get() - before, 2);
+        let mut used = GROWS_BY_STEPS + 1000 * row;
+        while budget.charge(row).is_ok() {
+            used += row;
+            assert!(held() >= used && held() - used <= WAIT_STEP);
+            assert!(used <= limit / 2 + WAIT_STEP || held() == used);
+        }
+        assert!(used <= limit && limit - used < row);
     }
     #[test]
     fn ledger_installation_does_not_retroactively_charge_existing_lease() {
