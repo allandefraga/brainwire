@@ -88,6 +88,7 @@ fn what_fails_a_condition_is_left_out_before_reading_ahead() {
         ("WHERE l.n = 7 RETURN i, l.n, m.n", false),
         // It is not the same when asked again.
         ("WHERE rand() * l.n < 30 RETURN count(*) > 0", false),
+        ("WHERE datetime.realtime().month * l.n < 400 AND l.n < 30 RETURN count(*) > 0", false),
         // Fails at the node 10 of the second: after the rows before it, or not at all.
         ("WHERE l.n % 2 = 0 AND 1 / (l.n - 10 + 200 * (2 - i)) >= 0 RETURN i, l.n, m.n", true),
         ("WHERE l.n % 2 = 0 AND 1 / (l.n - 10 + 200 * (2 - i)) >= 0 RETURN i, l.n, m.n LIMIT 3000", true),

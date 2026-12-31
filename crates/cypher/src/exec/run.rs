@@ -1109,6 +1109,11 @@ pub(super) struct Accumulator<'p> {
 }
 
 impl<'p> Accumulator<'p> {
+    /// Whether some of it is on disk.
+    pub(super) fn has_spilled(&self) -> bool {
+        self.spilled.is_some()
+    }
+
     /// Whether the order of the rows may show in the last digit of a sum. What is on disk is
     /// not looked at.
     pub(super) fn may_sum_floats(&self) -> bool {
@@ -1260,6 +1265,10 @@ impl<'p> Accumulator<'p> {
     pub(super) fn flush_if_spilled(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         if self.spilled.is_some() {
             self.spill(ctx)?;
+            // Its files are done with, and their buffers: the worker may have more pieces to do.
+            let spilled = self.spilled.as_mut().expect("spilled");
+            spilled.close()?;
+            ctx.budget.release(std::mem::take(&mut spilled.buffers));
         }
         if !self.out.runs.is_empty() && !self.out.rows.is_empty() {
             self.out.spill(ctx)?;
@@ -3938,9 +3947,12 @@ fn try_edges(
         if sifts {
             sift(ctx, expand, filters, row, from, held);
         }
-        if !read_ahead(ctx, expand, held) && held.len() > 1 {
-            // Nothing is gained where all is in memory: the next node tries again.
+        if read_ahead(ctx, expand, held) {
+            expand.rests.useful();
+        } else if sifts && held.len() > 1 {
+            // Nothing is gained where all is in memory.
             expand.sifts.set(false);
+            expand.rests.useless();
         }
     }
     let together = ctx.cache.map(|cache| &cache.11).filter(|room| {
@@ -4279,9 +4291,8 @@ fn expand_from(
         if ahead && offered >= HOP_BATCH_FROM {
             let most = 4 * passed.get() >= 3 * offered;
             expand.passes.set(most);
-            expand
-                .sifts
-                .set(!most && expand.plain && 8 * passed.get() >= offered);
+            let some = !most && expand.plain && 8 * passed.get() >= offered;
+            expand.sifts.set(some && expand.rests.over());
         }
         return Ok(());
     };
@@ -5394,3 +5405,6 @@ mod merge_budget_tests {
 
 #[cfg(test)]
 pub(super) mod hop_tests;
+
+#[cfg(test)]
+mod ahead_tests;

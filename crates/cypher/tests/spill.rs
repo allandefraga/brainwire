@@ -394,3 +394,51 @@ fn a_spilling_query_stays_bounded_by_its_deadline_and_leaves_no_files() {
     assert!(matches!(error, ExecError::ListTooLarge { .. }), "{error}");
     no_files_left();
 }
+
+#[test]
+fn where_a_sum_of_floats_spills_does_not_show_the_hidden_nodes() {
+    // Enough of them for the label to be shared out.
+    let answers = [0, 60000].map(|hidden| {
+        let (_serial, _directory, db) = store();
+        db.apply_ontology(
+            &serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let run = |query: &str| execute(&db, query, &BTreeMap::new()).unwrap();
+        run("UNWIND range(1, 3000) AS i CREATE (:Customer {entity_id: 'c' + i, segment: i % 11})");
+        let entries: Vec<String> = (1..=3000)
+            .map(|i| format!("{{label:'Customer',entityId:'c{i}',allow:['ana'],deny:[]}}"))
+            .collect();
+        for entries in entries.chunks(500) {
+            run(&format!(
+                "CALL db.setNodeAcls([{}]) YIELD updated RETURN updated",
+                entries.join(",")
+            ));
+        }
+        if hidden > 0 {
+            run(&format!(
+                "UNWIND range(1, {hidden}) AS i CREATE (:Customer {{entity_id: 'h' + i, segment: 1}})"
+            ));
+        }
+        ["sum", "avg"].map(|adds| {
+            let query = format!(
+                "MATCH (c:Customer) UNWIND range(1, 250) AS i WITH c, \
+                 {adds}(1.0 / (i + c.segment)) AS s, count(DISTINCT i) AS n \
+                 RETURN c.entity_id AS id, s, n ORDER BY id"
+            );
+            let before = spill_files_created();
+            let mut rows = vec![];
+            streamed(&db, SMALL, None, Some("ana"), &query, |row| {
+                rows.push(format!("{row:?}"));
+                true
+            })
+            .unwrap();
+            assert!(spill_files_created() > before);
+            assert_eq!(rows.len(), 3000);
+            rows
+        })
+    });
+    assert_eq!(answers[0], answers[1]);
+    no_files_left();
+}

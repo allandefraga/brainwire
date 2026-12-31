@@ -222,6 +222,35 @@ impl RowHint {
     }
 }
 
+/// How many times to leave out what was of no use, shared by parallel workers: twice as many each
+/// time, until it is of use again. It only changes speed.
+#[derive(Default)]
+pub(super) struct Rests {
+    left: std::sync::atomic::AtomicU32,
+    span: std::sync::atomic::AtomicU32,
+}
+
+impl Rests {
+    const MOST: u32 = 255;
+
+    pub fn useless(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let span = (2 * self.span.load(Relaxed) + 1).min(Self::MOST);
+        self.span.store(span, Relaxed);
+        self.left.store(span, Relaxed);
+    }
+    pub fn useful(&self) {
+        self.span.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether to try now. One rest less when not.
+    pub fn over(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.left.load(Relaxed);
+        self.left.store(left.saturating_sub(1), Relaxed);
+        left == 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Access {
     /// An explicit read label is absent from this transaction catalog.
@@ -322,6 +351,8 @@ pub(super) struct Expand {
     pub passes: RowHint,
     /// Set while fewer pass, but not next to none: which do is found out before reading ahead.
     pub sifts: RowHint,
+    /// Nodes to go on from before trying that again, where all was in memory.
+    pub rests: Rests,
     /// What its conditions read is in the row or is a property: asking twice changes nothing.
     pub plain: bool,
     /// The rows of its relationships are read, so they are fetched a batch at a time.
@@ -2438,7 +2469,7 @@ impl Planner<'_, '_, '_> {
     /// The slots `e` reads. `None`: it gives another answer each time, or takes a search of its
     /// own.
     fn reads(&self, e: &Expr) -> Option<Vec<usize>> {
-        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"));
+        let fickle = |e: &Expr| matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid") || name.ends_with(".realtime"));
         let mut names = BTreeSet::new();
         free_vars(e, &mut names);
         let slots = names.iter().filter_map(|name| self.vars.slot(name));
@@ -2595,6 +2626,7 @@ impl Planner<'_, '_, '_> {
                     then: vec![],
                     passes: RowHint::default(),
                     sifts: RowHint::default(),
+                    rests: Rests::default(),
                     plain: false,
                     rows: RowHint::default(),
                 }),

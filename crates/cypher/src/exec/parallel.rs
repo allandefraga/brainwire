@@ -121,7 +121,16 @@ pub(super) fn project(
         };
         let apart = projection.aggregate.as_ref().is_some_and(|agg| {
             let mut keys = agg.keys.iter().map(|key| &projection.items[*key].0);
-            keys.any(|e| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor))
+            let is = |e: &Expr| matches!(e, Expr::Var(name) if ctx.vars.slot(name) == anchor);
+            // Past a `WITH` that leaves it out, the name may be of something else.
+            let kept = |op: &Op| match op {
+                Op::Project(plan) => plan
+                    .items
+                    .iter()
+                    .any(|(e, to)| is(e) && Some(*to) == anchor),
+                _ => true,
+            };
+            keys.any(is) && segment.iter().all(kept)
         });
         // The shares of a scan are cut by the size of the label, hidden nodes included: the last
         // digit of what a restricted reader adds up may not come from them.
@@ -132,8 +141,9 @@ pub(super) fn project(
         let few = Few {
             // The tests have no label large enough for the others.
             scan: few || apart || cfg!(test) && (past.is_some() || cut_blind),
-            // No two of them hold the same group.
-            pieces: apart,
+            // No two of them hold the same group. Which pieces a thread has decides when it
+            // spills, and so how the sums of floats are cut.
+            pieces: apart && few,
             rows: few,
         };
         let Some(mut partials) = split(ctx, segment, input, few, |index, worker, share| {
@@ -146,7 +156,11 @@ pub(super) fn project(
         };
         // One thread always did what follows a `WITH`: its sums of floats keep their last digit.
         let floats = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.may_sum_floats());
-        if (past.is_some() || cut_blind) && adds("sum") && partials.iter().any(floats) {
+        // What spills is cut where the memory ended, which the size of a share decides.
+        let spilt = |partial: &Result<Accumulator, _>| matches!(partial, Ok(partial) if partial.has_spilled());
+        let blind_spill = ctx.visibility.is_some() && !few.rows && partials.iter().any(spilt);
+        let again = (past.is_some() || cut_blind) && adds("sum") && partials.iter().any(floats);
+        if again || blind_spill {
             drop(partials);
             let held = ctx.budget.retained().saturating_sub(retained);
             ctx.budget.release(held);

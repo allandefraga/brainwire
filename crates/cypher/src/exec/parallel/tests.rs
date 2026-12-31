@@ -10,7 +10,7 @@ thread_local! {
     /// Queries whose rows, or whose scan, were shared out.
     pub(super) static SHARED: Cell<usize> = const { Cell::new(0) };
     /// Pieces of a scan beyond one for each thread.
-    pub(super) static LEFT: Cell<usize> = const { Cell::new(0) };
+    pub(in crate::exec) static LEFT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A few hops from a few nodes, and something that gathers the rows.
@@ -107,10 +107,12 @@ fn a_scan_after_a_with_is_shared_out() {
 fn pieces_of_a_scan_come_back_in_its_order() {
     let (_dir, db) = hub();
     for (query, pieces) in [
-        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, count(m), sum(m.n * 0.1)", true),
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, count(m), max(m.n * 0.1)", true),
+        // When a thread spills decides the last digit of these.
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, count(m), sum(m.n * 0.1)", false),
         ("MATCH (l:L)--(m) WITH l, collect(m.n) AS ns RETURN l.n, ns", true),
         // The first of two errors, wherever its thread is.
-        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, sum(CASE WHEN l.n < 60 THEN 1 / (l.n - 40) ELSE date(l.n) END)", true),
+        ("MATCH (l:L)-[:NEXT]->(m) RETURN l, max(CASE WHEN l.n < 60 THEN 1 / (l.n - 40) ELSE date(l.n) END)", true),
         // Groups that two pieces would share, so memory would be taken for both.
         ("MATCH (l:L)-[:NEXT]->(m) RETURN l.n % 7, count(m)", false),
     ] {
@@ -121,6 +123,23 @@ fn pieces_of_a_scan_come_back_in_its_order() {
         });
         assert_eq!(many, one, "{query}");
         assert_eq!(LEFT.get() > 0, pieces, "{query}");
+    }
+}
+
+#[test]
+fn a_name_given_to_another_node_is_not_the_key_of_the_scan() {
+    let (_dir, db) = hub();
+    for query in [
+        "MATCH (a:L)<-[:HAS]-(b) WITH b AS a RETURN a, sum(0.1)",
+        "MATCH (a:L)<-[:HAS]-(b) WITH b MATCH (b)-[:HAS]->(a) RETURN a, sum(0.1)",
+    ] {
+        LEFT.set(0);
+        let [one, many] = [true, false].map(|off| {
+            OFF.set(off);
+            rows(&mut begin(&db, None), query)
+        });
+        assert_eq!(many, one, "{query}");
+        assert_eq!(LEFT.get(), 0, "{query}");
     }
 }
 
