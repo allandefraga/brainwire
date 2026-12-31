@@ -1400,7 +1400,8 @@ impl LazyRows {
                 None if self.stop.stopped() => {
                     self.failure = Some(execution_error(ExecError::TimedOut));
                 }
-                None => self.open = false,
+                // It says `Done` or why not: without either it died, and the rows are not all.
+                None => self.failure = Some(worker_error()),
             }
         }
         // Lookahead may add a page, so do not repeat it while an earlier page
@@ -4890,6 +4891,24 @@ mod tests {
         }
         lazy.fill(1);
         assert!(!lazy.open);
+    }
+
+    #[test]
+    fn rows_that_stop_without_an_end_are_not_the_whole_answer() {
+        let (send, produced) = mpsc::channel();
+        send.send(Produced::Page(vec![])).unwrap();
+        drop(send);
+        let mut lazy = LazyRows {
+            produced,
+            stop: Default::default(),
+            buffer: Default::default(),
+            bytes: 0,
+            page_limit: 300,
+            open: true,
+            failure: None,
+        };
+        lazy.fill(10);
+        assert!(lazy.failure.is_some());
     }
 
     // -- lazy results (docs/design/lazy-executor.md) --
