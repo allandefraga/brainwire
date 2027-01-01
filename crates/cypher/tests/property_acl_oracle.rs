@@ -40,6 +40,17 @@ const CONNECTORS: [&str; 3] = ["crm:1", "erp:1", "drive:1"];
 const GRANTS: [&str; 2] = ["a", "b"];
 const WORDS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "alps", "beta max"];
 
+/// Paths of any length of which only the ends are told, or only that there is one. Two nodes a
+/// reader sees, joined only through one they do not see, are not joined for them.
+const PATH_ENDS: [&str; 6] = [
+    "MATCH (a)-[*1..3]->(b) RETURN DISTINCT b",
+    "MATCH (a:A)-[*1..3]-(b) RETURN a.entity_id, count(DISTINCT b)",
+    "MATCH p = (a)-[*1..3]->(b) RETURN a.entity_id, b.entity_id, min(length(p))",
+    "MATCH (a), (b:B) WHERE (a)-[*1..3]->(b) RETURN a.entity_id, b.entity_id",
+    "MATCH (a) WHERE EXISTS { (a)-[*2..3]-(:B) } RETURN a.entity_id",
+    "MATCH (a) WHERE (a)-[*2..2]->(:A) RETURN a.entity_id",
+];
+
 struct Rng(u64);
 
 impl Rng {
@@ -354,10 +365,37 @@ impl Rules {
     fn sees_edge(&self, edge: &Edge, nodes: &[Node]) -> bool {
         self.sees_node(&nodes[edge.from])
             && self.sees_node(&nodes[edge.to])
-            && match &edge.written {
-                None => self.denied.is_empty(),
-                Some(written) => self.sees(written),
+            && self.sees_tables_of(edge)
+    }
+
+    fn sees_tables_of(&self, edge: &Edge) -> bool {
+        match &edge.written {
+            None => self.denied.is_empty(),
+            Some(written) => self.sees(written),
+        }
+    }
+
+    /// Whether some path of up to three relationships joins two nodes the reader sees, and every
+    /// such path between these two goes through a node they do not see.
+    fn hides_a_way(&self, graph: &Graph) -> bool {
+        let ends = |shown: &dyn Fn(&Edge) -> bool| {
+            let shown = graph.edges.iter().filter(|e| shown(e));
+            let hops: Vec<_> = shown.map(|e| (e.from, e.to)).collect();
+            let mut ends: std::collections::BTreeSet<_> = hops.iter().copied().collect();
+            for _ in 0..2 {
+                let further = |&(a, b): &(usize, usize)| {
+                    let next = hops.iter().filter(move |hop| hop.0 == b);
+                    next.map(move |hop| (a, hop.1))
+                };
+                let further: Vec<_> = ends.iter().flat_map(further).collect();
+                ends.extend(further);
             }
+            ends
+        };
+        let all = ends(&|e| self.sees_tables_of(e));
+        let seen = ends(&|e| self.sees_edge(e, &graph.nodes));
+        let sees = |node: usize| self.sees_node(&graph.nodes[node]);
+        all.difference(&seen).any(|&(a, b)| sees(a) && sees(b))
     }
 
     fn hides(&self, name: &str, written: &Written, title_from: Option<usize>) -> bool {
@@ -977,6 +1015,8 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("CALL knowledge.rank({{label: 'A', term: '{w}'}}) YIELD node, score RETURN node.entity_id, score"),
         format!("CALL knowledge.rank({{label: 'A', term: '{w}', maxCandidates: 1}}) YIELD node RETURN node.entity_id"),
     ]);
+    // Last, so that a seed still asks the others as it did before these.
+    all.extend(PATH_ENDS.map(String::from));
     all
 }
 
@@ -999,9 +1039,10 @@ fn reads_all_that_is_left(rules: &Rules) -> ReadVisibility {
     }
 }
 
-/// Compares one graph under one policy; returns how many answers held rows, and how many of
-/// the queries the policy made differ from the unrestricted answer.
-fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
+/// Compares one graph under one policy; returns how many queries ran, how many answers held rows,
+/// how many the policy made differ from the unrestricted answer, and how many of those are of
+/// [`PATH_ENDS`] on a graph where a hidden node is the only way between two visible ones.
+fn compare(seed: u64, nodes: usize) -> (usize, usize, usize, usize) {
     let mut rng = Rng(seed);
     let graph = graph(&mut rng, nodes);
     let rules = Rules::random(&mut rng, seed as usize % USERS.len());
@@ -1016,11 +1057,13 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
         ..Default::default()
     };
     let (shown, original) = (Names::of(&full, &policy), Names::of(&never, &everyone));
-    let (mut ran, mut with_rows, mut changed) = (0, 0, 0);
+    let (mut ran, mut with_rows, mut changed, mut ends) = (0, 0, 0, 0);
+    let hides_a_way = rules.hides_a_way(&graph);
     // Work in the square of the nodes says nothing more on a large graph.
     let square = [
         "(b:A {x: a.x})",
         "(a), (b) WHERE",
+        "(a), (b:B) WHERE",
         "HarmonicCentrality",
         "algo.closeness",
         "UNION MATCH (c:B)",
@@ -1086,26 +1129,39 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
         }
         ran += 1;
         with_rows += usize::from(want.as_ref().is_ok_and(|rows| !rows.is_empty()));
-        changed += usize::from(answer(&full, &everything, &query, how) != got);
+        let differs = answer(&full, &everything, &query, how) != got;
+        changed += usize::from(differs);
+        ends += usize::from(differs && hides_a_way && PATH_ENDS.contains(&query.as_str()));
     }
-    (ran, with_rows, changed)
+    (ran, with_rows, changed, ends)
 }
 
 #[test]
 fn a_policy_answers_as_if_what_it_hides_were_not_there() {
     let cases = number("PROPERTY_ACL_CASES", 24);
     let first = number("PROPERTY_ACL_SEED", 1);
-    let mut total = (0, 0, 0);
+    let mut total = (0, 0, 0, 0);
     for seed in first..first + cases {
-        let (ran, rows, changed) = compare(seed, 6 + (seed as usize * 7) % 30);
-        total = (total.0 + ran, total.1 + rows, total.2 + changed);
+        let (ran, rows, changed, ends) = compare(seed, 6 + (seed as usize * 7) % 30);
+        total = (
+            total.0 + ran,
+            total.1 + rows,
+            total.2 + changed,
+            total.3 + ends,
+        );
     }
-    eprintln!("property acl oracle: {cases} graphs, {total:?} (compared, with rows, changed)");
+    eprintln!(
+        "property acl oracle: {cases} graphs, {total:?} (compared, with rows, changed, path ends with a way hidden)"
+    );
     // The comparison says something only when the answers do.
     assert!(total.1 * 3 > total.0, "too many empty answers: {total:?}");
     assert!(
         total.2 * 3 > total.0,
         "the policies hide too little: {total:?}"
+    );
+    assert!(
+        total.3 * 3 > cases as usize * PATH_ENDS.len(),
+        "the policies hide too few paths: {total:?}"
     );
 }
 
