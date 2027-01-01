@@ -233,12 +233,15 @@ queries that can fail. It judges the policy with code of its own. On live tables
 `crates/virtual/tests/graph.rs` and `crates/server/src/hybrid_tests.rs` do the same for a set of
 queries.
 
-Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the
-set of rows, repeats included, and not for which rows a bare `LIMIT` keeps, nor for whether an
-expression fails on one of those that it, or an `EXISTS`, reads before it stops. In the
-oracle's runs, up to 78,000 nodes, all were the same too. Two more things are left open when
-several threads share a scan: which of several failing rows gives the error text, and the last
-bits of a sum or average of floats. The rows in question are always visible ones.
+Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the set
+of rows, repeats included, and not for which rows a bare `LIMIT` keeps, nor for whether an
+expression fails on one of those that it, or an `EXISTS`, reads before it stops. In the oracle's
+runs, up to 78,000 nodes, all were the same too. On the frozen 0.46 engine, the oracle ran on 6,000
+new random graphs (1,068,000 comparisons) and on 6 graphs of 78,000 nodes (1,032 comparisons): no
+difference found. That says nothing about query shapes it does not ask, or graphs unlike these. Two
+more things are left open when several threads share a scan: which of several failing rows gives
+the error text, and the last bits of a sum or average of floats. The rows in question are always
+visible ones.
 
 Not covered, for a reader who can run queries:
 
@@ -315,12 +318,16 @@ compared too.
 | 3 | an answer or a plan differs |
 | 4 | no query is sensitive: nothing was tested |
 
-It is a test of the queries asked, not a proof for the others. The limits listed above are
-reported as not comparable, and so is a query that reaches `server.query_timeout_ms` or
-`memory.query`. Give `ORDER BY` a unique last key: with a tie, another order counts as a
-difference. The copies are made in the data directory as `.acl-verify-<graph>`, need room for what is
-deleted, and are removed at the end; those of a run that was killed go at the next run. Virtual
-and hybrid graphs are refused.
+It is a test of the queries asked, not a proof for the others. On a graph of 1,000,000 nodes, six
+readers and 65 queries showed no difference. To see if the test can notice a fault, we planted 46
+faults in the engine, one at a time: it noticed 40, but only after we added data and queries for
+the first misses (35 before). Separately, we switched off 76 permission checks one at a time: the
+oracle noticed 60, other tests of the engine 14, and 2 were not noticed. Those 2 changed no answer
+we observed. The limits listed above are reported as not comparable, and so is a query that reaches
+`server.query_timeout_ms` or `memory.query`. Give `ORDER BY` a unique last key: with a tie, another
+order counts as a difference. The copies are made in the data directory as `.acl-verify-<graph>`,
+need room for what is deleted, and are removed at the end; those of a run that was killed go at the
+next run. Virtual and hybrid graphs are refused.
 
 A login with `visibility_delegate` reads as whoever its application asks for. Test one of those
 people by giving the visibility the application would send, the value of `brainwire_visibility`,
