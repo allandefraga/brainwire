@@ -120,8 +120,8 @@
   now be provisioned on a new ext4 volume, whose `lost+found` made it refuse. See
   [how available the database is](docs/availability.md).
 - **Less work for each batch of rows.** The strings of query parameters are used as they came
-  instead of being copied, twice for `db.bulk.*`. Sending relationships in batches of 5,000 took
-  18% less CPU on the server.
+  instead of being copied, twice for `db.bulk.*`. Sending relationships in large batches
+  takes less CPU on the server.
 - **Experimental quorum replication goes on by itself in more cases.** The log is cut and no longer
   stops writes at `max_log_bytes`; a voter that fell behind it copies the leader. With the new
   optional `bolt_address` of each peer, every voter routes `neo4j://` drivers to the leader, and

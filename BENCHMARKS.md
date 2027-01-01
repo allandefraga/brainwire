@@ -1,8 +1,263 @@
 # Benchmarks
 
-Use this page to choose a test and find its results. All recorded workloads are
-synthetic. Each result applies to the exact binary, data and environment named
+Use this page to choose a test and find its results. The comparison with Neo4j
+uses LDBC data and a graph we generate; every other workload is synthetic. Each result applies to the exact binary, data and environment named
 in its report; an older report does not qualify the current version.
+
+## Brainwire 0.46 and Neo4j Community
+
+In short: Neo4j is ahead on several short reads, on small writes, on offline import and on a sorted
+page with permissions. Brainwire is ahead on most of the analytical queries, on reads with many
+clients, on counts with permissions, and on memory and disk.
+
+Brainwire is commit `14023cd1`, which becomes v0.46.0. Neo4j is Community 5.26, the long-term
+release (5.26.33); we did not test the current 2026.11. Measured up to 2027-01-01.
+
+### What to know before the numbers
+
+- **We wrote the kit.** It is in [benchmarks/neo4j](benchmarks/neo4j/README.md). The data generator,
+  the substitution parameters and the definitions of the social network reads come from the LDBC
+  Social Network Benchmark (SNB), Interactive workload v1, published by the
+  [Linked Data Benchmark Council](https://ldbcouncil.org). The Cypher is ours, and both engines get the same text.
+- **The reads are based on LDBC SNB, not an official (audited) LDBC result.** We
+  changed the schema and some queries, left out complex read 14 and ran no updates.
+- **Same limits.** Each engine ran in a container with 4 CPUs, 4 GiB and no swap, on one Apple M5
+  laptop, through Docker's Linux virtual machine, with the same Bolt driver.
+- **Neo4j had a small page cache.** Its memory comes from its own `memory-recommendation` tool: a
+  heap of 2 GiB and a page cache of 512 MiB. Its stores (1,525 MiB for the social network, 579 MiB
+  for our graph) fit in the container but not in that cache. We tested neither a larger cache nor
+  larger stores.
+- **We had seen the queries.** After earlier measurements we made Brainwire faster where it was
+  slow, and did nothing of the kind for Neo4j.
+- **Five full runs of each engine,** in alternating order. Tables show medians. The ratio is
+  Brainwire / Neo4j: for a time or a size, lower is better for Brainwire; for a rate (↑), higher is.
+  In brackets is the 95% interval of the ratio. An engine is *ahead* when that interval leaves out
+  1. Answers were compared wherever both engines finish, and all were equal.
+
+### Social network reads
+
+Based on LDBC SNB Interactive v1, scale factor 1: 3.2 million nodes and 17.3 million relationships.
+**These are not LDBC Benchmark Results**: based on LDBC SNB, not an official (audited) LDBC result. One client, warm, median time.
+
+**Neo4j ahead: 8 of 20**
+
+| Query | Neo4j, ms | Brainwire, ms | Ratio |
+| --- | ---: | ---: | ---: |
+| IC4 | 4.43 | 8.39 | 1.89 (1.76 to 2.02) |
+| IC1 | 4.18 | 6.21 | 1.48 (1.34 to 1.56) |
+| IC2 | 12.3 | 16.5 | 1.33 (1.28 to 1.50) |
+| IS2 | 1.94 | 2.43 | 1.25 (1.14 to 1.31) |
+| IS6 | 0.63 | 0.75 | 1.19 (1.05 to 1.26) |
+| IC11 | 5.08 | 5.87 | 1.16 (1.10 to 1.20) |
+| IS5 | 0.58 | 0.62 | 1.07 (1.01 to 1.15) |
+| IC3 | 510 | 542 | 1.06 (1.04 to 1.12) |
+
+**No clear difference: 6 of 20**
+
+| Query | Neo4j, ms | Brainwire, ms | Ratio |
+| --- | ---: | ---: | ---: |
+| IS7 | 0.61 | 0.64 | 1.06 (0.96 to 1.21) |
+| IC9 | 438 | 441 | 1.01 (0.98 to 1.05) |
+| IS4 | 0.63 | 0.63 | 1.00 (0.95 to 1.14) |
+| IS3 | 1.26 | 1.19 | 0.94 (0.81 to 1.10) |
+| IS1 | 0.70 | 0.66 | 0.94 (0.82 to 1.02) |
+| IC8 | 1.33 | 1.23 | 0.93 (0.88 to 1.01) |
+
+**Brainwire ahead: 6 of 20**
+
+| Query | Neo4j, ms | Brainwire, ms | Ratio |
+| --- | ---: | ---: | ---: |
+| IC13 | 0.90 | 0.78 | 0.87 (0.75 to 0.97) |
+| IC12 | 51.8 | 41.8 | 0.81 (0.77 to 0.86) |
+| IC5 | 696 | 466 | 0.67 (0.65 to 0.69) |
+| IC10 | 66.5 | 39.0 | 0.59 (0.57 to 0.65) |
+| IC7 | 539 | 189 | 0.35 (0.33 to 0.35) |
+| IC6 | 990 | 116 | 0.12 (0.12 to 0.12) |
+
+- At p99, Neo4j is ahead in 6 of the 20, by up to 4.51 times (IC4).
+- Right after a restart, Neo4j is ahead in 3, Brainwire in 14, and 3 show no clear difference. The cache of the virtual machine stays warm.
+- In a mix of these reads, Brainwire answers 1.07, 1.20 and 1.21 times as many per second with 1, 8
+  and 32 clients.
+- After the warm reads the container of Brainwire holds 1,672 MiB and that of Neo4j 3,136 MiB, of
+  which 2 GiB are the heap its tool recommends.
+- We compare no load time here: one load was offline and the other online.
+
+### Permissions, writes and recovery
+
+LDBC SNB has no permissions, so these use a graph of our own: 1 million nodes and 4 million
+relationships. This does not compare security features. Neo4j's fine-grained access control is in
+its Enterprise edition, which we did not test. Here the permission is a predicate in its queries,
+the best of the forms we tried. A principal is a name that a reader holds, such as a group.
+
+**Neo4j ahead**
+
+|  | Neo4j | Brainwire | Ratio |
+| --- | ---: | ---: | ---: |
+| Permission, top 10 by an index, 1 principal, ms | 1.23 | 4.18 | 3.40 (3.20 to 3.51) |
+| Permission, top 10 by an index, 50 principals, ms | 1.49 | 4.68 | 3.14 (2.92 to 3.69) |
+| Permission, top 10 by an index, 500 principals, ms | 2.40 | 6.09 | 2.54 (2.21 to 2.82) |
+| Permission, one hop, 1 principal, ms | 1.05 | 1.31 | 1.25 (1.05 to 1.52) |
+| Permission, neighbours of a hub, 1 principal, ms | 1.15 | 1.42 | 1.24 (1.11 to 1.94) |
+| Permission, two hops, 1 principal, ms | 1.06 | 1.19 | 1.12 (1.01 to 1.72) |
+| Permission, point read, 50 principals, ms | 1.11 | 1.21 | 1.09 (1.05 to 1.19) |
+| Permission, three hops, 1 principal, ms | 1.06 | 1.13 | 1.07 (1.01 to 1.34) |
+| Offline import, s | 12.5 | 16.8 | 1.35 (1.33 to 1.50) |
+| Mix of short reads, 1 client, per second ↑ | 1,480 | 1,379 | 0.93 (0.89 to 0.98) |
+| Small writes beside readers, per second ↑ | 1,360 | 1,078 | 0.79 (0.69 to 0.83) |
+| Updates, per second ↑ | 3,804 | 2,585 | 0.68 (0.59 to 0.92) |
+
+**No clear difference** (a selection)
+
+|  | Neo4j | Brainwire | Ratio |
+| --- | ---: | ---: | ---: |
+| Creates, per second ↑ | 3,308 | 2,635 | 0.80 (0.70 to 1.05) |
+| One counter that all clients update, per second ↑ | 2,351 | 1,938 | 0.82 (0.69 to 1.07) |
+| Permission, one hop, 500 principals, ms | 2.15 | 2.26 | 1.05 (0.87 to 1.16) |
+| Online load, relationships per second ↑ | 65,247 | 73,112 | 1.12 (0.97 to 1.19) |
+| Top 10 by an index, no permissions, ms | 0.76 | 0.80 | 1.04 (0.94 to 1.09) |
+
+**Brainwire ahead** (a selection)
+
+|  | Neo4j | Brainwire | Ratio |
+| --- | ---: | ---: | ---: |
+| Permission, count, 50 principals, ms | 389 | 76.1 | 0.20 (0.19 to 0.22) |
+| Permission, grouping, 50 principals, ms | 402 | 86.4 | 0.21 (0.21 to 0.23) |
+| Store on disk after the offline import, MiB | 579 | 171 | 0.30 (0.30 to 0.30) |
+| Text scan, ms | 119 | 38.5 | 0.32 (0.28 to 0.38) |
+| Ready after a forced kill, s (3) | 5.03 | 1.75 | 0.35 (0.27 to 0.41) |
+| Reads beside writers, p99, ms | 3.93 | 2.65 | 0.67 (0.65 to 0.71) |
+| Mix of short reads, 32 clients, per second ↑ | 3,376 | 4,072 | 1.21 (1.19 to 1.26) |
+| Online load, nodes per second ↑ | 31,674 | 54,959 | 1.74 (1.59 to 1.85) |
+
+- **The sorted page with permissions.** Our query text carries a constant `AND true` where Neo4j's
+  carries the predicate. In that form the query takes Brainwire about 4 ms even without
+  permissions, against 0.80 ms without the constant. So most of this gap is probably not the
+  permission check. We infer this cause and did not measure it.
+- With permissions, Neo4j is ahead in 8 of 24 cells, and 10 show no clear difference. All 8 are in
+  the table.
+- **Deletes:** Neo4j is ahead. Brainwire reaches 0.71 (0.60 to 0.93) of its rate. We give only the ratio, because the phase
+  counts other operations too.
+- **Offline import:** about 2 of our 16.8 s convert the CSV files outside the container's limits.
+- **Disk:** 171 MiB is the store of the offline import. The reads use one loaded online, of 108 MiB.
+- (3) **The work to recover was not equal.** Neo4j had confirmed 48,166 writes before the kill and
+  Brainwire 29,501. Neither lost one. This is a killed process, not a power cut.
+
+### Analytical queries
+
+**These are not LDBC Benchmark Results**: based on LDBC SNB BI, scale factor 1, not an official
+(audited) LDBC result. The query definitions come from the
+[Linked Data Benchmark Council](https://ldbcouncil.org), and the Cypher is ours. We used the graph of
+the social network reads, not BI data, with parameters drawn from it and no update batches. An
+engine is ahead when its five rounds do not overlap those of the other. In brackets, the lowest and
+highest round.
+
+**Neo4j ahead: 4 of 20**
+
+| Query | Neo4j, s | Brainwire, s | Ratio |
+| --- | ---: | ---: | ---: |
+| BI12 | 2.14 (2.09 to 2.26) | 3.67 (3.60 to 3.77) | 1.72 |
+| BI10 | 0.140 (0.133 to 0.155) | 0.195 (0.192 to 0.199) | 1.39 |
+| BI19 | 7.82 (7.39 to 8.04) | 9.35 (9.34 to 9.61) | 1.20 |
+| BI15 | 10.2 (10.1 to 10.4) | 12.0 (11.5 to 12.2) | 1.18 |
+
+**The rounds overlap: 4 of 20**
+
+| Query | Neo4j, s | Brainwire, s | Ratio |
+| --- | ---: | ---: | ---: |
+| BI13 | 0.040 (0.037 to 0.046) | 0.046 (0.045 to 0.049) | 1.16 |
+| BI1 | 1.44 (1.38 to 1.55) | 1.45 (1.41 to 1.46) | 1.01 |
+| BI16 | 2.41 (2.35 to 2.53) | 2.32 (2.25 to 2.41) | 0.96 |
+| BI5 | 0.023 (0.019 to 0.027) | 0.017 (0.015 to 0.021) | 0.74 |
+
+**Brainwire ahead: 11 of 20**
+
+| Query | Neo4j, s | Brainwire, s | Ratio |
+| --- | ---: | ---: | ---: |
+| BI18 | 0.459 (0.439 to 0.488) | 0.409 (0.395 to 0.423) | 0.89 |
+| BI9 | 0.189 (0.178 to 0.192) | 0.146 (0.142 to 0.153) | 0.77 |
+| BI2 | 0.141 (0.132 to 0.149) | 0.085 (0.081 to 0.088) | 0.60 |
+| BI4 | 8.07 (7.98 to 8.16) | 4.41 (4.31 to 4.54) | 0.55 |
+| BI7 | 0.030 (0.030 to 0.031) | 0.014 (0.013 to 0.015) | 0.47 |
+| BI20 | 0.304 (0.284 to 0.329) | 0.135 (0.132 to 0.137) | 0.44 |
+| BI6 | 5.44 (5.35 to 5.87) | 2.32 (2.28 to 2.55) | 0.43 |
+| BI3 | 0.099 (0.092 to 0.109) | 0.033 (0.030 to 0.034) | 0.33 |
+| BI11 | 0.903 (0.828 to 0.945) | 0.168 (0.163 to 0.180) | 0.19 |
+| BI14 | 2.71 (2.66 to 2.84) | 0.359 (0.342 to 0.391) | 0.13 |
+| BI8, see the note | 6.18 (6.02 to 6.64) | 0.037 (0.034 to 0.043) | 0.006 |
+
+**No comparison: 1 of 20**
+
+| Query | Neo4j, s | Brainwire, s | Ratio |
+| --- | ---: | ---: | ---: |
+| BI17 | did not finish | 1.92 (1.88 to 1.96) | none |
+
+Four of them also have a second way to write the query, with the same answers:
+
+| Second form | Neo4j, s | Brainwire, s | Ratio |
+| --- | ---: | ---: | ---: |
+| BI4 | 1.24 (1.18 to 1.29) | 1.59 (1.56 to 1.74) | 1.29 |
+| BI10 | 0.197 (0.186 to 0.226) | 0.049 (0.046 to 0.068) | 0.25 |
+| BI16 | 2.40 (2.39 to 2.45) | 2.30 (2.27 to 2.33) | 0.96 |
+| BI19 | 10.9 (10.4 to 11.4) | 7.24 (7.15 to 7.37) | 0.66 |
+
+- **BI17:** Neo4j ran out of memory with these settings, in both forms of the query. That is a limit
+  of this configuration, not a speed-up, and our answers to BI17 are unchecked.
+- **BI15, BI19 and BI20** time the query for the weighted relationships. The client finds the
+  shortest path.
+- **BI8:** our text leaves out the label of the message in its list patterns, because Brainwire refused label
+  alternatives there when we wrote it (0.46 takes them). That may cost Neo4j a better plan, so do not
+  take this ratio as typical.
+- **BI8 and BI16** give an empty answer for some parameters: one of six for BI8, three of six for
+  BI16.
+
+### Graph algorithms
+
+**These are not LDBC Benchmark Results**: based on LDBC Graphalytics, not an official (audited)
+LDBC result. The algorithms, the graphs and the reference outputs come from the
+[Linked Data Benchmark Council](https://ldbcouncil.org). There is no Neo4j here: we did
+not install its separate algorithm library. We compared every vertex with the reference output, and
+all 28 pairs of algorithm and graph were equal. Seconds from the call until the client holds the
+value of every vertex, in a container with 4 CPUs and 4 GiB. Each is the median of five consecutive
+calls on one loaded server, not of five full runs:
+
+| Seconds | wiki-Talk | kgs | cit-Patents | datagen-7_5-fb | dota-league |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Breadth-first search | 16.75 | 12.50 | 9.46 | 17.63 | 11.29 |
+| PageRank | 17.21 | 12.91 | 30.32 (4) | 18.16 | 11.94 |
+| Connected components | 20.10 | 13.62 | 36.57 | 17.84 | 11.22 |
+| Label propagation | 20.41 | 15.38 | 40.13 | 21.15 | 13.25 |
+| Clustering coefficient | 20.66 | 21.08 | 39.80 | 27.01 | 147.54 |
+| Weighted shortest distances (experimental) | none | 13.57 | none | 19.48 | 16.59 (4) |
+
+(4) Needs 8 GiB; with 4 GiB the query is refused. "none" marks a graph without weights.
+`graph.distances` and `directed: true` in `algo.triangleCount`, used for the clustering coefficient
+of wiki-Talk and cit-Patents, are [experimental](docs/graph-algorithms.md).
+
+### What this does not show
+
+One laptop, five runs, one edition of Neo4j, no cluster, and partly generated data. Nothing here covers a graph larger than memory. With many
+clients, the Python client can be the limit for both. Other data, memory settings or queries can
+turn a result around. Run your own.
+
+### Repeat it
+
+Plug in the laptop, pull both images and read the [kit's guide](benchmarks/neo4j/README.md). Then, in
+`benchmarks/neo4j`:
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install neo4j==5.28.8 duckdb==2.0.1 falkordb==1.2.2 redis==6.4.0
+# Our graph: permissions, writes, recovery
+PYTHON=.venv/bin/python BRAINWIRE_IMAGE=brainwire:TAG ./matrix.sh S 5 results/S
+# Social network reads: download the LDBC files yourself, then
+.venv/bin/python -I snb.py DATA PARAMS data/snb-sf1
+PYTHON=.venv/bin/python BRAINWIRE_IMAGE=brainwire:TAG ./matrix.sh 1 5 results/snb1 --dataset snb
+```
+
+It writes a report with every cell, the ones Neo4j wins included. The scripts of the analytical
+queries and of the graph algorithms are not in the kit.
+
+If you find something unfair to Neo4j, please
+[open an issue](https://github.com/allandefraga/brainwire/issues).
 
 ## Memory sizing and matrix results
 
@@ -112,7 +367,7 @@ build, and this does not qualify behavior near the container limit.
 
 | Question | Test and results |
 | --- | --- |
-| How did three engines handle one synthetic million-node fixture? | [Indexed graph comparison](benchmarks/comparison/README.md): three runs per engine, with different durability and client settings; includes raw receipts and restart checks. |
+| How does Brainwire compare with Neo4j Community? | [Brainwire 0.46 and Neo4j Community](#brainwire-046-and-neo4j-community). It replaces the [older comparison of three engines](benchmarks/comparison/README.md), which measured v0.24 and earlier. |
 | Does a change affect large Bolt responses? | [Response encoding diagnostic](benchmarks/archive/2026-10-29-bolt-response/README.md): compares two local binaries, checks every result and records timings and sampled RSS. |
 | Does pressure admission reject new queries safely? | [Linux cgroup smoke](docs/benchmarks/2026-10-29-cgroup-pressure/README.md): 512 MiB synthetic rollback and recovery, not a production memory qualification. |
 | How does the Raft peer transport behave locally? | [Linux peer diagnostic](docs/benchmarks/2026-11-04-raft-peer.md): two local runs before and after the accepted-socket change, not a multi-machine benchmark. |

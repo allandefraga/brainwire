@@ -75,6 +75,57 @@ Each number links to how we got it, and to what it does not prove.
 | **0** | confirmed writes lost in 400 forced kills and more than 900 simulated power cuts. [How we pulled the plug](docs/durability.md#which-disk-to-use) |
 | **97.8%** | of the openCypher conformance suite passes: 3,813 of 3,897 tests. [What does not pass](docs/opencypher.md) |
 
+## Side by side with Neo4j
+
+Commit `14023cd1`, which becomes version 0.46, and Neo4j Community 5.26, on one laptop, each in a
+container with 4 CPUs and 4 GiB. The answers were the same wherever both finished. Ratio is
+Brainwire / Neo4j: for a time or a size, lower is better for Brainwire; for a rate (↑), higher is.
+In brackets, the 95% interval.
+
+**Where Neo4j is ahead**
+
+|  | Neo4j | Brainwire | Ratio |
+| --- | ---: | ---: | ---: |
+| Permission check, top 10 by an index, reader with 1 principal (1) | 1.23 ms | 4.18 ms | 3.40 (3.20 to 3.51) |
+| Social network read IC4, median | 4.43 ms | 8.39 ms | 1.89 (1.76 to 2.02) |
+| Analytical query BI12, median | 2.14 s | 3.67 s | 1.72 |
+| Social network read IC1, median | 4.18 ms | 6.21 ms | 1.48 (1.34 to 1.56) |
+| Offline import, 1 million nodes | 12.5 s | 16.8 s | 1.35 (1.33 to 1.50) |
+| Small updates, per second ↑ | 3,804 | 2,585 | 0.68 (0.59 to 0.92) |
+| Small writes beside readers, per second ↑ | 1,360 | 1,078 | 0.79 (0.69 to 0.83) |
+
+**Where Brainwire is ahead**
+
+|  | Neo4j | Brainwire | Ratio |
+| --- | ---: | ---: | ---: |
+| Analytical query BI14, median | 2.71 s | 0.359 s | 0.13 |
+| Social network read IC6, median | 990 ms | 116 ms | 0.12 (0.12 to 0.12) |
+| Permission check, count, reader with 50 principals | 389 ms | 76.1 ms | 0.20 (0.19 to 0.22) |
+| Store on disk, 1 million nodes | 579 MiB | 171 MiB | 0.30 (0.30 to 0.30) |
+| Memory after the social network reads (2) | 3,136 MiB | 1,672 MiB | 0.53 (0.52 to 0.55) |
+| Reads beside writers, p99 | 3.93 ms | 2.65 ms | 0.67 (0.65 to 0.71) |
+| Social network mix, 32 clients, per second ↑ | 1,869 | 2,258 | 1.21 (1.17 to 1.22) |
+
+Of 20 social network reads, Neo4j is ahead in 8, Brainwire in 6, and 6 show no clear difference.
+Of 20 analytical queries, Neo4j is ahead in 4, Brainwire in 11, 4 overlap, and 1 has no comparison.
+
+Read these with care:
+
+- **We wrote the kit, and one of the two systems.** Rows that do not name the social network or an
+  analytical query use a graph we generate.
+- **These are not LDBC Benchmark Results.** The social network data generator and the query
+  definitions come from the LDBC Social Network Benchmark (SNB), published by the
+  [Linked Data Benchmark Council](https://ldbcouncil.org). The Cypher is ours: based on LDBC SNB,
+  not an official (audited) LDBC result.
+- **Neo4j had a small page cache.** Its own tool recommends 512 MiB for this container, which is
+  less than its stores. We did not test a larger one.
+- **We had seen the queries.** We made Brainwire faster where it was slow, and did nothing of the
+  kind for Neo4j.
+- (1) Most of this gap is probably not the permission check, but a constant `AND true` in our query
+  text. (2) Of Neo4j's memory, 2 GiB are the heap its tool recommends.
+
+[More results, the method and how to repeat it](BENCHMARKS.md#brainwire-046-and-neo4j-community).
+
 ## Quickstart
 
 > **v0.45.0** <!-- brainwire-release-version --> · All you need is Docker.
