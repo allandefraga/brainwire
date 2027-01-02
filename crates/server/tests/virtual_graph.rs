@@ -100,7 +100,7 @@ fn serve(root: &Path, extra: &[(&str, String)]) -> (Server, String) {
     }
     let mut server = Server(
         cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap(),
     );
@@ -116,7 +116,16 @@ fn serve(root: &Path, extra: &[(&str, String)]) -> (Server, String) {
 struct Bolt(TcpStream);
 impl Bolt {
     fn connect(address: &str, token: Option<&str>) -> Self {
-        let mut stream = TcpStream::connect(address).unwrap();
+        let mut stream = TcpStream::connect(address).unwrap_or_else(|e| {
+            let from = Instant::now();
+            while from.elapsed() < Duration::from_secs(10) {
+                if TcpStream::connect(address).is_ok() {
+                    panic!("DIAG {address}: {e}; it came up {:?} later", from.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("DIAG {address}: {e}; it never came back");
+        });
         stream
             .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
