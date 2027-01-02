@@ -29,6 +29,9 @@ pub fn run(
                 .into(),
         );
     }
+    if let Some(parent) = database.parent() {
+        crate::standby::refuse_standby_directory(parent)?;
+    }
     let params = match params_file {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -55,6 +58,9 @@ pub fn run(
     let env = std::env::vars().collect();
     let loaded = crate::config::load(config.or(implicit.as_deref()), &env)
         .map_err(|e| format!("config: {e}"))?;
+    brainwire_cypher::limit_query_text(
+        usize::try_from(loaded.config.server.max_query_text.0).unwrap_or(usize::MAX),
+    );
     let memory = loaded.config.memory;
     let resources = Resources::new(StoreConfig {
         cache_bytes: usize::try_from(memory.cache.0)
@@ -148,7 +154,7 @@ fn category(e: &ExecError) -> &'static str {
         ExecError::Syntax(_) => "syntax",
         ExecError::Unsupported(_) => "unsupported",
         ExecError::Forbidden(_) => "authorization",
-        ExecError::Semantic(_) => "semantic",
+        ExecError::Semantic(_) | ExecError::Statement { .. } => "semantic",
         ExecError::ParameterMissing(_) => "parameter",
         ExecError::ConstraintViolation(_) => "constraint",
         ExecError::MemoryLimit { .. }
@@ -206,6 +212,7 @@ fn value_json(v: &Value) -> Result<Json, String> {
         Value::Bool(v) => json!(v),
         Value::Int(v) => json!(v),
         Value::Str(v) => json!(v),
+        Value::Bytes(v) => json!(v),
         Value::Float(v) => Json::Number(
             serde_json::Number::from_f64(*v)
                 .ok_or("output: nonfinite stored float cannot be represented as JSON")?,

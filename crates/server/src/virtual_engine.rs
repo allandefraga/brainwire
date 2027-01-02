@@ -16,13 +16,15 @@ use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_cypher::exec::QueryOutputLease;
-use brainwire_cypher::{ExternalQueryBudget, QueryAccess, QueryOutput};
+use brainwire_cypher::{explain_prefix, ExternalQueryBudget, QueryAccess, QueryOutput};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
+use brainwire_virtual::mapping::SnapshotSpec;
 
 use super::{
-    error, execution_error, expired_transaction, forbidden, output_to_bolt, params_from_pack,
-    timeout_error, Command, PulledRows, RunAdmission, LAZY_OPEN, LAZY_PAGE,
+    already_active, described, error, execution_error, expired_transaction, forbidden,
+    output_to_bolt, params_from_pack, plan, timeout_error, Command, PulledRows, RunAdmission,
+    LAZY_OPEN, LAZY_PAGE, NONE,
 };
 use crate::databases::Databases;
 
@@ -64,23 +66,27 @@ fn for_reader(e: EngineError, restricted: bool) -> EngineError {
 }
 
 /// Runs `work` on a scoped thread and returns its value. A command that arrives meanwhile (the
-/// session is gone, reset or discarding) or a passed deadline sets `cancel` and interrupts
+/// session is discarding), `gone` (its client left or sent RESET) or a passed deadline sets `cancel` and interrupts
 /// DuckDB until `work` returns; the command is handed back, and `true` says it was interrupted.
 fn watched<T: Send>(
     receiver: &mpsc::Receiver<Command>,
     deadlines: [Option<Instant>; 2],
     cancel: &AtomicBool,
+    gone: &AtomicBool,
     interrupt: &duckdb::InterruptHandle,
     work: impl FnOnce() -> T + Send,
-) -> (T, bool, Option<Command>) {
+) -> Result<(T, bool, Option<Command>), VirtualError> {
     let mut pending = None;
     let mut interrupted = false;
     let value = std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel();
-        scope.spawn(move || {
+        let started = brainwire_core::threads::spawn_scoped(scope, move || {
             let _ = done.send(work());
         });
-        loop {
+        if let Err(refused) = started {
+            return Err(VirtualError::Procedure(refused.into()));
+        }
+        Ok(loop {
             match finished.recv_timeout(WATCH_SLICE) {
                 Ok(value) => break Some(value),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -89,7 +95,7 @@ fn watched<T: Send>(
             }
             if !interrupted {
                 let now = Instant::now();
-                if deadlines.iter().flatten().any(|d| now >= *d) {
+                if gone.load(Ordering::Acquire) || deadlines.iter().flatten().any(|d| now >= *d) {
                     interrupted = true;
                 } else {
                     match receiver.try_recv() {
@@ -109,13 +115,13 @@ fn watched<T: Send>(
                 // is lost. Interrupting an interrupted query is harmless.
                 interrupt.interrupt();
             }
-        }
-    });
-    (
+        })
+    })?;
+    Ok((
         value.expect("the watched work panicked"),
         interrupted,
         pending,
-    )
+    ))
 }
 
 /// The result of the last RUN while the producer still reads the source.
@@ -139,6 +145,8 @@ impl Live {
 /// The transaction and the result being read from it. While the producer runs it owns the
 /// transaction; it comes back when the result ends or is discarded.
 struct Results {
+    /// The session's client left or sent RESET.
+    gone: Arc<AtomicBool>,
     txn: Option<VirtualTxn>,
     live: Option<Live>,
     /// Rows received and not yet pulled, each holding its page's lease.
@@ -218,13 +226,19 @@ impl Results {
             return (Err(transaction_lost()), None);
         };
         let interrupt = txn.interrupt_handle();
-        let (started, interrupted, pending) = watched(
+        let watched = watched(
             receiver,
             [query_deadline, deadline],
             &cancel,
+            &self.gone,
             &interrupt,
             move || txn.start(query, params, budget, LAZY_PAGE),
         );
+        let (started, interrupted, pending) = match watched {
+            Ok(watched) => watched,
+            // The transaction went with the thread that did not start.
+            Err(refused) => return (Err(virtual_error(refused)), None),
+        };
         let stream = match started {
             Ok(stream) if interrupted => {
                 self.txn = stream.stop();
@@ -269,13 +283,21 @@ impl Results {
             };
             let live_deadline = live.deadline();
             let stream = &mut live.stream;
-            let (item, interrupted, pending) = watched(
+            let watched = watched(
                 receiver,
                 [live_deadline, deadline],
                 &live.cancel,
+                &self.gone,
                 &live.interrupt,
                 || stream.next(),
             );
+            let (item, interrupted, pending) = match watched {
+                Ok(watched) => watched,
+                Err(refused) => {
+                    self.discard();
+                    return (Err(virtual_error(refused)), None);
+                }
+            };
             // The query's own deadline is never later than the transaction's, so when both have
             // passed the query is the one that ran out, as on a stored graph.
             let item = match item {
@@ -428,13 +450,20 @@ fn interruption(by_command: bool) -> EngineError {
     }
 }
 
+/// `tx_metadata.brainwire_snapshot`: a version or a date.
+pub(super) fn snapshot(value: PackValue) -> Result<SnapshotSpec, EngineError> {
+    SnapshotSpec::from_value(&super::value_from_pack(value, 0)?)
+        .map_err(|e| error("Neo.ClientError.Statement.ArgumentError", e))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve(
     receiver: &mpsc::Receiver<Command>,
     databases: &Databases,
     graph: &VirtualGraph,
     query_access: QueryAccess,
-    visibility: Option<ReadVisibility>,
+    // Who reads, and the snapshot of a DuckLake source.
+    (visibility, at): (Option<ReadVisibility>, SnapshotSpec),
     deadline: Option<Instant>,
     name: &str,
     access: &mut AccessContext,
@@ -446,7 +475,7 @@ pub(super) fn serve(
         return;
     }
     let restricted = visibility.is_some();
-    let txn = match graph.begin(visibility.as_ref()) {
+    let txn = match graph.begin_at(visibility.as_ref(), at) {
         Ok(txn) => txn.with_access(query_access),
         Err(e) => {
             let _ = reply.send(Err(for_reader(virtual_error(e), restricted)));
@@ -455,6 +484,7 @@ pub(super) fn serve(
     };
     let _ = reply.send(Ok(()));
     let mut results = Results {
+        gone: Arc::clone(&admission.gone),
         txn: Some(txn),
         live: None,
         rows: VecDeque::new(),
@@ -513,7 +543,7 @@ pub(super) fn serve(
                 }
                 let params = admission
                     .admit(deadline, None)
-                    .and_then(|()| params_from_pack(&params));
+                    .and_then(|()| params_from_pack(params));
                 let (started, interrupting) = match params {
                     Err(e) => (Err(e), None),
                     Ok(params) => results.start(receiver, databases, deadline, &query, &params),
@@ -525,14 +555,14 @@ pub(super) fn serve(
                     } else {
                         (vec![], None, LAZY_OPEN)
                     };
-                    (
-                        QueryResult {
-                            memory,
-                            fields,
-                            rows,
-                        },
-                        left,
-                    )
+                    let plan = explain_prefix(&query).and_then(|_| plan(&fields, &rows));
+                    let result = QueryResult {
+                        memory,
+                        fields,
+                        rows,
+                        summary: plan.into_iter().collect(),
+                    };
+                    (described(result, name, "r", NONE), left)
                 });
                 let _ = reply.send(result.map_err(|e| for_reader(e, restricted)));
                 pending = interrupting;
@@ -545,6 +575,10 @@ pub(super) fn serve(
             Command::Check(reply) => {
                 let _ = reply.send(Ok(()));
             }
+            // Rows of a virtual graph come with leases of their own.
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Ok(None));
+            }
             Command::Commit(reply) => {
                 let _ = reply.send(Ok(None));
                 return;
@@ -553,11 +587,11 @@ pub(super) fn serve(
                 let _ = reply.send(Ok(()));
                 return;
             }
-            Command::Begin(_, _, _, _, _, _, reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Transaction.TransactionStartFailed",
-                    "transaction already active",
-                )));
+            Command::Begin(_, _, _, _, _, _, reply) | Command::At(_, reply) => {
+                let _ = reply.send(Err(already_active()));
+            }
+            Command::Route(_, reply) => {
+                let _ = reply.send(Err(already_active()));
             }
         }
     }
@@ -684,6 +718,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_transaction_chooses_the_snapshot_it_reads() {
+        let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
+            // CI must never turn a missing extension directory into a silent pass.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR must be set in CI"
+            );
+            eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+            return;
+        };
+        let (dir, databases) = fixture_with(3, 4096, |config| {
+            config.server.virtual_duckdb_extension_dir = Some(ext.clone().into());
+            let root = config.server.data_dir.parent().unwrap().to_path_buf();
+            let (meta, data) = (root.join("meta.sqlite"), root.join("lake"));
+            std::fs::create_dir_all(&data).unwrap();
+            duckdb::Connection::open_in_memory()
+                .unwrap()
+                .execute_batch(&format!(
+                    "SET extension_directory='{ext}'; LOAD ducklake; LOAD sqlite;
+                     ATTACH 'ducklake:sqlite:{}' AS lk (DATA_PATH '{}'); USE lk;
+                     CREATE TABLE customers(customer_id BIGINT, name VARCHAR);
+                     INSERT INTO customers VALUES (1, 'old');
+                     UPDATE customers SET name = 'new';",
+                    meta.display(),
+                    data.display()
+                ))
+                .unwrap();
+            let mapping = format!(
+                r#"{{"version":"1","source":{{"kind":"ducklake","catalog":"sqlite:{}",
+                "data_path":"{}"}},"nodes":[{{"label":"Customer","table":"customers",
+                "key":["customer_id"],"properties":{{"name":"name"}}}}]}}"#,
+                meta.display(),
+                data.display()
+            );
+            brainwire_virtual::catalog::save(
+                &config.server.data_dir,
+                "lake",
+                &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+            )
+            .unwrap();
+        });
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        let mut names = |db: &str, at: Option<PackValue>| -> Result<Vec<Vec<PackValue>>, String> {
+            if let Some(at) = at {
+                engine.set_snapshot(&at).unwrap();
+            }
+            engine.begin(Some(db)).map_err(|e| e.message)?;
+            let q = "MATCH (c:Customer) RETURN c.name";
+            let rows = engine.run(Some(db), q, &PackValue::Map(vec![]));
+            engine.abort().unwrap();
+            rows.map(|r| r.rows).map_err(|e| e.message)
+        };
+        let name = |s: &str| Ok(vec![vec![PackValue::String(s.into())]]);
+        assert_eq!(names("lake", None), name("new"));
+        assert_eq!(names("lake", Some(PackValue::Int(2))), name("old"));
+        // One transaction only: the next one reads the latest.
+        assert_eq!(names("lake", None), name("new"));
+        let refused = |r: Result<Vec<Vec<PackValue>>, String>| r.unwrap_err();
+        let date = |s: &str| Some(PackValue::String(s.into()));
+        assert!(refused(names("lake", date("2001-01-01"))).contains("no snapshot"));
+        assert!(refused(names("lake", date("last week"))).contains("a version number"));
+        assert!(refused(names("shop", Some(PackValue::Int(1)))).contains("keeps no snapshots"));
+        assert!(refused(names("default", Some(PackValue::Int(1)))).contains("a stored graph"));
+        assert_eq!(names("lake", None), name("new"));
+        drop(engine);
+        settle(databases);
+        drop(dir);
+    }
+
     fn reserved(databases: &Databases) -> usize {
         databases.query_pool().usage().reserved_bytes
     }
@@ -691,7 +795,7 @@ mod tests {
     #[test]
     fn a_retained_result_stays_reserved_until_it_is_dropped() {
         let (_dir, databases) = fixture(200, 4096);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let result = engine
             .run(
@@ -745,7 +849,7 @@ mod tests {
     fn a_result_larger_than_the_pool_streams_in_pages() {
         // 20,000 rows reserve about 10 MiB as a whole; the pool holds a few pages of 0.5 MiB.
         let (_dir, databases) = fixture(20_000, 4096);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let result = engine
             .run(Some("shop"), ALL, &PackValue::Map(vec![]))
@@ -766,12 +870,35 @@ mod tests {
     fn an_oversized_page_is_the_memory_error() {
         // One page of 1000 rows needs about 0.5 MiB; the pool has 256 KiB.
         let (_dir, databases) = fixture(5_000, 256);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let Err(error) = engine.run(Some("shop"), ALL, &PackValue::Map(vec![])) else {
             panic!("an oversized page must be refused");
         };
-        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_LIMIT);
+        engine.abort().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn a_client_that_gives_up_interrupts_the_source() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        engine.begin(Some("shop")).unwrap();
+        let gone = engine.client_gone().unwrap();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            gone.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let started = std::time::Instant::now();
+        assert!(engine
+            .run(Some("shop"), slow, &PackValue::Map(vec![]))
+            .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        client.join().unwrap();
         engine.abort().unwrap();
         assert_eq!(reserved(&databases), 0);
         drop(engine);
@@ -781,7 +908,7 @@ mod tests {
     #[test]
     fn commit_after_one_page_stops_the_producer() {
         let (_dir, databases) = fixture(50_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -816,7 +943,7 @@ mod tests {
     #[test]
     fn discard_drops_a_page_or_the_rest() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -855,17 +982,20 @@ mod tests {
     #[test]
     fn a_second_run_discards_the_first_and_sees_the_same_snapshot() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         let explain = |engine: &mut DbEngine| {
-            engine
+            let explained = engine
                 .run(
                     Some("shop"),
                     &format!("EXPLAIN {ALL}"),
                     &PackValue::Map(vec![]),
                 )
-                .unwrap()
-                .rows
+                .unwrap();
+            let plan = explained.summary.iter().find(|(name, _)| name == "plan");
+            let sql = plan.and_then(|(_, plan)| plan.get("args")?.get("sql"));
+            assert_eq!(sql, Some(&explained.rows[0][3]));
+            explained.rows
         };
         let before = explain(&mut engine);
         drop(
@@ -896,7 +1026,7 @@ mod tests {
     #[test]
     fn a_run_timed_out_before_its_first_row_leaves_the_transaction_usable() {
         let (_dir, databases) = fixture_with(2_000, 64 << 10, |c| c.server.query_timeout_ms = 300);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         // A cross join that computes for minutes before its only row.
         let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
@@ -945,6 +1075,7 @@ mod tests {
             .map_err(|(_, e)| e)
             .unwrap();
         let mut results = super::Results {
+            gone: Arc::default(),
             txn: None,
             live: Some(super::Live {
                 stream,
@@ -993,7 +1124,7 @@ mod tests {
     #[test]
     fn a_client_gone_mid_stream_leaves_no_worker() {
         let (_dir, databases) = fixture(50_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -1012,7 +1143,7 @@ mod tests {
     #[test]
     fn a_deadline_between_pulls_is_a_timeout() {
         let (_dir, databases) = fixture(5_000, 64 << 10);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         let timeout = std::time::Duration::from_millis(300);
         engine
             .begin_with_timeout(Some("shop"), true, None, None, Some(timeout))
@@ -1038,7 +1169,7 @@ mod tests {
         // Three pages, each read well within the timeout; the waits add up to twice it.
         let (_dir, databases) =
             fixture_with(3_000, 64 << 10, |c| c.server.query_timeout_ms = 1_000);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(Some("shop")).unwrap();
         drop(
             engine
@@ -1070,7 +1201,7 @@ mod tests {
         let started = std::time::Instant::now();
         let shared = Arc::clone(&databases);
         let runner = std::thread::spawn(move || {
-            let mut engine = DbEngine::new(shared, "default".into()).unwrap();
+            let mut engine = DbEngine::new(shared, "default".into());
             engine.begin(Some("shop")).unwrap();
             let result = engine.run(Some("shop"), &query, &PackValue::Map(vec![]));
             let _ = done.send(result.err().map(|e| e.code));
@@ -1091,7 +1222,7 @@ mod tests {
     #[test]
     fn an_unauthenticated_engine_is_refused() {
         let (_dir, databases) = fixture(1, 4096);
-        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let error = engine.begin(Some("shop")).unwrap_err();
         assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
         drop(engine);

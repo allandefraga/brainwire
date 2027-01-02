@@ -7,20 +7,73 @@ owned decoded storage. `server.max_message` bounds payload bytes; chunk framing
 and NOOPs do not consume that payload budget. `server.max_decoded_message`
 bounds owned strings/bytes and container backing storage during decoding before
 request dispatch. A compact NULL list can cost substantially more decoded
-storage than its wire representation. Invalid, trailing or over-budget decoded
-messages are fatal `Neo.ClientError.Request.Invalid` failures and close the
-session, including pending transaction cleanup.
+storage than its wire representation. A message over the decoded limit fails like
+a query, with `Neo.ClientError.Statement.MemoryLimitExceeded` and a text that names
+the limit and the size: the open transaction rolls back and the session goes on
+after RESET. Invalid or trailing bytes, and a message over `server.max_message`,
+are fatal `Neo.ClientError.Request.Invalid` failures and close the session,
+including pending transaction cleanup. A value nested deeper than 400 levels is a
+failure of its query only.
 
-The decoded default is 64 MiB per request. It is independent of the encoded
-256 MiB default and the query memory pool; it does not define RSS or an aggregate
-server memory ceiling. Up to 64 admitted connections can each have their own
-request allocation allowance, plus encoded buffers, query data and storage
-caches. Choose smaller message/batch limits for a constrained pilot.
+Both defaults are 256 MiB per request. They say how large one request may be, not how
+much memory the server uses: every byte of a request past its first 16 KiB, as it arrives
+and decoded, comes from the shared `memory.ingress` pool, which all connections divide.
 
-Before a client logs on, each of its messages is limited to 64 KiB. When all 64
-places are taken, the oldest connection that has not logged on is closed to make
-room for a new one; a session that logged on is never closed for that. Many new
+### One very large text
+
+A property can hold a text of 100 MB or more. Three settings bound it:
+
+| Setting | Why |
+| --- | --- |
+| `server.max_message`, `server.max_decoded_message` | The request that carries it (256 MiB each) |
+| `server.max_query_text` | The statement whose text is longer (16 MiB), or whose tree does not fit `memory.query` |
+| `memory.ingress` | Holds the request twice, as it arrived and decoded |
+| `memory.query` | One statement that writes or returns it needs several times its size |
+
+For texts of 100 MB, 1 GiB of `memory.query` and 512 MiB of `memory.ingress` are enough.
+
+Before a client logs on, each of its messages is limited to 64 KiB. When all
+`server.max_connections` places (256 by default, up to 10,000) are taken, the oldest connection that has not logged on is closed to make
+room for a new one; a session that logged on is never closed for that. When all
+of them are logged on, a new client gets the retryable failure
+`Neo.TransientError.Request.NoThreadsAvailable` after the handshake, then the
+connection closes. At most 16 clients at a time are told so, for up to 5 seconds
+each; the others are closed at once. Many new
 connections at once can still fill the server: keep the port on a trusted network.
+
+### Health probes of a full server
+
+A server with every place taken works, so its health probe must say so: an orchestrator that
+hears "unhealthy" restarts it, and every client with it. Eight places on top of
+`server.max_connections` are kept for the probe.
+
+- Only a connection from the same computer or container (a loopback address) gets one, and only
+  when the ordinary places are taken. That is where `brainwire probe` runs in the image, in
+  Compose, in Swarm and in Kubernetes.
+- It may do what a probe does and nothing else: say in HELLO that it is a probe, log on, and run
+  `RETURN 1 AS ready`. Anything else gets the same `NoThreadsAvailable` answer as before.
+- It lasts 10 seconds at most, and when all eight are in use the oldest one ends.
+- They are not in `brainwire_connections_open`, which stays at or below the limit.
+
+A probe that comes over the network, such as a `tcpSocket` probe of the kubelet, is not from
+loopback and gets no such place. `tcpSocket` still passes on a full server, because the system
+accepts the connection, but it proves less. Do not use a Bolt check from another host as a
+liveness check. Behind a proxy on the same computer every client looks local: there a flood of
+new connections can delay the probe, though it can do nothing else with these places.
+If it [names the client](#the-real-client-behind-a-proxy) that is rarer, not impossible. Let the
+orchestrator act on several failures in a row, as the manifests here do.
+
+### Connections of one address
+
+`server.max_connections_per_peer` limits how many connections one client address may have open,
+so that one client with a wrong pool size cannot take every place. It is off (`0`) by default,
+because many clients can share an address behind a proxy or NAT. One more connection gets the
+retryable `Neo.TransientError.Request.NoThreadsAvailable`.
+
+- Connections from the server's own computer or container are not counted.
+- IPv6 addresses count by `/64`, which is what one host usually has.
+- Behind a proxy every client has the address of the proxy. Set the limit only together with the
+  next section.
 
 ```sh
 export BRAINWIRE_SERVER_MAX_MESSAGE=8MiB
@@ -73,6 +126,61 @@ connection reuse; they do not make writes idempotent or guarantee transparent
 retry of every failure. Without that setting, the fixture records whether the
 first reuse succeeds or fails, then explicitly opens a new connection after an
 accepted connection error. It does not claim automatic recovery by default.
+
+## Connections behind a proxy
+
+A load balancer, firewall or NAT closes a connection that is silent for some time,
+often one minute.
+
+- **While a request runs or waits**, the server sends an empty chunk (`NOOP` in the
+  Bolt protocol) every 10 seconds. Drivers skip it. It is sent only between messages,
+  and every protocol version that the server offers allows it. A `NOOP` does not say
+  how far the query is, and `server.query_timeout_ms` applies as before.
+- **While a connection is idle**, the server sends no Bolt bytes. TCP keep-alive packets go out
+  after a silent minute and every 10 seconds until the other side answers; after about two
+  minutes without an answer the connection ends and its transaction rolls back. They keep a NAT
+  or firewall from forgetting the connection, but most proxies do not count them. Set
+  `liveness_check_timeout` of the driver below the limit of the proxy, so that the
+  driver checks a connection before it uses it again. An open transaction in which the
+  client is silent is also idle.
+
+## The real client behind a proxy
+
+Behind a load balancer the server sees the address of the load balancer, in the
+[audit log](audit-log.md) and for the limit of an address. The PROXY protocol, version 2, lets
+the proxy say who the client is. It is off by default. Turn it on for the addresses of your
+proxies only:
+
+```toml
+[server]
+proxy_protocol_from = ["10.0.4.0/24"]
+max_connections_per_peer = 50   # optional
+```
+
+As a variable: `BRAINWIRE_SERVER_PROXY_PROTOCOL_FROM=10.0.4.0/24,10.0.5.0/24`.
+
+Then turn it on in the proxy: `send-proxy-v2` on the `server` line of HAProxy, or the target
+group attribute `proxy_protocol_v2.enabled` of an AWS Network Load Balancer. The header goes
+before TLS, whether the proxy ends TLS or passes it on.
+
+With a Network Load Balancer, also turn client IP preservation off
+(`preserve_client_ip.enabled = false`). While it is on, connections arrive with the address of the
+client and not of the load balancer. They then do not match `proxy_protocol_from`, and the server
+closes them because of the header. For TCP and TLS target groups AWS has it on for targets
+registered by instance and off for those registered by IP address. See
+[target group attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html#client-ip-preservation).
+
+- From these addresses the header is **required**. A connection without one, with version 1, or
+  with one the server does not understand is closed and counted as `proxy_header`. Change the
+  server and the proxy together.
+- From any other address a header is an error, as before.
+- Whoever connects from a listed address can claim to be any client. List only proxies that
+  always send the header, and let nothing else run at those addresses. Never list the network of
+  your clients.
+- The name of the client is used for the audit log, the limit of an address and the log of the
+  server. It gives no permission: logins work as before.
+- If you list `127.0.0.1`, the health probe also needs the header:
+  `brainwire probe --proxy-protocol`.
 
 ## Reproduce the owned qualification
 

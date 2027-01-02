@@ -75,7 +75,7 @@ fn rejects_arguments_options_unknown_fields_and_duplicate_aliases() {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );

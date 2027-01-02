@@ -15,7 +15,7 @@
 //! by `(`). A backtick-quoted identifier is never a keyword, whatever text it
 //! holds, so it gets its own token kind (`QuotedIdent`).
 
-use crate::parser::ParseError;
+use crate::parser::{ask, ParseError, Room};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tok {
@@ -73,27 +73,70 @@ pub(crate) struct Spanned {
     pub end: usize,
 }
 
+/// The statements of `src`, which `;` separates, without the comments around them.
+pub fn statements(src: &str) -> Result<Vec<&str>, ParseError> {
+    let (mut all, mut open) = (vec![], None);
+    for token in tokenize(src)? {
+        if !matches!(token.tok, Tok::Semicolon | Tok::Eof) {
+            open = Some((open.map_or(token.start, |(from, _)| from), token.end));
+        } else if let Some((from, to)) = open.take() {
+            all.push(&src[from..to]);
+        }
+    }
+    Ok(all)
+}
+
 /// Scans `src` into a flat token stream, always ending with one `Tok::Eof`.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Spanned>, ParseError> {
+    tokenize_within(src, &mut |_, _| true)
+}
+
+/// [`tokenize`] that asks `room` before it takes memory; see `parser::parse_within`.
+pub(crate) fn tokenize_within(src: &str, room: Room<'_>) -> Result<Vec<Spanned>, ParseError> {
+    // Names and strings are copies of the text.
+    ask(room, src.len(), false, 0)?;
+    let mut out: Vec<Spanned> = Vec::new();
+    scan(src, |token| {
+        if out.len() == out.capacity() {
+            let more = out.capacity().max(64);
+            let bytes = more * std::mem::size_of::<Spanned>();
+            ask(room, bytes, false, token.start)?;
+            out.reserve_exact(more);
+        }
+        out.push(token);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Shows every token [`tokenize`] would give, without keeping them.
+pub(crate) fn each_token(src: &str, mut see: impl FnMut(&Tok)) -> Result<(), ParseError> {
+    scan(src, |token| {
+        see(&token.tok);
+        Ok(())
+    })
+}
+
+fn scan(
+    src: &str,
+    mut each: impl FnMut(Spanned) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
     let mut lx = Lexer {
         src,
         iter: src.char_indices().peekable(),
     };
-    let mut out = Vec::new();
     loop {
         lx.skip_trivia();
         let start = lx.offset();
         let Some((_, c)) = lx.peek() else {
-            out.push(Spanned {
+            return each(Spanned {
                 tok: Tok::Eof,
                 start,
                 end: start,
             });
-            break;
         };
-        out.push(lx.scan_token(c, start)?);
+        each(lx.scan_token(c, start)?)?;
     }
-    Ok(out)
 }
 
 struct Lexer<'a> {
@@ -202,6 +245,9 @@ impl<'a> Lexer<'a> {
                         start,
                         end: i + 1,
                     });
+                }
+                if matches!(self.peek(), Some((_, c)) if c.is_ascii_digit()) {
+                    return self.scan_number(start);
                 }
                 Ok(one(Tok::Dot))
             }
@@ -459,7 +505,16 @@ impl<'a> Lexer<'a> {
 
     fn scan_number(&mut self, start: usize) -> Result<Spanned, ParseError> {
         let mut end = start;
-        let mut is_float = false;
+        // `.5`: the caller consumed the point.
+        let mut is_float = self.src[start..].starts_with('.');
+
+        if let Some(radix) = match self.src.get(start..start + 2) {
+            Some("0x" | "0X") => Some(16),
+            Some("0o" | "0O") => Some(8),
+            _ => None,
+        } {
+            return self.scan_radix(start, radix);
+        }
 
         while let Some((i, c)) = self.peek() {
             if c.is_ascii_digit() {
@@ -472,7 +527,7 @@ impl<'a> Lexer<'a> {
 
         // Fractional part: a '.' counts only when followed by a digit, so
         // `1.` and the two dots of a `1..3` range are left alone.
-        if matches!(self.peek(), Some((_, '.'))) {
+        if !is_float && matches!(self.peek(), Some((_, '.'))) {
             let mut lookahead = self.iter.clone();
             lookahead.next();
             if matches!(lookahead.peek(), Some((_, c)) if c.is_ascii_digit()) {
@@ -543,6 +598,33 @@ impl<'a> Lexer<'a> {
             };
             Ok(Spanned { tok, start, end })
         }
+    }
+
+    /// `0x1F` and `0o17`: everything up to the next non-word character is the literal.
+    fn scan_radix(&mut self, start: usize, radix: u32) -> Result<Spanned, ParseError> {
+        let mut end = start;
+        while let Some((i, c)) = self.peek() {
+            if !is_ident_continue(c) {
+                break;
+            }
+            end = i + c.len_utf8();
+            self.bump();
+        }
+        let text = &self.src[start..end];
+        let digits = &text[2..];
+        let error = |what: &str| ParseError {
+            message: format!("{what} '{text}'"),
+            offset: start,
+        };
+        if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+            return Err(error("invalid integer literal"));
+        }
+        let tok = match u64::from_str_radix(digits, radix) {
+            Ok(n) if n == 1 << 63 => Tok::MinIntMagnitude,
+            Ok(n) => Tok::Int(i64::try_from(n).map_err(|_| error("integer literal out of range"))?),
+            Err(_) => return Err(error("integer literal out of range")),
+        };
+        Ok(Spanned { tok, start, end })
     }
 }
 

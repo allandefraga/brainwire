@@ -1,4 +1,4 @@
-//! Property values, and the temporal values a query computes with.
+//! Property values.
 
 use crate::temporal::Temporal;
 use std::collections::BTreeMap;
@@ -10,11 +10,15 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Str(String),
+    /// Lives in queries, parameters and results only: the store refuses to write it.
+    Bytes(Vec<u8>),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
-    /// Lives in queries, parameters and results only: writing one to a property is refused.
     Temporal(Temporal),
 }
+
+// A duration as wide as two far dates need still fits: a wider value would cost every query.
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
 
 impl Value {
     /// The first temporal value in `self`, at any depth.

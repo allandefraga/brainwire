@@ -29,28 +29,40 @@ The CLI receipt includes `commit_sequence` as a decimal string and
 `commit_sequence_tracked`. They describe the captured store, not a later live
 position. The store library exposes `Database::checkpoint` for an already-open
 instance and `Database::checkpoint_with_sequence` when the receipt is needed.
-Checkpoint creation holds the commit lock, so new transactions and commits wait
-until capture completes. A reopened checkpoint starts from the captured counter;
+The data is captured inside the database directory with hard links, and new
+transactions and commits wait only for that, a moment whatever the size of the
+graph. When the destination is on another disk, the files are copied after the
+capture while the graph keeps reading and writing; until the copy ends, files that
+compaction replaces keep their space. Checkpoints of one graph run one at a time. A reopened checkpoint starts from the captured counter;
 source and copy can subsequently produce the same numbers independently.
 See [durable commit state](commit-state.md) for scope and upgrade constraints.
 
 The native checkpoint captures one graph at a time. For machine or disk loss,
 protect and validate a copy on independent storage. Use the
-[S3-compatible backup helper](object-storage-backup.md) to upload a verified
-checkpoint or download it for offline restoration. Schedule backups and manage
+[S3-compatible backup helper](object-storage-backup.md) to back up every graph
+incrementally and restore it for offline use. Schedule backups and manage
 retention outside the server. Tests reopen a checkpoint, audit it,
 read its indexes and write new nodes without reusing an existing identity.
+
+A checkpoint is built in `<destination>.tmp` and renamed when complete, so a directory with the
+final name is always whole. If the process dies in between, the next open of the source database
+removes that partial directory and the capture.
 
 ## Online checkpoints over Bolt
 
 A running server can create the same native checkpoint without stopping,
-when the operator configures a checkpoint root disjoint from `server.data_dir`:
+when the operator configures a checkpoint root:
 
 ```toml
 [server]
 data_dir = "/data"
-checkpoint_dir = "/backups"   # or BRAINWIRE_SERVER_CHECKPOINT_DIR
+checkpoint_dir = "/data/.checkpoints"   # or BRAINWIRE_SERVER_CHECKPOINT_DIR
 ```
+
+`.checkpoints` is the one name accepted inside `data_dir`: no graph can have it, and on the same
+volume a checkpoint is hard links, so it takes a moment and almost no disk (more as the graph
+replaces files the checkpoint still holds: delete it once copied elsewhere). Any other root must be
+outside `data_dir`. A checkpoint on the graph's own disk is lost with that disk.
 
 ```cypher
 CALL db.checkpoint('nightly-2026-10-23')
@@ -72,8 +84,9 @@ Rules and limits:
 - It must be the first clause, with no writes or other procedures in the same
   transaction. It is a side effect, not transactional: rolling back afterwards
   does not delete the directory.
-- It captures committed data only. Commits on that graph wait while the
-  checkpoint is created; reads continue.
+- It captures committed data only. Commits on that graph wait only for the
+  moment the files are captured with hard links; reads continue. When the
+  checkpoint root is on another disk, the copy that follows does not block them.
 - It is refused in replicated serving and for principals with node visibility
   restrictions. One replica's copy is not a cluster backup.
 - The startup check compares paths lexically and rejects either directory
@@ -104,6 +117,16 @@ python -m examples.python.checkpoint_backup copy \
   /backups/nightly-2026-10-23 /mnt/offsite/nightly-2026-10-23 --receipt receipt.json
 python -m examples.python.checkpoint_backup verify /mnt/offsite/nightly-2026-10-23
 ```
+
+Keep the space bounded with `prune`, for example after each nightly copy:
+
+```sh
+python -m examples.python.checkpoint_backup prune /mnt/offsite --keep 7
+```
+
+It rehashes the copies from the newest and, for each graph, deletes those older than the seventh
+good one. A damaged copy does not count, so the last good one is never deleted to keep a bad one;
+the command names the damaged copies and exits 1. `--dry-run` only reports.
 
 The copy runs on a host that can read the checkpoint root; the server keeps
 serving because a created checkpoint is never modified. It writes to
@@ -142,8 +165,7 @@ semantics.
 The ontology version is read in the same session just before the checkpoint.
 An online catalog change that commits between the two reads can leave the
 recorded version one behind the checkpoint's catalog. The
-manifest is a local file inventory, not an object-storage upload, encryption
-or retention policy.
+manifest is a local file inventory, not an object-storage upload or encryption.
 
 Synthetic measurement (2026-10-23, debug build in the `rust:1.98.1-bookworm`
 container, local disk, one run): 100,000 `Customer` nodes loaded in 3.9 s;
@@ -151,3 +173,17 @@ online checkpoint 0.24 s; copy of 9 files / 3.1 MB 0.02 s; verify < 0.01 s;
 restore by copying into `data_dir` plus a full `db check` 2.9 s. The restored
 graph had 100,000 nodes; the live graph had 100,001 after a later write. These
 are local observations, not a benchmark or SLA.
+
+A large copy (2026-12-26, release build, container with 4 GiB on a laptop SSD, one run; 201.7
+million nodes and 101.3 million relationships, no vector or full-text index, a 23 GB checkpoint
+written by an earlier release):
+
+| Step | Time |
+| --- | --- |
+| Copy the checkpoint into an empty `data_dir` | 59 s |
+| Full `db check` (optional) | 11 min 56 s |
+| Start the server until it answers a query | 1.3 s |
+
+A checkpoint from an older release may hold no stored counts. The server then counts once in the
+background, here in under four minutes: until it ends, `MATCH (n) RETURN count(n)` scans (20 s
+here), and after it, it answers at once.

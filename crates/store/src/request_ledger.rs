@@ -975,7 +975,7 @@ mod tests {
         let db = Database::create_with_request_ledger(&path, &res, limits(1)).unwrap();
         let state = db.request_ledger.unwrap();
         drop(db);
-        let options = rocksdb::Options::default();
+        let options = Database::read_only_options();
         let raw = rocksdb::DB::open_cf_for_read_only(
             &options,
             &path,

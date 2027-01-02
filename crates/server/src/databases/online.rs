@@ -398,6 +398,14 @@ impl Databases {
         Ok(rows)
     }
 
+    /// `dbms.vgraph.show`: the stored definition, which `dbms.vgraph.create` takes back. One that
+    /// is not valid is an error: a password, for one, is refused there and never shown.
+    pub(crate) fn vgraph_show(&self, name: &str) -> Result<String, String> {
+        brainwire_virtual::catalog::load_one(&self.data_dir, name)
+            .and_then(|_| brainwire_virtual::catalog::read_raw(&self.data_dir, name))
+            .map_err(|e| e.to_string())
+    }
+
     /// `dbms.vgraph.setCredentials`: kept only once the source opens with them. Returns the
     /// status and what the check left out, as `vgraph_create`.
     pub(crate) fn vgraph_set_credentials(

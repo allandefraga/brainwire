@@ -427,12 +427,13 @@ fn bounded<T: Send + 'static>(
 ) -> Result<(Client, T), VirtualError> {
     let token = client.cancel_token();
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    brainwire_core::threads::spawn("bw-redshift", move || {
         let mut client = client;
         let r = f(&mut client);
         // The caller gave up: close the client here, on a plain thread.
         let _ = tx.send((client, r));
-    });
+    })
+    .map_err(|refused| VirtualError::Procedure(refused.into()))?;
     let started = Instant::now();
     let mut fired: Option<(VirtualError, Instant)> = None;
     loop {
@@ -466,7 +467,7 @@ fn bounded<T: Send + 'static>(
                     let tls = tls.clone();
                     let token = token.clone();
                     // A stalled server does not answer a cancel either: not on this thread.
-                    std::thread::spawn(move || {
+                    let _ = brainwire_core::threads::spawn("bw-redshift", move || {
                         let _ = match tls {
                             Some(t) => token.cancel_query(t),
                             None => token.cancel_query(NoTls),
@@ -652,11 +653,18 @@ fn text_rows(messages: Vec<SimpleQueryMessage>) -> Result<TextRows, postgres::Er
 
 /// Runs `f` on a plain thread: a runtime the `postgres` crate starts (or drops) inside another
 /// runtime's thread panics.
+/// If the system gives none, `f` runs here: queries come on plain threads too.
 fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|s| {
-        s.spawn(f)
+    let once = std::sync::Mutex::new(Some(f));
+    let run = || {
+        let f = once.lock().ok().and_then(|mut f| f.take());
+        f.expect("runs once")()
+    };
+    std::thread::scope(|s| match brainwire_core::threads::spawn_scoped(s, run) {
+        Ok(thread) => thread
             .join()
-            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+            .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        Err(_) => run(),
     })
 }
 
@@ -831,6 +839,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let pred = Pred::AclExact {
             column: "acl".into(),
@@ -890,6 +899,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let term = |c: &str, n: &[&str], array| crate::pushdown::AclTerm {
             column: c.into(),
@@ -926,6 +936,7 @@ mod tests {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("o'k".into())),

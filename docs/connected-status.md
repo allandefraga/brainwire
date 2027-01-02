@@ -1,7 +1,6 @@
 # Inspect a running graph in the connected workspace
 
-The [terminal walkthrough](https://allandefraga.github.io/brainwire/#terminal)
-shows how to inspect a running graph. The read-only workspace fetches data over
+The read-only workspace shows a running graph in your terminal. It fetches data over
 Bolt and leaves the server's RocksDB files under the server's control.
 
 ## Open the workspace
@@ -53,7 +52,7 @@ lookups can be denied by server permissions or configuration. See
 
 ## Select a graph neighborhood
 
-Use the [Python example](https://allandefraga.github.io/brainwire/#python) to
+Use the [Python example](python-client.md) to
 add the Customer and Segment records and their `IN_SEGMENT` relationship.
 Select one source and one outgoing relationship signature when opening the TUI.
 

@@ -23,6 +23,12 @@ const ROWS: &[(&str, Option<&str>, Option<&str>)] = &[
     ("6", Some("a\\b"), Some("\\1")),
     ("7", Some("ééé abcabc"), Some("é")),
     ("8", Some("\u{85}\u{2028}tail\u{1680}"), Some("a")),
+    (
+        "9",
+        Some("\u{1c}\u{1f}\u{2028}sep\u{3000}\u{202f}"),
+        Some("a"),
+    ),
+    ("a", Some("Straße İI ŉ ΑΣ ﬁ"), Some("ß")),
 ];
 
 fn text(v: Option<&str>) -> String {
@@ -120,6 +126,8 @@ fn string_functions_match_the_stored_engine() {
         ("split(n.s, $f)", params("", "")),
         ("toUpper(n.s)", params("", "")),
         ("lower(n.s)", params("", "")),
+        ("toLower(n.t)", params("", "")),
+        ("upper(n.t)", params("", "")),
         // Month and day grains of a timestamp, as the semantic layer compiles them.
         ("n.d", params("", "")),
         ("substring(n.d, 0, 7)", params("", "")),
@@ -195,6 +203,9 @@ fn numeric_functions_match_the_stored_engine() {
         ("8", Some(1e300), Some(-1)),
         ("9", Some(-0.0), Some(2)),
         ("10", Some(123.456_789), Some(10)),
+        ("11", Some(0.15), Some(3)),
+        ("12", Some(68_960.95), Some(4)),
+        ("13", Some(-1.005), Some(5)),
     ];
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(

@@ -76,7 +76,8 @@ fn the_budget_covers_what_algorithms_allocate() {
     let mapping: GraphMapping = serde_json::from_value(serde_json::json!({
         "version": "1",
         "nodes": [{"label":"P","properties":["n"],"indexed_fields":["n"]}],
-        "edges": [{"type":"T","from":{"label":"P"},"to":{"label":"P"},"properties":["w"]}]
+        "edges": [{"type":"T","from":{"label":"P"},"to":{"label":"P"},"properties":["w"]},
+                  {"type":"HUB","from":{"label":"P"},"to":{"label":"P"},"properties":["w"]}]
     }))
     .unwrap();
     db.apply_ontology(&mapping).unwrap();
@@ -110,11 +111,29 @@ fn the_budget_covers_what_algorithms_allocate() {
             from += 5000;
         }
     }
+    // Every node shares the neighbour 0: each is similar to all the others.
+    let hub = "MATCH (a:P), (b:P {entity_id: '0'}) CREATE (a)-[:HUB {w: 1}]->(b)";
+    execute(&db, hub, &BTreeMap::new()).unwrap();
+    // What the first call of a thread sets up for the ones after it is not part of any.
+    execute(
+        &db,
+        "CALL algo.WCC() YIELD node RETURN count(node)",
+        &BTreeMap::new(),
+    )
+    .unwrap();
     let mut short = vec![];
     for call in [
         "algo.WCC() YIELD node, componentId",
         "algo.pageRank(null, null) YIELD node, score",
         "algo.labelPropagation() YIELD node, communityId",
+        "algo.louvain({weightAttribute: 'w'}) YIELD node, communityId, modularity",
+        "algo.nodeSimilarity({topK: 5}) YIELD node1, node2, similarity",
+        "algo.nodeSimilarity({relationshipTypes: ['HUB'], topK: 1}) YIELD node1, node2, similarity",
+        "algo.triangleCount() YIELD node, triangles, coefficient",
+        "algo.kCore() YIELD node, coreValue",
+        "algo.closeness() YIELD node, score, reachable",
+        "algo.fastRP({embeddingDimension: 16}) YIELD node, embedding",
+        "algo.eigenvectorCentrality({weightAttribute: 'w'}) YIELD node, score",
         "algo.betweenness({samplingSize: 1, samplingSeed: 3}) YIELD node, score",
         "algo.MSF({weightAttribute: 'w'}) YIELD edges, nodes",
         "algo.MSF({relationshipTypes: ['NONE']}) YIELD edges, nodes",

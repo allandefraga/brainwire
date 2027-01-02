@@ -24,6 +24,12 @@ class Graph:
 
 
 class ContextTests(unittest.TestCase):
+    def test_dates_and_durations_are_iso_text_in_the_json(self):
+        from neo4j.time import Date, Duration
+        graph = Graph([{'entity_id': 't', 'p0': Date(2026, 12, 23), 'p1': [Duration(days=2)]}])
+        records = ContextClient(graph).nodes('Ticket', ['t'], properties=['day', 'took'])['records']
+        self.assertEqual(records[0]['properties'], {'day': '2026-12-23', 'took': ['P2D']})
+
     @unittest.skipIf(tracemalloc.is_tracing(), 'requires isolated allocation tracking')
     def test_oversized_input_strings_are_rejected_without_encoding_copies(self):
         text = 'x' * (8 << 20)

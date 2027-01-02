@@ -73,7 +73,7 @@ fn in_follows_cypher_three_valued_membership() {
     );
     assert!(matches!(
         execute(&db, "RETURN 1 IN 1", &BTreeMap::new()),
-        Err(ExecError::Semantic(_))
+        Err(ExecError::Statement { .. })
     ));
     rows(&db, "CREATE (:Customer {entity_id: 'a', segment: 's1'}), (:Customer {entity_id: 'b', segment: 's2'})");
     let params = BTreeMap::from([("keep".into(), Value::List(vec![Value::Str("a".into())]))]);

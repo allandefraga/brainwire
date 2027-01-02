@@ -76,11 +76,12 @@ fn percentile_rejects_non_numeric_inputs_and_invalid_fractions() {
         "UNWIND [1] AS n RETURN percentileDisc(n, -0.1)",
         "UNWIND [1] AS n RETURN percentileDisc(n, 1.1)",
         "UNWIND [1] AS n RETURN percentileDisc(n, null)",
+        "UNWIND [1] AS n RETURN percentileDisc(0.9, n)",
     ] {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );
@@ -171,7 +172,7 @@ fn percentile_keeps_continuous_interpolation_and_releases_rejected_reservations(
     .unwrap();
     assert!(matches!(
         transaction.run(
-            "UNWIND range(1, 200) AS n RETURN percentileDisc(n, 0.5)",
+            "UNWIND range(1, 2000) AS n RETURN percentileDisc(n, 0.5)",
             &BTreeMap::new()
         ),
         Err(ExecError::MemoryLimit { .. })

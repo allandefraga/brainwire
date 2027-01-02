@@ -567,3 +567,450 @@ fn large_label_scans_split_across_workers_match_sequential_results() {
         vec![vec![v("Ana"), v(8_571)]]
     );
 }
+
+/// openCypher TCK, ReturnOrderBy6 and WithOrderBy4: ORDER BY reads the projected names beside
+/// an aggregate.
+#[test]
+fn order_by_mixes_a_projected_name_with_an_aggregate() {
+    let (_dir, db) = setup();
+    let want = vec![vec![v(25), v(2)], vec![v(31), v(1)], vec![v(40), v(1)]];
+    for q in [
+        "MATCH (p:Person) RETURN p.age AS age, count(*) AS n ORDER BY age + count(*)",
+        "MATCH (p:Person) WITH p.age AS age, count(*) AS n ORDER BY age, age + count(p.name) RETURN age, n",
+        "MATCH (p:Person) RETURN p.age AS age, count(*) AS n ORDER BY n * 0 + count(*) * 0 + age",
+    ] {
+        assert_eq!(run(&db, q), want, "{q}");
+    }
+    // Beside an aggregate in a column, the name of another column is still unknown.
+    assert!(execute(
+        &db,
+        "MATCH (p:Person) RETURN p.age AS age, age + count(*) AS n",
+        &BTreeMap::new()
+    )
+    .is_err());
+}
+
+/// openCypher TCK, Precedence1 to 4 and Comparison2.
+#[test]
+fn predicates_before_comparisons_and_nan_against_numbers() {
+    let (_dir, db) = setup();
+    for (text, want) in [
+        ("false = true IS NULL", "true"),
+        ("(false = true) IS NULL", "false"),
+        ("[1, 2] = [3, 4] IN [[3, 4], false]", "false"),
+        ("null IS NOT NULL = null IS NULL", "false"),
+        ("0.0 / 0.0 > 1", "false"),
+        ("0.0 / 0.0 <= 1.5", "false"),
+        ("1 >= 0.0 / 0.0", "false"),
+        ("0.0 / 0.0 < 0.0 / 0.0", "false"),
+        ("NOT 0.0 / 0.0 > 1", "true"),
+        ("0.0 / 0.0 > null", "null"),
+        ("0.0 / 0.0 > 'a'", "null"),
+    ] {
+        let got = run(&db, &format!("RETURN toString({text}) AS x"));
+        let want = match want {
+            "null" => Out::Value(Value::Null),
+            text => Out::Value(Value::Str(text.into())),
+        };
+        assert_eq!(got, vec![vec![want]], "{text}");
+    }
+}
+
+/// openCypher TCK, Create1, Merge1, Delete1, Delete5, Match3 and Match6: a query that can never
+/// mean anything is refused before it reads a row, and changes nothing.
+#[test]
+fn a_name_bound_twice_and_a_delete_of_a_computed_value_are_refused() {
+    let (_dir, db) = setup();
+    let count = |q: &str| run(&db, q);
+    let nodes = count("MATCH (n) RETURN count(n)");
+    let edges = count("MATCH ()-[r]->() RETURN count(r)");
+    for q in [
+        "MATCH (a:Person) CREATE (a)",
+        "MATCH (a:Person) MERGE (a)",
+        "CREATE (n:Person {entity_id:'x1'}) CREATE (n {})-[:OWNS]->(n) CREATE (n)",
+        "MATCH (p:Person), (c:Car) CREATE p = (p)-[:OWNS]->(c)",
+        "MATCH (n:Person) DELETE n:Person",
+        "MATCH (n:Person) DELETE 1 + 1",
+        "MATCH (n:Person) DETACH DELETE NOT n.age",
+        "MATCH (a)-[r]->()-[r]->(b) RETURN r",
+        "MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN r",
+        "MATCH p = (p:Person)-[]-() RETURN p",
+        "MATCH p = (:Person)-[p]-() RETURN p",
+        "MATCH p = (:Person)-->(), p = (:Car) RETURN p",
+    ] {
+        let error = execute(&db, q, &BTreeMap::new()).err();
+        assert!(error.is_some(), "{q}");
+    }
+    assert_eq!(count("MATCH (n) RETURN count(n)"), nodes);
+    assert_eq!(count("MATCH ()-[r]->() RETURN count(r)"), edges);
+    // A relationship from an earlier clause can still be read again.
+    assert_eq!(
+        count("MATCH (a:Person)-[r:KNOWS]->(b) MATCH (a)-[r]->(b) RETURN count(r)"),
+        vec![vec![v(3)]]
+    );
+}
+
+/// openCypher TCK, Merge1 and Merge9: a MERGE without an id finds the nodes that already have its
+/// properties, however they were created, before it creates one.
+#[test]
+fn a_merge_without_an_id_finds_what_is_there() {
+    let (_dir, db) = setup();
+    let count = |q: &str| run(&db, q);
+    // One created with a key, found by its property (indexed: name, unindexed: city).
+    assert_eq!(
+        count("MERGE (p:Person {name: 'Ana'}) RETURN p.entity_id"),
+        vec![vec![v("ana")]]
+    );
+    // Two match: a row for each, and ON MATCH reaches both.
+    assert_eq!(
+        count("MERGE (p:Person {city: 'SP'}) ON CREATE SET p.age = 0 ON MATCH SET p.age = p.age + 1 RETURN p.age ORDER BY p.age"),
+        vec![vec![v(32)], vec![v(41)]]
+    );
+    assert_eq!(count("MATCH (p:Person) RETURN count(p)"), vec![vec![v(4)]]);
+    // None matches: one is created, and found by the next.
+    for _ in 0..2 {
+        run(&db, "MERGE (p:Person {name: 'Eva', age: 50})");
+        run(&db, "UNWIND [1, 1] AS x MERGE (p:Person {age: x})");
+    }
+    assert_eq!(count("MATCH (p:Person) RETURN count(p)"), vec![vec![v(6)]]);
+    // The node it created changed: the same MERGE creates another and leaves that one alone.
+    run(&db, "MATCH (p:Person {name: 'Eva'}) SET p.age = 51");
+    run(&db, "MERGE (p:Person {name: 'Eva', age: 50})");
+    assert_eq!(
+        count("MATCH (p:Person {name: 'Eva'}) RETURN p.age ORDER BY p.age"),
+        vec![vec![v(50)], vec![v(51)]]
+    );
+    // No property at all: any node of the label will do.
+    assert_eq!(count("MERGE (c:Company) RETURN count(c)"), vec![vec![v(2)]]);
+    // In a longer pattern each node is found on its own.
+    run(
+        &db,
+        "MERGE (p:Person {name: 'Dani'})-[:WORKS_AT]->(c:Company {name: 'Beta'})",
+    );
+    assert_eq!(
+        count("MATCH (:Person {entity_id: 'dani'})-[:WORKS_AT]->(c) RETURN c.entity_id"),
+        vec![vec![v("beta")]]
+    );
+    assert_eq!(count("MATCH (n) RETURN count(n)"), vec![vec![v(12)]]);
+}
+
+/// A mistake has the code Neo4j gives it: in the text, in a type, in an argument.
+#[test]
+fn a_mistake_has_its_own_code() {
+    let (_dir, db) = setup();
+    for (q, want) in [
+        ("MATCH (p:Person) RETURN q", "SyntaxError"),
+        ("RETURN {} AND true", "SyntaxError"),
+        ("RETURN none(x IN ['a'] WHERE x % 2 = 0)", "SyntaxError"),
+        ("MATCH (p:Person) RETURN p SKIP -1", "SyntaxError"),
+        ("WITH 1 AS n MATCH (n) RETURN n", "SyntaxError"),
+        ("WITH {a: 1} AS r MATCH ()-[r]-() RETURN r", "SyntaxError"),
+        (
+            "MATCH p = (:Person)-[*1..2]->() WHERE p.name = 'x' RETURN p",
+            "SyntaxError",
+        ),
+        ("MATCH (p:Person) RETURN type(p)", "SyntaxError"),
+        ("MATCH ()-[r]->() RETURN labels(r)", "SyntaxError"),
+        ("MATCH (p:Person) RETURN p.name AND true", "TypeError"),
+        ("MATCH (p:Person) RETURN p.name % 2", "TypeError"),
+        ("UNWIND [[1, 2]] AS list RETURN list['a']", "TypeError"),
+        ("RETURN range(1, 5, 0)", "ArgumentError"),
+        ("RETURN range(1, 'a')", "ArgumentError"),
+        (
+            "MATCH (p:Person) RETURN percentileCont(p.age, 2)",
+            "ArgumentError",
+        ),
+        ("MERGE (:Person {name: null})", "SemanticError"),
+        ("RETURN 1 / 0", "ArithmeticError"),
+        (
+            "UNWIND [9223372036854775807] AS x RETURN x + 1",
+            "ArithmeticError",
+        ),
+    ] {
+        match execute(&db, q, &BTreeMap::new()) {
+            Err(brainwire_cypher::ExecError::Statement { code, .. }) => {
+                assert_eq!(code, format!("Neo.ClientError.Statement.{want}"), "{q}")
+            }
+            other => panic!("{q}: {:?}", other.err()),
+        }
+    }
+}
+
+/// openCypher TCK, Literals3, Literals4, Literals5, Match5, Graph5 and Set1.
+#[test]
+fn literals_and_forms_of_the_standard() {
+    let (_dir, db) = setup();
+    for (text, want) in [
+        ("0x1F", 31),
+        ("-0x1f", -31),
+        ("0o17", 15),
+        ("-0x8000000000000000", i64::MIN),
+        ("0x7FFFFFFFFFFFFFFF", i64::MAX),
+        ("toInteger(.5 * 10)", 5),
+        ("toInteger(-.5e1)", -5),
+        ("size([1, 2, 3][0..2])", 2),
+    ] {
+        assert_eq!(
+            run(&db, &format!("RETURN {text}")),
+            vec![vec![v(want)]],
+            "{text}"
+        );
+    }
+    for text in [
+        "0x",
+        "0xG1",
+        "0o8",
+        "0x8000000000000000",
+        "0x1FFFFFFFFFFFFFFFF",
+        "0o",
+    ] {
+        assert!(
+            execute(&db, &format!("RETURN {text}"), &BTreeMap::new()).is_err(),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        run(&db, "MATCH (:Person)-[r]->() WHERE r:OWNS RETURN count(r)"),
+        vec![vec![v(3)]]
+    );
+    // A range that ends before it starts has no path.
+    for q in [
+        "MATCH (:Person)-[*2..1]->(b) RETURN count(b)",
+        "MATCH (a:Person) WHERE (a)-[*2..1]->() RETURN count(a)",
+        "MATCH (a:Person) WHERE (a)-[:KNOWS*2..1]->()-->() RETURN count(a)",
+        "MATCH p = shortestPath((a:Person {entity_id:'ana'})-[*1..0]->(b:Person {entity_id:'bia'})) RETURN count(p)",
+    ] {
+        assert_eq!(run(&db, q), vec![vec![v(0)]], "{q}");
+    }
+    run(&db, "MATCH (p:Person {entity_id:'ana'}) SET (p).age = 1");
+    assert_eq!(
+        run(&db, "MATCH (p:Person {entity_id:'ana'}) RETURN p.age"),
+        vec![vec![v(1)]]
+    );
+}
+
+/// openCypher TCK, WithOrderBy2 and WithWhere1: past an aggregate or DISTINCT, an expression may
+/// spell out what a column holds.
+#[test]
+fn order_by_and_where_can_spell_out_a_column() {
+    let (_dir, db) = setup();
+    for (q, want) in [
+        (
+            "MATCH (p:Person) WITH p.city AS city, count(*) AS n ORDER BY p.city + 'x' DESC LIMIT 1 RETURN n",
+            vec![vec![v(1)]],
+        ),
+        (
+            "MATCH (p:Person) WITH DISTINCT p.age AS age WHERE p.age > 30 RETURN age ORDER BY age",
+            vec![vec![v(31)], vec![v(40)]],
+        ),
+        (
+            "MATCH (p:Person) WITH p.age + 1 AS next, count(*) AS n WHERE p.age + 1 = 26 RETURN n",
+            vec![vec![v(2)]],
+        ),
+        // The new name wins over the old one when both can be read.
+        (
+            "MATCH (p:Person)-[:OWNS]->(c) WITH DISTINCT c AS p, p.age AS age WHERE p.year > 2020 RETURN age",
+            vec![vec![v(40)]],
+        ),
+    ] {
+        assert_eq!(run(&db, q), want, "{q}");
+    }
+    for q in [
+        "MATCH (p:Person) WITH p.city AS city, count(*) AS n WHERE p.age > 1 RETURN n",
+        "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.age",
+        "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city = 'SP' AND p.age > 1 RETURN city",
+    ] {
+        let e = execute(&db, q, &BTreeMap::new()).expect_err(q).to_string();
+        assert!(e.contains("unknown variable p"), "{q}: {e}");
+    }
+}
+
+/// openCypher TCK, Match4 and Match9: the path is the list that is already bound.
+#[test]
+fn a_variable_length_relationship_that_is_already_bound() {
+    let (_dir, db) = setup();
+    let two = "MATCH (:Person {entity_id:'ana'})-[a:KNOWS]->()-[b:KNOWS]->()";
+    for (tail, want) in [
+        ("WITH [a, b] AS rs MATCH (x)-[rs*]->(y) RETURN x.name + y.name", vec!["AnaCaio"]),
+        ("WITH [a, b] AS rs MATCH (x)<-[rs*]-(y) RETURN x.name + y.name", vec![]),
+        ("WITH [b, a] AS rs MATCH (x)<-[rs*]-(y) RETURN x.name + y.name", vec!["CaioAna"]),
+        ("WITH [b, a] AS rs MATCH (x)-[rs*]-(y) RETURN x.name + y.name", vec!["CaioAna"]),
+        ("WITH [a, b] AS rs MATCH (x)-[rs*]->(y:Person {entity_id:'caio'}) RETURN x.name", vec!["Ana"]),
+        ("WITH [a, b] AS rs MATCH (x)-[rs*]->(y:Person {entity_id:'bia'}) RETURN x.name", vec![]),
+        ("WITH [a, b] AS rs MATCH (x)-[rs*1..1]->(y) RETURN x.name", vec![]),
+        ("WITH [a, b] AS rs MATCH (x)-[rs:OWNS*]->(y) RETURN x.name", vec![]),
+        ("WITH [a, b] AS rs MATCH (x)-[rs*]->(y)-[c]->(z:Person) RETURN x.name + z.name", vec!["AnaDani"]),
+        ("WITH [a, a] AS rs MATCH (x)-[rs*]-(y) RETURN x.name", vec![]),
+        ("WITH [a, null] AS rs MATCH (x)-[rs*]-(y) RETURN x.name", vec![]),
+        ("WITH [a, b] AS rs, 1 AS one OPTIONAL MATCH (x)-[rs*5..]->(y) RETURN coalesce(x.name, 'none')", vec!["none"]),
+    ] {
+        let q = format!("{two} {tail}");
+        let want: Vec<Vec<Out>> = want
+            .into_iter()
+            .map(|name| vec![Out::Value(Value::Str(name.into()))])
+            .collect();
+        assert_eq!(run(&db, &q), want, "{q}");
+    }
+}
+
+/// openCypher TCK, Call5, Create3 and ReturnSkipLimit1.
+#[test]
+fn small_forms_of_clauses() {
+    let (_dir, db) = setup();
+    assert_eq!(run(&db, "CALL db.labels() YIELD *").len(), 3);
+    assert_eq!(run(&db, "CALL db.labels() YIELD *;").len(), 3);
+    for q in [
+        "CALL db.labels() YIELD * RETURN label",
+        "MATCH (:Person) RETURN *",
+    ] {
+        assert!(execute(&db, q, &BTreeMap::new()).is_err(), "{q}");
+    }
+    run(&db, "MATCH (:Car) CREATE (:Car {brand: 'New'}) WITH * MATCH (:Company {entity_id: 'acme'}) CREATE (:Car {brand: 'Newer'})");
+    assert_eq!(run(&db, "MATCH (c:Car) RETURN count(c)"), vec![vec![v(9)]]);
+    let n = run(
+        &db,
+        "MATCH (p:Person) RETURN p.name SKIP toInteger(rand() * 4)",
+    )
+    .len();
+    assert!((1..=4).contains(&n), "{n}");
+    match execute(&db, "CALL my.proc()", &BTreeMap::new()) {
+        Err(brainwire_cypher::ExecError::Statement { code, message }) => {
+            assert_eq!(code, "Neo.ClientError.Procedure.ProcedureNotFound");
+            assert!(message.contains("my.proc"), "{message}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+/// openCypher TCK, Pattern1, List6 and Return2: what can have no answer is refused with the way
+/// to write it, before any row, and the forms next to it still answer.
+#[test]
+fn refusals_that_name_the_fix() {
+    let (_dir, db) = setup();
+    for (q, says) in [
+        (
+            "MATCH (p:Person) RETURN size((p)-[:KNOWS]->())",
+            "COUNT { pattern }",
+        ),
+        (
+            "MATCH (p:Nobody) RETURN size((p)-->())",
+            "COUNT { pattern }",
+        ),
+        (
+            "MATCH (p:Person) SET p.age = head(nodes(head((p)-[:KNOWS]->()))).age",
+            "[pattern | value]",
+        ),
+        (
+            "MATCH (p:Nobody) WHERE p RETURN p",
+            "p is a node, not a condition: write p IS NOT NULL",
+        ),
+        (
+            "MATCH (p:Person) WHERE p.age > 1 AND NOT p RETURN p",
+            "p IS NOT NULL",
+        ),
+        (
+            "MATCH x = (p:Person)-[:KNOWS]->() RETURN size(x)",
+            "size() takes a list, and x is a path",
+        ),
+        (
+            "MATCH (c:Company {entity_id: 'beta'}) DETACH DELETE c RETURN labels(c)",
+            "deleted the node",
+        ),
+        (
+            "MATCH (:Person)-[k:KNOWS]->() DELETE k RETURN k.since",
+            "deleted the relationship",
+        ),
+    ] {
+        let error = execute(&db, q, &BTreeMap::new())
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(says)),
+            "{q}: {error:?}"
+        );
+    }
+    for (q, want) in [
+        (
+            "MATCH (p:Person) WHERE (p)-[r:KNOWS]->(f) RETURN count(p)",
+            3,
+        ),
+        (
+            "MATCH (p:Person) WITH collect(p) AS ps RETURN size([p IN ps WHERE (p)-[:KNOWS]->()])",
+            3,
+        ),
+        (
+            "MATCH (p:Person) RETURN sum(size([(p)-[:KNOWS]->(f) | f]))",
+            3,
+        ),
+        (
+            "MATCH (:Person {entity_id: 'ana'})-[ks:KNOWS*2]->() RETURN size(ks)",
+            2,
+        ),
+        (
+            "MATCH (:Person)-[k:KNOWS]->() DELETE k RETURN count(type(k))",
+            3,
+        ),
+        (
+            "MATCH (c:Company {entity_id: 'beta'}) SET c.name = 'B' RETURN size(labels(c))",
+            1,
+        ),
+        (
+            "CREATE (c:Company {entity_id: 'new'}) RETURN size(labels(c))",
+            1,
+        ),
+    ] {
+        assert_eq!(run(&db, q), vec![vec![v(want)]], "{q}");
+    }
+}
+
+/// openCypher TCK, Remove2: taking away a label a node does not have changes nothing.
+#[test]
+fn removing_a_label_the_node_does_not_have() {
+    let (_dir, db) = setup();
+    assert_eq!(
+        run(&db, "MATCH (c:Company) REMOVE c:Person RETURN count(c)"),
+        vec![vec![v(2)]]
+    );
+    let null = "OPTIONAL MATCH (c:Company {entity_id: 'none'}) REMOVE c:Company RETURN c";
+    assert_eq!(run(&db, null), vec![vec![Out::Value(Value::Null)]]);
+    for q in [
+        "MATCH (c:Company) REMOVE c:Company",
+        "MATCH (c:Company) REMOVE c:Person:Company",
+    ] {
+        assert!(execute(&db, q, &BTreeMap::new()).is_err(), "{q}");
+    }
+}
+
+/// openCypher TCK: Return6 [15], Create1 [19]. Neo4j refuses them too. Merge5 [29] it does not:
+/// loads write a row's missing values as `MERGE ..-[:T {p: null}]->..`, which clears them.
+#[test]
+fn what_opencypher_refuses_is_refused() {
+    let (_dir, db) = setup();
+    let pair = "MATCH (a:Person {entity_id: 'ana'}), (b:Person {entity_id: 'caio'})";
+    for (q, says) in [
+        (
+            "MATCH (p:Person) RETURN count(rand())".to_string(),
+            "rand() cannot be used inside count()",
+        ),
+        (
+            "UNWIND [1] AS x RETURN sum(x + rand())".into(),
+            "rand() cannot be used inside sum()",
+        ),
+        (
+            "MATCH (p:Person) CREATE (p {})-[:WORKS_AT]->(:Company {entity_id: 'x'})".into(),
+            "cannot repeat labels or properties",
+        ),
+    ] {
+        let error = execute(&db, &q, &BTreeMap::new()).unwrap_err().to_string();
+        assert!(error.contains(says), "{q}: {error}");
+    }
+    for q in [
+        "MATCH (p:Person) WITH rand() AS r RETURN count(r)".to_string(),
+        format!("{pair} MERGE (a)-[k:KNOWS]->(b) SET k.since = null"),
+        format!("{pair} MERGE (a)-[:KNOWS {{since: null}}]->(b)"),
+        format!("{pair} CREATE (a)-[:KNOWS {{since: null}}]->(b)"),
+        "CREATE (p:Person {})-[:WORKS_AT]->(:Company {})".into(),
+    ] {
+        run(&db, &q);
+    }
+}

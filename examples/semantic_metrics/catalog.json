@@ -1,17 +1,33 @@
 {
-  "version": 1,
-  "metrics": {
-    "decisions": {
-      "label": "Decision",
-      "aggregation": "count",
-      "dimensions": {"title": "string"},
-      "description": "Number of decisions visible to the caller."
+  "version": 2,
+  "entities": {
+    "customer": {
+      "label": "Customer",
+      "dimensions": {
+        "region": {"property": "region"},
+        "product": {"property": "title", "via": "-[:ORDERED]->(:Product)", "description": "A product the customer ordered"}
+      }
     },
-    "projects": {
-      "label": "Project",
-      "aggregation": "count",
-      "dimensions": {"name": "string"},
-      "description": "Number of projects visible to the caller."
+    "order": {
+      "relationship": "ORDERED", "source": "Customer", "target": "Product",
+      "dimensions": {
+        "region": {"property": "region", "from": "source", "description": "Region of the customer who ordered"},
+        "product": {"property": "title", "from": "target"}
+      }
+    }
+  },
+  "metrics": {
+    "customers": {
+      "entity": "customer", "aggregation": "count",
+      "description": "Customers in the register", "synonyms": ["clients", "accounts"]
+    },
+    "units": {
+      "entity": "order", "aggregation": "sum", "property": "qty",
+      "description": "Units ordered", "synonyms": ["volume"]
+    },
+    "units_per_customer": {
+      "numerator": "units", "denominator": "customers",
+      "description": "Units ordered for each customer in the register"
     }
   }
 }

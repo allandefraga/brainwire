@@ -1,5 +1,5 @@
 //! Bounded authenticated peer RPC. Plain TCP is confined to explicit loopback peers.
-//! Non-loopback peers require CA-verified mutual TLS. No snapshot RPC exists yet.
+//! Non-loopback peers require CA-verified mutual TLS.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
@@ -9,14 +9,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openraft::error::{
-    Fatal, InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, Unreachable,
+    Fatal, InstallSnapshotError, PayloadTooLarge, RPCError, RaftError, ReplicationClosed,
+    StreamingError, Unreachable,
 };
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    SnapshotResponse, VoteRequest, VoteResponse,
 };
-use rustls::pki_types::ServerName;
+use openraft::{LogId, Snapshot, Vote};
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -27,6 +30,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::snapshot::{self, Pull};
 use crate::{BasicNode, Command, Raft, Reply, Storage, TypeConfig};
 
 pub const MAX_BODY_BYTES: usize = 8 << 20;
@@ -80,7 +84,7 @@ pub struct TransportSettings {
     token: String,
     token_digest: [u8; 32],
     peer_verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
-    tls: Option<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>)>,
+    tls: Option<TlsConfigs>,
 }
 impl std::fmt::Debug for TransportSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -93,7 +97,7 @@ impl std::fmt::Debug for TransportSettings {
     }
 }
 
-fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
+pub(crate) fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
     if let Ok(socket) = address.parse::<SocketAddr>() {
         if socket.port() == 0 {
             return Err(TransportError::Configuration("peer port must be nonzero"));
@@ -139,25 +143,28 @@ fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
     Ok((format!("{host}:{port}"), host, loopback))
 }
 
-fn tls_configs(
-    files: &TlsFiles,
-) -> Result<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>), TransportError> {
+pub(crate) type TlsConfigs = (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>);
+
+pub(crate) fn tls_configs(files: &TlsFiles) -> Result<TlsConfigs, TransportError> {
     let load = |path: &Path| {
         std::fs::File::open(path)
             .map(BufReader::new)
             .map_err(|_| TransportError::Configuration("TLS file unavailable"))
     };
-    let certificates = rustls_pemfile::certs(&mut load(&files.cert)?)
+    let certificates = CertificateDer::pem_reader_iter(&mut load(&files.cert)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TransportError::Configuration("invalid certificate PEM"))?;
     if certificates.is_empty() {
         return Err(TransportError::Configuration("empty certificate chain"));
     }
-    let key = rustls_pemfile::private_key(&mut load(&files.key)?)
-        .map_err(|_| TransportError::Configuration("invalid private key PEM"))?
-        .ok_or(TransportError::Configuration("missing private key"))?;
+    let key = PrivateKeyDer::from_pem_reader(&mut load(&files.key)?).map_err(|e| {
+        TransportError::Configuration(match e {
+            pem::Error::NoItemsFound => "missing private key",
+            _ => "invalid private key PEM",
+        })
+    })?;
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut load(&files.ca)?) {
+    for certificate in CertificateDer::pem_reader_iter(&mut load(&files.ca)?) {
         roots
             .add(certificate.map_err(|_| TransportError::Configuration("invalid CA PEM"))?)
             .map_err(|_| TransportError::Configuration("invalid CA certificate"))?;
@@ -187,7 +194,7 @@ fn tls_configs(
     Ok((Arc::new(client), Arc::new(server)))
 }
 
-fn peer_verifier(
+pub(crate) fn peer_verifier(
     files: &TlsFiles,
 ) -> Result<Arc<rustls::client::WebPkiServerVerifier>, TransportError> {
     let mut roots = rustls::RootCertStore::empty();
@@ -195,7 +202,7 @@ fn peer_verifier(
         std::fs::File::open(&files.ca)
             .map_err(|_| TransportError::Configuration("CA file unavailable"))?,
     );
-    for cert in rustls_pemfile::certs(&mut file) {
+    for cert in CertificateDer::pem_reader_iter(&mut file) {
         roots
             .add(cert.map_err(|_| TransportError::Configuration("invalid CA PEM"))?)
             .map_err(|_| TransportError::Configuration("invalid CA certificate"))?;
@@ -206,6 +213,77 @@ fn peer_verifier(
     )
     .build()
     .map_err(|_| TransportError::Configuration("invalid peer trust store"))
+}
+
+/// The shared secret of a token file that only its owner, or a secret group, can read.
+pub(crate) fn read_token(token_file: &Path) -> Result<String, TransportError> {
+    let metadata = std::fs::metadata(token_file)
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    if !metadata.is_file() || metadata.len() > 258 {
+        return Err(TransportError::Configuration(
+            "invalid token file length/type",
+        ));
+    }
+    let file = std::fs::File::open(token_file)
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    if !opened_metadata.is_file() || opened_metadata.len() > 258 {
+        return Err(TransportError::Configuration(
+            "invalid token file length/type",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Check the opened file, including projected-secret symlink targets.
+        if !matches!(
+            opened_metadata.permissions().mode() & 0o7777,
+            0o400 | 0o600 | 0o440 | 0o640
+        ) {
+            return Err(TransportError::Configuration(
+                "peer token file must use mode 0400, 0600, 0440 or 0640",
+            ));
+        }
+    }
+    let mut token = String::new();
+    file.take(259)
+        .read_to_string(&mut token)
+        .map_err(|_| TransportError::Configuration("invalid token file"))?;
+    if token.len() > 258 {
+        return Err(TransportError::Configuration("invalid token file length"));
+    }
+    let token = token.trim_end_matches(['\r', '\n']).to_owned();
+    if !(32..=256).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+/=".contains(&b))
+    {
+        return Err(TransportError::Configuration(
+            "token must contain 32..256 ASCII token characters",
+        ));
+    }
+    Ok(token)
+}
+
+/// The client certificate also names the host this peer is configured with: one signed by the
+/// same authority for another machine is not enough.
+pub(crate) fn verify_name(
+    verifier: &rustls::client::WebPkiServerVerifier,
+    certificates: Option<&[CertificateDer<'_>]>,
+    host: String,
+) -> Result<(), TransportError> {
+    use rustls::client::danger::ServerCertVerifier;
+    let (leaf, chain) = certificates
+        .and_then(|certs| certs.split_first())
+        .ok_or(TransportError::Tls)?;
+    let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
+    let now = rustls::pki_types::UnixTime::now();
+    verifier
+        .verify_server_cert(leaf, chain, &name, &[], now)
+        .map_err(|_| TransportError::Tls)?;
+    Ok(())
 }
 
 impl TransportSettings {
@@ -229,53 +307,7 @@ impl TransportSettings {
                 "exactly three members including this node are required",
             ));
         }
-        let metadata = std::fs::metadata(token_file)
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        if !metadata.is_file() || metadata.len() > 258 {
-            return Err(TransportError::Configuration(
-                "invalid token file length/type",
-            ));
-        }
-        let file = std::fs::File::open(token_file)
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        if !opened_metadata.is_file() || opened_metadata.len() > 258 {
-            return Err(TransportError::Configuration(
-                "invalid token file length/type",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Check the opened file, including projected-secret symlink targets.
-            if !matches!(
-                opened_metadata.permissions().mode() & 0o7777,
-                0o400 | 0o600 | 0o440 | 0o640
-            ) {
-                return Err(TransportError::Configuration(
-                    "peer token file must use mode 0400, 0600, 0440 or 0640",
-                ));
-            }
-        }
-        let mut token = String::new();
-        file.take(259)
-            .read_to_string(&mut token)
-            .map_err(|_| TransportError::Configuration("invalid token file"))?;
-        if token.len() > 258 {
-            return Err(TransportError::Configuration("invalid token file length"));
-        }
-        let token = token.trim_end_matches(['\r', '\n']).to_owned();
-        if !(32..=256).contains(&token.len())
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_+/=".contains(&b))
-        {
-            return Err(TransportError::Configuration(
-                "token must contain 32..256 ASCII token characters",
-            ));
-        }
+        let token = read_token(token_file)?;
         let mut normalized = BTreeMap::new();
         let mut addresses = BTreeSet::new();
         for (id, node) in peers {
@@ -303,6 +335,10 @@ impl TransportSettings {
     }
     pub fn node_id(&self) -> u64 {
         self.node_id
+    }
+    /// A secret the replicas share, for `purpose` only: it does not give the token away.
+    pub fn shared_secret(&self, purpose: &str) -> [u8; 32] {
+        Sha256::digest([purpose.as_bytes(), &[0], self.token.as_bytes()].concat()).into()
     }
     pub fn cluster_id(&self) -> &str {
         &self.cluster_id
@@ -339,10 +375,29 @@ impl TransportSettings {
 pub enum RpcRequest {
     AppendEntries(AppendEntriesRequest<TypeConfig>),
     Vote(VoteRequest<u64>),
-    Initialize { members: BTreeMap<u64, BasicNode> },
-    Propose { command: Command },
+    Initialize {
+        members: BTreeMap<u64, BasicNode>,
+    },
+    Propose {
+        command: Command,
+    },
     Status,
-    Lookup { request_id: String },
+    Lookup {
+        request_id: String,
+    },
+    /// The leader has removed log entries this voter needs: it fetches a snapshot that holds
+    /// everything up to `upto`. Asked again until it is done.
+    InstallSnapshot {
+        vote: Vote<u64>,
+        upto: LogId<u64>,
+    },
+    /// The state of the peer, as files behind the answer. `replace`: for a voter that lost its
+    /// disk, so only from a leader that the other voter confirms.
+    Snapshot {
+        replace: bool,
+    },
+    /// The leader stops: this voter is up to date and should lead next.
+    TakeOver,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterStatus {
@@ -361,6 +416,9 @@ pub struct ClusterStatus {
     pub running: bool,
     #[serde(default)]
     pub running_issue: Option<String>,
+    /// The last log entry that was removed; a voter behind it needs a snapshot.
+    #[serde(default)]
+    pub purged_index: Option<u64>,
 }
 
 fn running_issue(state: &Result<(), Fatal<u64>>) -> Option<&'static str> {
@@ -379,6 +437,10 @@ pub enum RpcResponse {
     Status(ClusterStatus),
     Lookup(Option<Reply>),
     Rejected { code: String, leader: Option<u64> },
+    Installing,
+    Installed { vote: Vote<u64> },
+    SnapshotFollows,
+    Accepted,
 }
 
 #[derive(Serialize)]
@@ -446,9 +508,9 @@ fn encode<T: Serialize>(
     }
     Ok(writer.bytes)
 }
-trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
-type Stream = Box<dyn PeerStream>;
+pub(crate) type Stream = Box<dyn PeerStream>;
 async fn read_frame(stream: &mut Stream) -> Result<Vec<u8>, TransportError> {
     let count = stream
         .read_u32()
@@ -489,7 +551,10 @@ async fn next_frame(
     .await
     .map_err(|_| TransportError::Timeout)?
 }
-async fn read_body(stream: &mut Stream, count: usize) -> Result<Vec<u8>, TransportError> {
+pub(crate) async fn read_body(
+    stream: &mut Stream,
+    count: usize,
+) -> Result<Vec<u8>, TransportError> {
     Ok(read_body_accounted(stream, count, None).await?.bytes)
 }
 async fn read_body_accounted(
@@ -562,13 +627,19 @@ async fn outgoing(settings: &TransportSettings, target: u64) -> Result<Stream, T
         .peers
         .get(&target)
         .ok_or(TransportError::Authentication)?;
-    let (_, host, loopback) = endpoint(&peer.addr)?;
-    let addresses = tokio::net::lookup_host(&peer.addr)
+    connect(&peer.addr, settings.tls.as_ref()).await
+}
+pub(crate) async fn connect(
+    address: &str,
+    tls: Option<&TlsConfigs>,
+) -> Result<Stream, TransportError> {
+    let (_, host, loopback) = endpoint(address)?;
+    let addresses = tokio::net::lookup_host(address)
         .await
         .map_err(|_| TransportError::Unreachable)?
         .collect::<Vec<_>>();
     if addresses.is_empty()
-        || (settings.tls.is_none()
+        || (tls.is_none()
             && (!loopback || addresses.iter().any(|address| !address.ip().is_loopback())))
     {
         return Err(TransportError::Authentication);
@@ -584,7 +655,7 @@ async fn outgoing(settings: &TransportSettings, target: u64) -> Result<Stream, T
     stream
         .set_nodelay(true)
         .map_err(|_| TransportError::Unreachable)?;
-    if let Some((client, _)) = &settings.tls {
+    if let Some((client, _)) = tls {
         let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
         let tls = TlsConnector::from(client.clone())
             .connect(name, stream)
@@ -675,6 +746,22 @@ async fn request_with_timeout(
         TransportError::Timeout
     })?
 }
+/// Asks `target` for its state; the files follow on the stream.
+pub(crate) async fn request_copy(
+    settings: &TransportSettings,
+    target: u64,
+    replace: bool,
+) -> Result<(RpcResponse, Stream), TransportError> {
+    let body = encode(settings, target, &RpcRequest::Snapshot { replace })?;
+    // The peer may first wait one deadline for the lost voter and one for the other voter.
+    tokio::time::timeout(RPC_DEADLINE * 4, async {
+        let mut stream = outgoing(settings, target).await?;
+        let response = exchange(settings, target, &mut stream, &body).await?;
+        Ok((response, stream))
+    })
+    .await
+    .map_err(|_| TransportError::Timeout)?
+}
 pub async fn request(
     settings: &TransportSettings,
     target: u64,
@@ -761,6 +848,39 @@ impl RaftNetwork<TypeConfig> for PeerClient {
             Err(error) => Err(Unreachable::new(&error).into()),
         }
     }
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote<u64>,
+        snapshot: Snapshot<TypeConfig>,
+        cancel: impl std::future::Future<Output = ReplicationClosed> + Send + 'static,
+        _: RPCOption,
+    ) -> Result<SnapshotResponse<u64>, StreamingError<TypeConfig, Fatal<u64>>> {
+        let failed = |error| StreamingError::Unreachable(Unreachable::new(&error));
+        if !self.address_matches {
+            return Err(failed(TransportError::Authentication));
+        }
+        let upto = snapshot.meta.last_log_id;
+        let upto = upto.ok_or_else(|| failed(TransportError::Protocol))?;
+        let ask = async {
+            let rpc = RpcRequest::InstallSnapshot { vote, upto };
+            loop {
+                let (settings, pool) = (&self.settings, Some(&self.pool));
+                match request_with_timeout(settings, self.target, &rpc, RPC_DEADLINE, pool).await {
+                    Ok(RpcResponse::Installed { vote }) => return Ok(SnapshotResponse { vote }),
+                    Ok(RpcResponse::Installing) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(_) => return Err(failed(TransportError::Protocol)),
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+        };
+        tokio::select! {
+            done = ask => done,
+            closed = cancel => Err(StreamingError::Closed(closed)),
+        }
+    }
+    /// Only called by the default `full_snapshot`.
     async fn install_snapshot(
         &mut self,
         _: InstallSnapshotRequest<TypeConfig>,
@@ -770,26 +890,31 @@ impl RaftNetwork<TypeConfig> for PeerClient {
         RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
     > {
         Err(Unreachable::new(&TransportError::Configuration(
-            "snapshot transport is not implemented",
+            "snapshots are fetched whole",
         ))
         .into())
     }
 }
 
-fn rejected(code: &str, leader: Option<u64>) -> RpcResponse {
+/// Starts the code of a rejection that says why the leader did not take a command.
+pub const REFUSED: &str = "refused_command: ";
+
+pub(crate) fn rejected(code: &str, leader: Option<u64>) -> RpcResponse {
     RpcResponse::Rejected {
         code: code.into(),
         leader,
     }
 }
 async fn dispatch(
-    settings: &TransportSettings,
+    settings: &Arc<TransportSettings>,
     raft: &Raft,
     storage: &Storage,
+    pull: &Pull,
     sender: u64,
     rpc: RpcRequest,
 ) -> RpcResponse {
     if match &rpc {
+        RpcRequest::InstallSnapshot { vote, .. } => vote.leader_id.voted_for() != Some(sender),
         RpcRequest::AppendEntries(rpc) => rpc.vote.leader_id.voted_for() != Some(sender),
         RpcRequest::Vote(rpc) => rpc.vote.leader_id.voted_for() != Some(sender),
         _ => false,
@@ -847,6 +972,19 @@ async fn dispatch(
             if command.validate().is_err() {
                 return rejected("invalid_command", None);
             }
+            if let Err(error) = raft.ensure_linearizable().await {
+                let leader = error.forward_to_leader().and_then(|to| to.leader_id);
+                return rejected("proposal_failed", leader);
+            }
+            let (store, asked) = (storage.clone(), command.clone());
+            match tokio::task::spawn_blocking(move || store.accepts(&asked)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => {
+                    eprintln!("cluster: refused a command: {reason}");
+                    return rejected(&format!("{REFUSED}{reason}"), None);
+                }
+                Err(_) => return rejected("storage_unavailable", None),
+            }
             match raft.client_write(command).await {
                 Ok(response) => RpcResponse::Proposed {
                     reply: response.data,
@@ -868,11 +1006,12 @@ async fn dispatch(
                     store.log_bytes().map_err(|_| ())?,
                     store.committed().map_err(|_| ())?,
                     store.max_log_bytes(),
+                    metrics.purged.map(|id| id.index),
                 ))
             })
             .await
             {
-                Ok(Ok((log_bytes, committed, max_log_bytes))) => {
+                Ok(Ok((log_bytes, committed, max_log_bytes, purged_index))) => {
                     let running_issue = running_issue(&metrics.running_state).map(str::to_owned);
                     RpcResponse::Status(ClusterStatus {
                         cluster_id: settings.cluster_id.clone(),
@@ -889,6 +1028,7 @@ async fn dispatch(
                         log_remaining_bytes: max_log_bytes.saturating_sub(log_bytes),
                         running: running_issue.is_none(),
                         running_issue,
+                        purged_index,
                     })
                 }
                 _ => rejected("storage_unavailable", None),
@@ -921,10 +1061,37 @@ async fn dispatch(
                 _ => rejected("storage_unavailable", None),
             }
         }
+        RpcRequest::InstallSnapshot { vote, upto } => {
+            pull.advance(settings, raft, storage, (sender, vote, upto))
+                .await
+        }
+        RpcRequest::TakeOver => snapshot::take_over(raft, sender),
+        // Answered by `serve`, which owns the stream.
+        RpcRequest::Snapshot { .. } => rejected("invalid_command", None),
     }
 }
 
-async fn accept_peer(listener: &TcpListener) -> Result<Option<TcpStream>, TransportError> {
+pub(crate) type Certificates = Option<Vec<CertificateDer<'static>>>;
+
+/// The stream after its TLS handshake, if TLS is on, and what the client proved with it.
+pub(crate) async fn accept_tls(
+    stream: TcpStream,
+    tls: Option<&TlsConfigs>,
+) -> Result<(Stream, Certificates), TransportError> {
+    let Some((_, server)) = tls else {
+        return Ok((Box::new(stream), None));
+    };
+    let tls = TlsAcceptor::from(server.clone())
+        .accept(stream)
+        .await
+        .map_err(|_| TransportError::Tls)?;
+    let certificates = tls.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+    Ok((Box::new(tls), certificates))
+}
+
+pub(crate) async fn accept_peer(
+    listener: &TcpListener,
+) -> Result<Option<TcpStream>, TransportError> {
     let (stream, _) = listener
         .accept()
         .await
@@ -955,6 +1122,7 @@ pub async fn serve(
     }
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let incoming_bytes = Arc::new(Semaphore::new(MAX_INCOMING_BODY_BYTES));
+    let pull = Pull::default();
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -963,33 +1131,42 @@ pub async fn serve(
                 let Ok(permit) = permits.clone().try_acquire_owned() else { drop(stream); continue; };
                 let settings = settings.clone(); let raft = raft.clone(); let storage = storage.clone();
                 let incoming_bytes = incoming_bytes.clone();
+                let pull = pull.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let _: Result<(), TransportError> = async {
-                        let (mut stream, certificates): (Stream, _) = tokio::time::timeout(RPC_DEADLINE, async { if let Some((_, server)) = &settings.tls { let tls = TlsAcceptor::from(server.clone()).accept(stream).await.map_err(|_| TransportError::Tls)?; let certificates = tls.get_ref().1.peer_certificates().map(|c| c.to_vec()); Ok::<_, TransportError>((Box::new(tls) as Stream, certificates)) } else { Ok((Box::new(stream) as Stream, None)) } }).await.map_err(|_| TransportError::Timeout)??;
+                        let (mut stream, certificates) = tokio::time::timeout(RPC_DEADLINE, accept_tls(stream, settings.tls.as_ref())).await.map_err(|_| TransportError::Timeout)??;
                         // The first request must arrive within the RPC deadline; once a
                         // peer has authenticated, the connection stays open for reuse.
                         let (mut wait, mut sender) = (RPC_DEADLINE, None);
                         loop {
                             let body = match sender { None => tokio::time::timeout(wait, incoming_frame(&mut stream, &incoming_bytes)).await.map_err(|_| TransportError::Timeout)??, Some(_) => next_frame(&mut stream, wait, &incoming_bytes).await? };
-                            tokio::time::timeout(RPC_DEADLINE, async {
+                            let copy = tokio::time::timeout(RPC_DEADLINE, async {
                                 let envelope: Envelope<'_> = serde_json::from_slice(&body.bytes).map_err(|_| TransportError::Protocol)?;
                                 settings.authenticate(&envelope, sender)?;
                                 if let Some(verifier) = &settings.peer_verifier {
-                                    use rustls::client::danger::ServerCertVerifier;
-                                    let certs = certificates.as_ref().ok_or(TransportError::Tls)?;
-                                    let (leaf, chain) = certs.split_first().ok_or(TransportError::Tls)?;
                                     let (_, host, _) = endpoint(&settings.peers[&envelope.sender].addr)?;
-                                    let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
-                                    verifier.verify_server_cert(leaf, chain, &name, &[], rustls::pki_types::UnixTime::now()).map_err(|_| TransportError::Tls)?;
+                                    verify_name(verifier, certificates.as_deref(), host)?;
                                 }
                                 // Pin the authenticated sender for this connection.
                                 sender = Some(envelope.sender);
                                 let rpc: RpcRequest = serde_json::from_str(envelope.payload.get()).map_err(|_| TransportError::Protocol)?;
-                                let response = dispatch(&settings, &raft, &storage, envelope.sender, rpc).await;
+                                if let RpcRequest::Snapshot { replace } = rpc { return Ok(Some((envelope.sender, replace))); }
+                                let response = dispatch(&settings, &raft, &storage, &pull, envelope.sender, rpc).await;
                                 let encoded = encode(&settings, envelope.sender, &response)?;
-                                write_frame(&mut stream, &encoded).await
+                                write_frame(&mut stream, &encoded).await?;
+                                Ok(None)
                             }).await.map_err(|_| TransportError::Timeout)??;
+                            if let Some((sender, replace)) = copy {
+                                drop(body);
+                                let refused = snapshot::refuse(&settings, &raft, sender, replace).await;
+                                let response = refused.unwrap_or(RpcResponse::SnapshotFollows);
+                                write_frame(&mut stream, &encode(&settings, sender, &response)?).await?;
+                                if matches!(response, RpcResponse::SnapshotFollows) {
+                                    snapshot::give(stream, &storage).await;
+                                    return Ok(());
+                                }
+                            }
                             wait = SERVER_IDLE;
                         }
                     }.await;

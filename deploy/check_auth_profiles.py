@@ -72,6 +72,29 @@ def check():
         assert "BRAINWIRE_SERVER_AUTH_FILE" not in base["services"]["brainwire"]["environment"]
         assert "secrets" not in base["services"]["brainwire"]
 
+        # Three voters and a standby pair: every setting is a variable, no configuration file.
+        env["BRAINWIRE_PEER_FILES"] = temporary
+        for profile, names in (("quorum", ("voter1", "voter2", "voter3")), ("standby", ("server1", "server2"))):
+            args = compose + ["-f", f"deploy/compose.{profile}.yaml", "config", "--format", "json"]
+            tuned = {**env, "BRAINWIRE_QUORUM_HEARTBEAT_MS": "200", "BRAINWIRE_STANDBY_RETENTION_SECS": "60"}
+            services = json.loads(run(args, env))["services"], json.loads(run(args, tuned))["services"]
+            assert set(services[0]) == set(names)
+            own = []
+            for name in names:
+                service, changed = services[0][name], services[1][name]["environment"]
+                settings = service["environment"]
+                assert settings["BRAINWIRE_AVAILABILITY_MODE"] == profile
+                optional = "BRAINWIRE_QUORUM_HEARTBEAT_MS" if profile == "quorum" else "BRAINWIRE_STANDBY_RETENTION_SECS"
+                assert settings[optional] is None and changed[optional] is not None
+                assert service.get("command") is None and service["ports"][0]["host_ip"] == "127.0.0.1"
+                assert service["volumes"][1]["source"] == f"{temporary}/{name}"
+                own.append(settings["BRAINWIRE_QUORUM_NODE_ID" if profile == "quorum" else "BRAINWIRE_STANDBY_ROLE"])
+            assert own == (["1", "2", "3"] if profile == "quorum" else ["primary", "standby"])
+            without = {key: value for key, value in env.items() if key != "BRAINWIRE_PEER_FILES"}
+            rejected = subprocess.run(args, cwd=ROOT, env=without, capture_output=True, text=True, timeout=30)
+            assert rejected.returncode != 0 and "BRAINWIRE_PEER_FILES" in rejected.stderr
+            checked.append(f"Compose {profile}: {len(names)} servers from variables alone, optional settings passed on when set")
+
     # Check kustomize's normalized emitted stanzas without introducing a YAML parser.
     kubernetes = " ".join(run(["kubectl", "kustomize", "deploy/kubernetes-auth"], env).split())
     for stanza in (
@@ -84,7 +107,7 @@ def check():
         "persistentVolumeClaimRetentionPolicy: whenDeleted: Retain whenScaled: Retain",
     ):
         assert stanza in kubernetes, stanza
-    for probe, mode in (("startupProbe", "ready"), ("readinessProbe", "ready"), ("livenessProbe", "live")):
+    for probe, mode in (("startupProbe", "ready"), ("readinessProbe", "ready"), ("livenessProbe", "handshake")):
         assert f"{probe}: exec: command: - brainwire - probe - --mode - {mode}" in kubernetes
     base = run(["kubectl", "kustomize", "deploy/kubernetes"], env)
     assert "BRAINWIRE_SERVER_AUTH_FILE" not in base and "BRAINWIRE_BOLT_AUTH_FILE" not in base
@@ -155,7 +178,32 @@ def check():
     assert "accessModes: - ReadWriteOnce " not in single_writer
     assert "imagePullSecrets" not in single_writer
     assert "accessModes: - ReadWriteOnce " in public_release
-    checked.extend(["Kubernetes required read-only Secret projection, fsGroup, probes and retained single replica",
+    quorum = " ".join(run(["kubectl", "kustomize", "deploy/kubernetes-quorum"], env).split())
+    config_map = re.search(r"kind: ConfigMap metadata: name: (brainwire-quorum-\w+)", quorum).group(1)
+    image = f"image: ghcr.io/allandefraga/brainwire:v{version}"
+    for stanza, times in (
+        ("replicas: 3", 1), ("podManagementPolicy: Parallel", 1), ("clusterIP: None", 1),
+        ("publishNotReadyAddresses: true", 1), ("- name: peers port: 19000 targetPort: peers", 1),
+        ("podAntiAffinity: requiredDuringSchedulingIgnoredDuringExecution: - labelSelector: matchLabels: "
+         "app: brainwire topologyKey: kubernetes.io/hostname", 1),
+        ("kind: PodDisruptionBudget metadata: name: brainwire spec: minAvailable: 2 selector: matchLabels: app: brainwire", 1),
+        # The voter and the step that waits for an operator to provision it.
+        (image, 2), (f"envFrom: - configMapRef: name: {config_map}", 2),
+        ("name: BRAINWIRE_QUORUM_NODE_ID valueFrom: fieldRef: fieldPath: metadata.name", 2),
+        (f"name: BRAINWIRE_SERVER_AUTH_FILE value: {POLICY}", 2),
+        ("mountPath: /run/peers name: peers readOnly: true", 2), ("readOnlyRootFilesystem: true", 2),
+        ("name: peers secret: defaultMode: 288 optional: false secretName: brainwire-peers", 1),
+        ("persistentVolumeClaimRetentionPolicy: whenDeleted: Retain whenScaled: Retain", 1),
+    ):
+        assert quorum.count(stanza) == times, stanza
+    for probe in ("startupProbe", "readinessProbe"):
+        assert f"{probe}: exec: command: - brainwire - cluster - probe - --kind - liveness" in quorum
+    assert "livenessProbe: exec: command: - brainwire - probe - --mode - handshake" in quorum
+    peers = re.search(r"BRAINWIRE_QUORUM_PEERS: (\S+)", quorum).group(1).split(",")
+    assert peers == [f"{n + 1}=brainwire-{n}.brainwire:19000/brainwire-{n}.brainwire:7687" for n in range(3)]
+    assert "imagePullSecrets" not in quorum and "kind: Secret" not in quorum
+    checked.extend(["Three voters: node ID from the pod name, one per machine, two always up, peer Secret, no automatic provisioning",
+                    "Kubernetes required read-only Secret projection, fsGroup, probes and retained single replica",
                     "Development Compose and Kubernetes base profiles remain without auth mounts",
                     "Versioned private/public Kubernetes overlays combine auth with appropriate GHCR pull behavior",
                     "Optional disruption budget protects the single authenticated persistent instance from voluntary eviction",

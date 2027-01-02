@@ -34,6 +34,8 @@ store. Every live-source/deployment step needs an explicit selected environment.
    memtables 16 MiB and authenticated network IO 300 seconds. These are independent
    accounting limits, not a 144 MiB process RSS ceiling. Container memory and disk
    capacity require their own selected resource envelope.
+7. Turn on the [audit log](audit-log.md) with `audit.file`, on another disk than the
+   data, and alert on `brainwire_audit_lines_lost_total`. It is off by default.
 
 ## Governed readers
 
@@ -75,12 +77,13 @@ scalar result with a full-property read or a cold multi-hop traversal.
 
 ## Stop, recover and restore rehearsal
 
-1. Stop ingestion and record its last acknowledged receipt. The server currently
-   drains on SIGTERM for `server.shutdown_grace_ms` but does not cancel running
-   engine work.
+1. Stop ingestion and record its last acknowledged receipt. On SIGTERM the
+   server drains for `server.shutdown_grace_ms`, then cancels running queries,
+   rolls back open transactions and tells their clients. See
+   [termination](termination-recovery.md).
 2. Stop the owned server and wait for its process to exit before issuing offline
-   commands. Exit code 0 means every session drained; 1 means the grace elapsed
-   and open work was abandoned. SIGKILL is a separate forced-failure test. Current
+   commands. Exit code 0 means every session ended and its client was told; 1 means
+   that one did not end in time. SIGKILL is a separate forced-failure test. Current
    synthetic qualification proves a commit during the drain survives, acknowledged
    indexed writes are retained and abandoned transactions are discarded on
    restart; it does not locate an exact COMMIT phase.

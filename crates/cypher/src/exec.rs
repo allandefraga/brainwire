@@ -7,13 +7,21 @@
 //! Writes, grouped aggregates and CALL remain eager. A read returning graph entities
 //! can keep them as handles and materialize them per page (`QueryTransaction::fetch`).
 //! Conservative guards and an optional shared pool are not process RSS caps.
+// A list keeps its size and its hash, which say nothing of what it equals.
+#![allow(clippy::mutable_key_type)]
+
 mod budget;
+mod ends;
 mod eval;
+mod fair;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
-pub use eval::float_text;
+pub use eval::{float_text, round_number};
 mod graph;
 pub mod hybrid;
+mod meet;
+mod onward;
+mod order;
 mod parallel;
 mod pattern;
 mod plan;
@@ -27,7 +35,13 @@ pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
 
-use crate::{ast::*, parse, ParseError};
+#[cfg(test)]
+use crate::parse;
+use crate::{
+    ast::*,
+    parser::{parse_within, weigh},
+    ParseError,
+};
 use brainwire_core::{
     acl::ReadVisibility,
     ids::{NodeId, TypeId},
@@ -37,9 +51,10 @@ use brainwire_core::{
 use brainwire_store::{
     db::{Database, StoreError},
     graph::GraphError,
-    txn::{Cf, Txn, TxnError},
+    txn::{Cf, Changes, Txn, TxnError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const ASSERT_NODE_STATE: &str = "db.assertNodeState";
 
@@ -137,6 +152,10 @@ pub enum ExecError {
     Unsupported(String),
     #[error("semantic error: {0}")]
     Semantic(String),
+    /// A mistake in the query's text or values that has its own Bolt code, as in Neo4j. The
+    /// message names types and variables, never a stored value.
+    #[error("{message}")]
+    Statement { code: &'static str, message: String },
     #[error("missing parameter: {0}")]
     ParameterMissing(String),
     #[error("constraint violation: {0}")]
@@ -177,6 +196,53 @@ pub enum ExecError {
     #[error("{message}")]
     External { code: &'static str, message: String },
 }
+
+impl From<brainwire_core::threads::Refused> for ExecError {
+    fn from(refused: brainwire_core::threads::Refused) -> Self {
+        Self::External {
+            code: brainwire_core::threads::NO_THREADS,
+            message: refused.to_string(),
+        }
+    }
+}
+
+/// The Bolt codes of [`ExecError::Statement`].
+pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
+pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";
+pub(crate) const SEMANTIC: &str = "Neo.ClientError.Statement.SemanticError";
+pub(crate) const ARGUMENT: &str = "Neo.ClientError.Statement.ArgumentError";
+pub(crate) const ARITHMETIC: &str = "Neo.ClientError.Statement.ArithmeticError";
+
+impl ExecError {
+    pub(crate) fn statement(code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self::Statement { code, message }
+    }
+
+    fn unknown_procedure(name: &str) -> Self {
+        Self::statement(
+            "Neo.ClientError.Procedure.ProcedureNotFound",
+            format!("unknown procedure {name}: CALL dbms.procedures() lists them"),
+        )
+    }
+
+    /// A refusal of a procedure, which reads the database before the first row: an index that
+    /// does not exist or a checkpoint name that is taken is not a mistake in the text.
+    fn at_procedure(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SEMANTIC, message),
+            e => e,
+        }
+    }
+
+    /// A mistake found while planning: the text of the query is wrong, whatever its rows.
+    fn at_compile_time(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SYNTAX, message),
+            e => e,
+        }
+    }
+}
 impl From<brainwire_store::replicated_apply::ApplyError> for ExecError {
     fn from(error: brainwire_store::replicated_apply::ApplyError) -> Self {
         match error {
@@ -190,17 +256,21 @@ impl From<GraphError> for ExecError {
     fn from(e: GraphError) -> Self {
         match e {
             GraphError::Txn(TxnError::Conflict) => Self::Conflict,
-            GraphError::UnknownLabel(s)
-            | GraphError::UnknownEdgeType(s)
-            | GraphError::Catalog(s) => Self::Semantic(s),
+            GraphError::Catalog(s) => Self::Semantic(s),
             e @ GraphError::PropertyType { .. } => Self::ConstraintViolation(e.to_string()),
             // Caller mistakes, not storage failures: surface as client errors.
-            e @ (GraphError::BadSignature(_)
+            e @ (GraphError::UnknownLabel(_)
+            | GraphError::UnknownEdgeType(_)
+            | GraphError::BadSignature(_)
             | GraphError::ReservedProperty(_)
+            | GraphError::UnstorableProperty(..)
             | GraphError::Acl(_)
-            | GraphError::NodeNotFound(_)
             | GraphError::Id(brainwire_core::ids::IdError::BadElementId)) => {
                 Self::Semantic(e.to_string())
+            }
+            // Read after the same query deleted it.
+            e @ GraphError::NodeNotFound(_) => {
+                Self::statement("Neo.ClientError.Statement.EntityNotFound", e.to_string())
             }
             e => Self::Graph(e),
         }
@@ -221,7 +291,7 @@ type Binding = val::Val;
 /// One result row of a procedure: a value for each `YIELD` item, in order.
 type Bindings = Vec<Binding>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Relationship {
+pub(crate) struct Relationship {
     source: NodeId,
     edge_type: brainwire_core::ids::EdgeTypeId,
     target: NodeId,
@@ -233,28 +303,30 @@ impl Relationship {
     }
     /// A stable nonnegative integer id (FNV-1a over the identity).
     fn legacy_id(&self) -> i64 {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in self
-            .source
-            .0
-            .to_be_bytes()
-            .into_iter()
-            .chain(self.edge_type.0.to_be_bytes())
-            .chain(self.target.0.to_be_bytes())
-            .chain(self.id.0.to_be_bytes())
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        (hash >> 1) as i64
+        let ty = self.edge_type.0.to_be_bytes();
+        fnv(self.source.0, &ty, self.target.0, self.id.0)
     }
+}
+fn fnv(source: u64, ty: &[u8], target: u64, id: u64) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source
+        .to_be_bytes()
+        .iter()
+        .chain(ty)
+        .chain(&target.to_be_bytes())
+        .chain(&id.to_be_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash >> 1) as i64
 }
 struct Context<'a, 'db> {
     txn: &'a Txn<'db>,
     catalog: &'a Catalog,
     params: &'a BTreeMap<String, Value>,
     budget: &'a Budget<'a>,
-    visibility: Option<&'a ReadVisibility>,
+    visibility: Option<&'a Arc<ReadVisibility>>,
     checkpoint_dir: Option<&'a std::path::Path>,
     vars: &'a plan::Vars,
     /// The node a scan is positioned on, with its stored bytes.
@@ -287,12 +359,22 @@ struct NodeCache(
     std::sync::Arc<graph::Verdicts>,
     /// The last relationship row read, encoded and at most `graph::KEPT_ROW_BYTES`: the
     /// properties of one relationship decode it instead of reading it again each.
-    std::cell::RefCell<(Option<Relationship>, Vec<u8>)>,
+    std::cell::RefCell<graph::KeptEdge>,
     /// The owner an edge scan is positioned on, and whether a property of an owner was read
     /// by a point read: the scan then brings the owners' rows along (into the first field).
     std::cell::Cell<(Option<NodeId>, bool)>,
     /// The projection the last whole-graph `algo.*` call loaded.
     procedures::KeptNet,
+    /// The relationships of the nodes that keep being asked for theirs with a known end.
+    ends::Ends,
+    /// What the walks of a `MATCH` with both ends known came to, for the rows that share one.
+    meet::Meetings,
+    /// What a `MATCH` goes on to from the nodes that many rows come to.
+    onward::Onwards,
+    /// The room taken for relationship rows read together.
+    run::EdgeRows,
+    /// The value to beat in the first ORDER BY column, while a page is full.
+    std::cell::RefCell<Option<(std::sync::Arc<plan::Page>, val::Val)>>,
 );
 
 impl NodeCache {
@@ -304,6 +386,11 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -404,14 +491,16 @@ impl QueryAccess {
                 Clause::Call { name, .. } => match name.as_str() {
                     "db.schema" | "db.indexes" | "db.showIndexes" | "db.commitState"
                     | "db.counts" | "graph.project" | "graph.degree" | "graph.reachable"
-                    | "graph.shortestPath" | "graph.pagerank" | "graph.wcc" | "graph.scc"
-                    | "knowledge.rank" => {}
+                    | "graph.shortestPath" | "graph.distances" | "graph.pagerank" | "graph.wcc"
+                    | "graph.scc" | "knowledge.rank" => {}
                     "db.index.fulltext.queryNodes" | "db.index.fulltext.listAvailableAnalyzers" => {
                     }
                     // Refused with a hint by `procedures::fields`.
                     "db.index.fulltext.createNodeIndex"
                     | "db.index.fulltext.createRelationshipIndex"
-                    | "db.index.fulltext.queryRelationships" => {}
+                    | "db.index.fulltext.queryRelationships"
+                    | "db.index.vector.createNodeIndex"
+                    | "db.index.vector.queryRelationships" => {}
                     "db.setNodeAcl" | "db.setNodeAcls" => {
                         if !self.write || !self.instance_admin {
                             return Err(ExecError::Forbidden(
@@ -426,6 +515,7 @@ impl QueryAccess {
                     }
                     "db.createIndex"
                     | "db.createFulltextIndex"
+                    | "db.createVectorIndex"
                     | "db.dropIndex"
                     | "db.createLabel"
                     | "db.createRelationshipType"
@@ -449,7 +539,9 @@ impl QueryAccess {
                             ));
                         }
                     }
-                    _ => return Err(ExecError::Forbidden("procedure is not authorized")),
+                    _ => {
+                        return Err(ExecError::unknown_procedure(name));
+                    }
                 },
                 Clause::Match { .. }
                 | Clause::Unwind { .. }
@@ -490,8 +582,9 @@ pub struct QueryTransaction<'db> {
     limits: ExecutionLimits,
     transaction_deadline: Option<std::time::Instant>,
     reservation: Option<budget::Reservation>,
-    visibility: Option<ReadVisibility>,
+    visibility: Option<Arc<ReadVisibility>>,
     ran: bool,
+    outlasts: bool,
     replicated_mode: bool,
     identified_write: bool,
     checkpoint_dir: Option<std::path::PathBuf>,
@@ -501,10 +594,13 @@ pub struct QueryTransaction<'db> {
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Opened for reading only.
     read_only: bool,
+    /// The transaction of one query sent without BEGIN: it may commit in batches.
+    autocommit: bool,
+    /// A first statement that writes waits for others that write the same nodes.
+    takes_turns: bool,
     /// No RUN executed yet.
     fresh: bool,
-    /// Names the text of the current RUN among the heavy ones.
-    text: u64,
+    kind: &'static str,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -525,10 +621,10 @@ impl<'db> QueryTransaction<'db> {
                 "query allocation limit must be positive".into(),
             ));
         }
-        let mut txn = db.begin();
+        let txn = db.begin();
         // A plain read: read-only transactions must not join the committer's
         // writer set. Writers add the catalog dependency before commit.
-        let catalog = load_catalog(&mut txn)?;
+        let catalog = load_catalog(&txn)?;
         Ok(Self {
             txn: Some(txn),
             catalog,
@@ -544,14 +640,17 @@ impl<'db> QueryTransaction<'db> {
             ))),
             visibility: None,
             ran: false,
+            outlasts: false,
             replicated_mode: false,
             identified_write: false,
             checkpoint_dir: None,
             attachments: None,
             cancellation: None,
             read_only: false,
+            autocommit: false,
+            takes_turns: false,
             fresh: true,
-            text: 0,
+            kind: "r",
         })
     }
 
@@ -642,16 +741,33 @@ impl<'db> QueryTransaction<'db> {
         policy
             .validate()
             .map_err(|error| ExecError::Semantic(error.to_string()))?;
-        self.visibility = Some(policy);
+        self.visibility = Some(Arc::new(policy));
         Ok(self)
     }
 
-    /// `gone` turns true when the client that would read the results has left: a query of this
-    /// transaction that waits for memory then stops waiting.
+    /// `gone` turns true when the client that would read the results has left or sent RESET: a
+    /// RUN of this transaction then ends, waiting or working. A commit that began writing does not.
     pub fn watch_client(&self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         if let Some(reservation) = &self.reservation {
             reservation.watch_client(gone);
         }
+    }
+
+    /// This is the implicit transaction of a single query, so `CALL { } IN TRANSACTIONS` may
+    /// commit parts of it.
+    pub fn autocommit(mut self) -> Self {
+        self.autocommit = true;
+        self
+    }
+
+    /// Writers of the same nodes take turns. If the first statement of this transaction meets
+    /// one that did not finish, or that committed since this began, it waits (at most
+    /// [`brainwire_store::txn::TURN`]) and runs again on a fresh snapshot before it is answered.
+    /// Whoever begins this way reads the graph as of its first statement, not of its beginning,
+    /// and should end soon after it: others wait.
+    pub fn taking_turns(mut self) -> Self {
+        self.takes_turns = true;
+        self
     }
 
     /// This transaction only reads. Any RUN of it that must give its memory to others starts
@@ -659,6 +775,25 @@ impl<'db> QueryTransaction<'db> {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+
+    /// True if the last query may have left what no rollback undoes, however it ended: the
+    /// batches `CALL { } IN TRANSACTIONS` committed, or a checkpoint.
+    pub fn outlasts_rollback(&self) -> bool {
+        self.outlasts
+    }
+
+    /// True if this transaction has nothing to commit or to undo, nor will be refused for what
+    /// another one wrote.
+    pub fn only_reads(&self) -> bool {
+        !self.wrote && !self.has_guards && !self.outlasts
+    }
+
+    /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
+    /// and returns rows, `s` changes the schema), and what it wrote.
+    pub fn take_summary(&mut self) -> (&'static str, Changes) {
+        let changes = self.txn.as_mut().map(Txn::take_changes);
+        (self.kind, changes.unwrap_or_default())
     }
 
     /// Every result of earlier RUNs is gone (pulled or discarded, and dropped): if nothing was
@@ -701,6 +836,12 @@ impl<'db> QueryTransaction<'db> {
 
     pub fn state(&self) -> QueryTransactionState {
         self.state
+    }
+
+    /// The commit this transaction reads up to; it says when others wrote, so it is not for a
+    /// restricted reader.
+    pub fn snapshot_sequence(&self) -> Option<u64> {
+        self.txn.as_ref().and_then(Txn::snapshot_commit_sequence)
     }
 
     fn require_active(&self) -> Result<(), ExecError> {
@@ -932,7 +1073,9 @@ impl<'db> QueryTransaction<'db> {
                 }
                 return Ok((LazyRun::Streamed, false));
             }
-            if let Some(scan) = parallel::streaming_scan(&env.ctx(txn), &part.ops)? {
+            if let Some(scan) =
+                parallel::streaming_scan(&env.ctx(txn), &part.ops, parallel::MIN_NODES)?
+            {
                 if fields(&part.columns) {
                     parallel::stream_leased(&env.ctx(txn), part, scan, &cancellation, rows)?;
                 }
@@ -971,45 +1114,88 @@ impl<'db> QueryTransaction<'db> {
         query: &str,
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
-        whole: Option<Whole<'_, T>>,
-        finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
+        mut whole: Option<Whole<'_, T>>,
+        mut finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
+        self.outlasts = false;
         // `EXPLAIN` returns the plan instead of running it.
         let (explain, query) = match explain_prefix(query) {
             Some(rest) => (true, rest),
             None => (false, query),
         };
-        if query.len() > self.limits.memory_bytes {
-            let error = ExecError::MemoryLimit {
-                limit: self.limits.memory_bytes,
-                attempted: query.len(),
-            };
-            self.fail();
-            return Err(error);
-        }
         let source_bytes = query.len();
-        self.text = {
+        let reservation = self.reservation.clone().expect("active transaction");
+        reservation.begin_run({
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             query.hash(&mut hasher);
             hasher.finish()
-        };
-        match parse(query) {
-            Ok(query) => {
-                if let Err(error) = access.authorize(&query) {
+        });
+        let until = std::time::Instant::now() + reservation.patience();
+        loop {
+            // Whoever waits holds nothing: a statement known to be heavy, or with a long text,
+            // waits before its text is parsed. One that gave way comes back here, and the parsed
+            // text is dropped with the rest.
+            let turns = !explain && self.may_start_again();
+            let parsed = match self.parse_until(query, until, turns) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    reservation.leave_slot();
                     self.fail();
-                    return Err(error);
+                    return Err(self.own_deadline(error));
                 }
-                self.run_parsed_with(&query, params, source_bytes, explain, whole, finish)
-                    .map_err(|e| self.for_reader(e))
-            }
-            Err(error) => {
+            };
+            if let Err(error) = access.authorize(&parsed.query) {
+                reservation.leave_slot();
                 self.fail();
-                Err(error.into())
+                return Err(error);
+            }
+            let ran = self.run_parsed_with(
+                &parsed.query,
+                params,
+                source_bytes,
+                (explain, until),
+                &mut whole,
+                &mut finish,
+            );
+            match ran.map_err(|e| self.for_reader(e))? {
+                Some(output) => return Ok(output),
+                None => drop(parsed),
             }
         }
+    }
+
+    /// Whether nothing of this transaction would be lost if its next statement began anew.
+    fn may_start_again(&self) -> bool {
+        (self.fresh || self.read_only) && !self.wrote && self.attachments.is_none()
+    }
+
+    /// Parses `text`, its tokens and its tree charged to this transaction before they are built.
+    /// Busy memory is waited for as in a RUN.
+    pub fn parse(&self, text: &str) -> Result<Parsed, ExecError> {
+        let patience = self.reservation.as_ref().map(|own| own.patience());
+        let until = std::time::Instant::now() + patience.unwrap_or_default();
+        self.parse_until(text, until, false)
+    }
+
+    /// `turns`: it takes its turn as a heavy statement if it is known as one.
+    fn parse_until(
+        &self,
+        text: &str,
+        until: std::time::Instant,
+        turns: bool,
+    ) -> Result<Parsed, ExecError> {
+        let budget = Budget::new(self.limits, self.reservation.as_ref());
+        budget.wait_until(until);
+        if let Some(cancellation) = &self.cancellation {
+            budget.set_cancellation(std::sync::Arc::clone(cancellation));
+        }
+        if let Some((own, end)) = self.reservation.as_ref().zip(self.transaction_deadline) {
+            own.ends_at(end);
+        }
+        parse_admitted(text, &budget, turns)
     }
 
     /// Under row visibility, an attached source's error keeps its code, and its text (paths,
@@ -1058,16 +1244,9 @@ impl<'db> QueryTransaction<'db> {
             ));
         }
         if self.wrote
-            || query.clauses.iter().any(|clause| {
-                matches!(
-                    clause,
-                    Clause::Create(_)
-                        | Clause::Merge { .. }
-                        | Clause::Set(_)
-                        | Clause::Remove(_)
-                        | Clause::Delete { .. }
-                        | Clause::Call { .. }
-                ) && !matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            || query.deep_clauses().iter().any(|clause| {
+                clause.writes()
+                    || matches!(clause, Clause::Call { name, .. } if name != "db.checkpoint")
             })
         {
             return Err(ExecError::Semantic(
@@ -1088,25 +1267,39 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
     ) -> Result<QueryOutput, ExecError> {
-        self.run_parsed_with(query, params, source_bytes, false, None, run::execute)
+        let run = (false, std::time::Instant::now());
+        let output = self.run_parsed_with(
+            query,
+            params,
+            source_bytes,
+            run,
+            &mut None,
+            &mut run::execute,
+        )?;
+        Ok(output.expect("a private pool has nobody to give way to"))
     }
 
+    /// `None`: it gave way to others, nothing of it was sent or written, and it begins anew once
+    /// the caller has dropped `query`. It waits until `until` for others.
     fn run_parsed_with<T: FromOutput>(
         &mut self,
         query: &Query,
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
-        explain: bool,
-        mut whole: Option<Whole<'_, T>>,
-        mut finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
-    ) -> Result<T, ExecError> {
+        (explain, until): (bool, std::time::Instant),
+        whole: &mut Option<Whole<'_, T>>,
+        finish: &mut impl FnMut(
+            &mut Txn<'_>,
+            &run::Env<'_>,
+            &plan::Plan,
+        ) -> Result<(T, bool), ExecError>,
+    ) -> Result<Option<T>, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
         if self.identified_write
             && query
-                .clauses
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
                 .any(|clause| matches!(clause, Clause::Call { .. }))
         {
             self.fail();
@@ -1114,10 +1307,30 @@ impl<'db> QueryTransaction<'db> {
                 "procedures are unavailable in identified transactions; execute transactional Cypher only",
             ));
         }
+        let batched = |clause: &&Clause| matches!(clause, Clause::Subquery { batches, .. } if batches.is_some());
+        if !explain && query.deep_clauses().iter().any(batched) {
+            let refusal = if !self.autocommit {
+                Some("CALL { } IN TRANSACTIONS commits as it goes: send it alone, outside an explicit or managed transaction")
+            } else if self.replicated_mode || self.identified_write || self.visibility.is_some() {
+                Some("CALL { } IN TRANSACTIONS needs an unrestricted transaction of a standalone server")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                self.fail();
+                return Err(ExecError::Forbidden(refusal));
+            }
+        }
+        self.kind = kind(query);
         if let Err(error) = self.checkpoint_preconditions(query) {
             self.fail();
             return Err(error);
         }
+        self.outlasts = !explain
+            && query.deep_clauses().iter().any(|clause| {
+                batched(clause)
+                    || matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            });
         let asserts_node_state = query
             .clauses
             .iter()
@@ -1139,15 +1352,25 @@ impl<'db> QueryTransaction<'db> {
             .clauses
             .iter()
             .any(|clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name)));
-        if changes_catalog && self.replicated_mode {
+        // A label or a relationship type is one catalog write, which a batch carries.
+        let declares = |name: &str| matches!(name, "db.createLabel" | "db.createRelationshipType");
+        let replicable = query.clauses.iter().all(|clause| {
+            !matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) && !declares(name))
+        });
+        if !replicable && self.replicated_mode {
             self.fail();
-            let fulltext = query.clauses.iter().any(
-                |clause| matches!(clause, Clause::Call { name, .. } if name == "db.createFulltextIndex"),
-            );
-            return Err(ExecError::Forbidden(if fulltext {
+            let creates = |procedure: &str| {
+                query
+                    .clauses
+                    .iter()
+                    .any(|clause| matches!(clause, Clause::Call { name, .. } if name == procedure))
+            };
+            return Err(ExecError::Forbidden(if creates("db.createVectorIndex") {
+                "vector indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
+            } else if creates("db.createFulltextIndex") {
                 "full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
             } else {
-                "catalog changes are not replicated; apply them to a standalone server"
+                "a cluster graph changes its indexes only with its ontology: `brainwire cluster ontology`"
             }));
         }
         let mut limits = self.limits;
@@ -1175,39 +1398,40 @@ impl<'db> QueryTransaction<'db> {
             };
             check().err()
         });
-        // The snapshot stays, and nothing of this transaction is in it: a read that starts
-        // again reads the same.
+        let again = self.may_start_again() && run.is_none() && !explain;
         let first = std::mem::take(&mut self.fresh);
-        let again = (first || self.read_only)
-            && !self.wrote
+        // Nothing outside the transaction happens in it, so it may run more than once.
+        let takes_turns = first
+            && self.takes_turns
+            && !self.replicated_mode
             && run.is_none()
-            && !explain
-            && query
-                .clauses
+            && !query.deep_clauses().iter().any(|clause| {
+                matches!(clause, Clause::Call { name, .. }
+                    if !plan::is_admin_call(name) && !sets_acl(name))
+                    || batched(clause)
+            });
+        let writes = query.deep_clauses().iter().any(|clause| clause.writes());
+        // A read that starts again keeps the snapshot, and nothing of this transaction is in it.
+        // A write throws its changes away and begins on a fresh one.
+        let again = again
+            && (!writes || takes_turns)
+            && !query
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
-                .all(|clause| {
-                    matches!(
-                        clause,
-                        Clause::Match { .. }
-                            | Clause::Unwind { .. }
-                            | Clause::With(_)
-                            | Clause::Return(_)
-                            | Clause::Subquery { .. }
-                    )
-                });
+                .any(|clause| matches!(clause, Clause::Call { .. }));
+        // Until when it may wait for its turn, and run.
+        let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
-        reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
-        let until = std::time::Instant::now() + reservation.patience();
+        // What wrote holds its keys until COMMIT, so it never pauses for others.
+        let reads = !self.wrote && !writes;
+        reservation.parsed(again, reads);
         let cancelled = || {
             self.cancellation
                 .as_ref()
                 .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire))
+                || reservation.is_gone()
         };
         let result = loop {
-            if let Err(error) = reservation.wait_turn(until, &cancelled) {
-                break Err(error);
-            }
             let result = match &run {
                 _ if checked.is_some() => Err(checked.take().expect("checked above")),
                 Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
@@ -1241,14 +1465,60 @@ impl<'db> QueryTransaction<'db> {
                             self.visibility.as_ref(),
                             self.checkpoint_dir.as_deref(),
                             (run.as_ref(), explain, self.cancellation.clone()),
-                            &mut finish,
+                            &mut *finish,
                         )
                     }),
             };
-            if !reservation.start_again(until) {
+            if reservation.start_again(until) {
+                self.fresh = first;
+                if writes {
+                    let txn = self.txn.take().expect("active transaction");
+                    let txn = txn.restart(std::time::Instant::now(), &cancelled);
+                    match load_catalog(self.txn.insert(txn)) {
+                        Ok(catalog) => self.catalog = catalog,
+                        Err(error) => break Err(error),
+                    }
+                }
+                return Ok(None);
+            }
+            if !takes_turns || !matches!(result, Ok((_, true))) {
                 break result;
             }
+            let txn = self.txn.as_mut().expect("active transaction");
+            txn.depend(Cf::Meta, b"catalog");
+            if txn.claim() {
+                break result;
+            }
+            let now = std::time::Instant::now();
+            let (turn, end) = *ends.get_or_insert_with(|| {
+                let end = limits.timeout.and_then(|timeout| now.checked_add(timeout));
+                let turn = now + brainwire_store::txn::TURN;
+                (end.map_or(turn, |end| turn.min(end)), end)
+            });
+            if now >= turn {
+                // Answered all the same: COMMIT says whether it lost.
+                break result;
+            }
+            // Nobody saw this result, and what it read is old or about to be.
+            drop(result);
+            reservation.release_kept();
+            let txn = self.txn.take().expect("active transaction");
+            let parked = reservation.park_tree();
+            let txn = self.txn.insert(txn.restart(turn, &cancelled));
+            drop(parked);
+            if cancelled() || end.is_some_and(|end| std::time::Instant::now() >= end) {
+                break Err(ExecError::TimedOut);
+            }
+            limits.timeout =
+                end.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+            match load_catalog(txn) {
+                Ok(catalog) => self.catalog = catalog,
+                Err(error) => break Err(error),
+            }
         };
+        if let Some(txn) = &mut self.txn {
+            txn.answered();
+        }
         let whole = reservation.end_run(result.is_ok());
         let result = result.and_then(|output| whole.map(|()| output));
         drop(reservation);
@@ -1268,7 +1538,7 @@ impl<'db> QueryTransaction<'db> {
                     }
                 }
                 self.check_transaction_deadline()?;
-                Ok(output)
+                Ok(Some(output))
             }
             Err(error) => {
                 self.fail();
@@ -1465,7 +1735,7 @@ impl<'db> QueryTransaction<'db> {
 
 /// The transaction's catalog. Reading it for update makes a write transaction
 /// conflict with any catalog change that commits first.
-fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
+fn load_catalog(txn: &Txn<'_>) -> Result<Catalog, ExecError> {
     Ok(match txn.get(Cf::Meta, b"catalog")? {
         Some(bytes) => {
             serde_json::from_slice(&bytes).map_err(|e| StoreError::Catalog(e.to_string()))?
@@ -1511,6 +1781,130 @@ pub fn run_catalog_query(
     })
 }
 
+/// Runs an already parsed `query` that reads no graph data (its rows come in `params`) on the empty
+/// store `db`, under `budget`'s limits, pool, deadline and cancellation.
+pub fn run_without_graph(
+    db: &Database,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    budget: &ExternalQueryBudget,
+) -> Result<QueryOutput, ExecError> {
+    let mut transaction = QueryTransaction::begin_with_pool(db, budget.limits(), budget.pool())?;
+    if let Some(deadline) = budget.deadline() {
+        transaction = transaction.with_deadline(deadline);
+    }
+    let cancellation = budget.cancellation();
+    let output = transaction.run_parsed_with(
+        query,
+        params,
+        0,
+        (false, std::time::Instant::now()),
+        &mut None,
+        &mut |txn, env, plan| {
+            env.budget
+                .set_cancellation(std::sync::Arc::clone(&cancellation));
+            run::execute(txn, env, plan)
+        },
+    )?;
+    output.ok_or(ExecError::TimedOut)
+}
+
+/// A parsed query, and its place in the memory of queries until it is dropped.
+pub struct Parsed {
+    pub query: Query,
+    _held: Vec<(QueryOutputLease, Option<budget::TextHold>)>,
+}
+
+/// What a parse takes without asking: the texts people write are far below it.
+const PARSE_FREE: usize = 64 << 10;
+/// Shorter texts are not worth reading twice: their tokens alone never need more than that.
+const WEIGHED: usize = 1 << 10;
+
+/// Parses `text`, asking `budget` before the tokens and the tree take memory. Beside the caller's
+/// own charges, not among them: the limit of one query is for what it does. `turns`: a statement
+/// known to be heavy waits for its slot here.
+fn parse_admitted(text: &str, budget: &Budget<'_>, turns: bool) -> Result<Parsed, ExecError> {
+    if text.len() > budget.limit() {
+        return Err(ExecError::MemoryLimit {
+            limit: budget.limit(),
+            attempted: text.len(),
+        });
+    }
+    // A long text is weighed first: one that can never fit is refused at once, and another
+    // waits for all it needs while it holds nothing. Two that each waited for the rest with half
+    // of theirs in hand would wait for each other.
+    let (mut kept, mut meanwhile) = (0, 0);
+    if text.len() > WEIGHED {
+        (kept, meanwhile) = weigh(text)?;
+        if kept + meanwhile > budget.limit() {
+            return Err(ExecError::MemoryLimit {
+                limit: budget.limit(),
+                attempted: kept + meanwhile,
+            });
+        }
+        if kept + meanwhile <= PARSE_FREE {
+            (kept, meanwhile) = (0, 0);
+        }
+    }
+    loop {
+        let (mut tokens, mut held) = (vec![], vec![]);
+        let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
+        let alone = budget.may_stand();
+        if let Some((tree, list)) = budget.admit_text(kept, meanwhile, turns)? {
+            (asked, free) = (kept + meanwhile, free + kept + meanwhile);
+            held.push(tree);
+            tokens.push(list);
+        }
+        let parsed = parse_within(text, &mut |wanted, keeps| {
+            if wanted <= free {
+                free -= wanted;
+                return true;
+            }
+            let more = (wanted - free).max(PARSE_FREE);
+            asked = asked.saturating_add(more);
+            let lease = if asked > budget.limit() {
+                Err(ExecError::MemoryLimit {
+                    limit: budget.limit(),
+                    attempted: asked,
+                })
+            } else if alone {
+                budget.at_once(|| budget.lease_text(more))
+            } else {
+                budget.lease_text(more)
+            };
+            match lease {
+                Ok(lease) if keeps => {
+                    let hold = budget.hold_text(&lease);
+                    held.push((lease, hold));
+                }
+                Ok(lease) => tokens.push(lease),
+                Err(error) => {
+                    refused = Some(error);
+                    return false;
+                }
+            }
+            free = free + more - wanted;
+            true
+        });
+        match refused {
+            None => {
+                return Ok(Parsed {
+                    query: parsed?,
+                    _held: held,
+                })
+            }
+            // It takes more than its tokens told and others have the rest: it gives back what it
+            // has, waits for that much more than it asked for so far, and is parsed again.
+            Some(ExecError::MemoryPoolExhausted { .. } | ExecError::ProcessMemoryLimit { .. })
+                if alone && asked < budget.largest_text() =>
+            {
+                kept = (2 * asked).min(budget.largest_text()) - meanwhile;
+            }
+            Some(error) => return Err(error),
+        }
+    }
+}
+
 /// Execute and atomically commit a single query.
 pub fn execute(
     db: &Database,
@@ -1527,17 +1921,11 @@ pub fn execute_with_limits(
     params: &BTreeMap<String, Value>,
     limits: ExecutionLimits,
 ) -> Result<QueryOutput, ExecError> {
-    if query.len() > limits.memory_bytes {
-        return Err(ExecError::MemoryLimit {
-            limit: limits.memory_bytes,
-            attempted: query.len(),
-        });
-    }
     // Preserve syntax-error precedence over catalog loading for this API.
     let source_bytes = query.len();
-    let query = parse(query)?;
-    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?;
-    let output = transaction.run_parsed(&query, params, source_bytes)?;
+    let parsed = parse_admitted(query, &Budget::new(limits, None), false)?;
+    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?.autocommit();
+    let output = transaction.run_parsed(&parsed.query, params, source_bytes)?;
     transaction.commit()?;
     Ok(output)
 }
@@ -1579,6 +1967,36 @@ fn finish_rows(
     ))
 }
 
+fn sets_acl(procedure: &str) -> bool {
+    matches!(procedure, "db.setNodeAcl" | "db.setNodeAcls")
+}
+
+fn mutates(clause: &Clause) -> bool {
+    clause.writes()
+        || matches!(clause, Clause::Call { name, .. } if sets_acl(name) || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+}
+
+/// Whether the query changes neither the graph, nor its schema, nor anything else.
+pub fn only_reads(query: &Query) -> bool {
+    kind(query) == "r"
+}
+
+/// The Bolt query type.
+fn kind(query: &Query) -> &'static str {
+    let clauses = query.deep_clauses();
+    if clauses.iter().any(
+        |clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) || name == "db.checkpoint"),
+    ) {
+        "s"
+    } else if !clauses.into_iter().any(mutates) {
+        "r"
+    } else if matches!(query.clauses.last(), Some(Clause::Return(_))) {
+        "rw"
+    } else {
+        "w"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_clauses_with<T: FromOutput>(
     txn: &mut Txn<'_>,
@@ -1588,7 +2006,7 @@ fn execute_clauses_with<T: FromOutput>(
     limits: ExecutionLimits,
     source_bytes: usize,
     reservation: Option<&budget::Reservation>,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     checkpoint_dir: Option<&std::path::Path>,
     (hybrid, explain, cancellation): (
         Option<&hybrid::Run>,
@@ -1597,32 +2015,19 @@ fn execute_clauses_with<T: FromOutput>(
     ),
     finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
 ) -> Result<(T, bool), ExecError> {
-    let clauses = query
-        .clauses
-        .iter()
-        .chain(query.unions.iter().flat_map(|(_, part)| part));
-    let mutates = |clause: &Clause| {
-        matches!(
-            clause,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
-    };
-    if visibility.is_some() && clauses.clone().any(mutates) {
+    let clauses = query.deep_clauses();
+    if visibility.is_some() && clauses.iter().copied().any(mutates) {
         return Err(ExecError::Forbidden(
             "read visibility transactions cannot mutate the graph or ACL metadata",
         ));
     }
     // Keep procedure-level metadata restrictions even when row visibility is open.
     let calls_procedure = clauses
-        .clone()
+        .iter()
         .any(|clause| matches!(clause, Clause::Call { .. }));
     // `db.labels()` / `db.relationshipTypes()` / `db.schema()` also list the readable attached
     // graphs' names.
-    let lists_names = clauses.clone().any(|clause| {
+    let lists_names = clauses.iter().any(|clause| {
         matches!(clause, Clause::Call { name, .. }
             if name == "db.labels" || name == "db.relationshipTypes" || name == "db.schema")
     });
@@ -1660,7 +2065,8 @@ fn execute_clauses_with<T: FromOutput>(
             partition: None,
             hybrid,
         },
-    )?;
+    )
+    .map_err(ExecError::at_compile_time)?;
     let remotes = plan
         .parts
         .iter()
@@ -1705,7 +2111,8 @@ fn execute_clauses_with<T: FromOutput>(
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
         .collect();
     let env = run::Env {
-        catalog,
+        planned: catalog,
+        newer: Default::default(),
         params,
         budget: &budget,
         visibility,
@@ -1727,7 +2134,7 @@ fn counted_query(
     txn: &Txn<'_>,
     catalog: &Catalog,
     query: &Query,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     hybrid: Option<&hybrid::Run>,
 ) -> Result<Option<Query>, ExecError> {
     use crate::ast::{Direction, Expr};
@@ -1883,7 +2290,7 @@ pub const RESULT_TOO_LARGE: &str =
     "result too large; add a selective filter, or aggregate with SQL on the source";
 
 /// `EXPLAIN` (any case) and the rest of the statement.
-fn explain_prefix(q: &str) -> Option<&str> {
+pub fn explain_prefix(q: &str) -> Option<&str> {
     let q = q.trim_start();
     let head = q.get(..7)?;
     let rest = &q[7..];

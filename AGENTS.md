@@ -13,14 +13,12 @@ is `/Users/fraga/Documents/brainwire`; it has no required sibling checkout.
 - Keep this project independent and organization-agnostic. Do not add customer
   or organization names, domains, credentials or private integration details to
   the repository. Use synthetic, generic examples and audit before release.
-- Read `README.md` and the newest `JOURNAL.md` entry before continuing work.
+- Read `README.md` and, when present, the newest entry of `JOURNAL.md` before
+  continuing work. The journal is a local file that git ignores.
   Record completed work, verification, decisions and the next step in the
   journal before ending a session.
 - Respect the user's requested session duration. The original routine was
   45 minutes; an explicit duration overrides it.
-  Through October 31, 2026, the current planned cadence is **20 minutes per day**,
-  following `docs/2026-10-pilot-roadmap.md`. A later explicit duration still wins.
-  This plan does not create scheduled/automatic runs.
 - Code, comments, docs, commit messages and canonical graph/schema identifiers
   are in English. The interface defaults to English, with Portuguese available
   through `--lang pt-BR` (Allan, 2026-09-27). Localization changes display text,

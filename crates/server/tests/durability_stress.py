@@ -120,7 +120,7 @@ class Run:
                         with self.lock:
                             self.acked.add(b)
                     except Neo4jError as error:
-                        if "MemoryPressure" in (error.code or ""):
+                        if (error.code or "").endswith((".MemoryPressure", ".MemoryLimitExceeded")):
                             with self.lock:
                                 self.refused.add(b)
                             time.sleep(0.2)

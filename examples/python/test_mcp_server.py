@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from neo4j.time import Date
+
 from brainwire.mcp_server import _auth, _read, _transport, create_server, main
 from brainwire.context import ContextLimitError
 
@@ -71,7 +73,8 @@ class MCPToolsTests(unittest.IsolatedAsyncioTestCase):
         server = create_server(graph)
         tools = await server.list_tools()
         self.assertEqual({tool.name for tool in tools},
-                         {"brainwire_nodes", "brainwire_search_text", "brainwire_neighbors", "brainwire_evidence"})
+                         {"brainwire_schema", "brainwire_search", "brainwire_nodes", "brainwire_search_text",
+                          "brainwire_neighbors", "brainwire_evidence"})
         for tool in tools:
             self.assertTrue(tool.annotations.read_only_hint)
             self.assertFalse(tool.annotations.destructive_hint)
@@ -124,6 +127,68 @@ class MCPToolsTests(unittest.IsolatedAsyncioTestCase):
         response = await server.call_tool("brainwire_search_text", {**base, "entity_ids": []})
         self.assertEqual(json.loads(response.content[0].text)["context"]["records"], [])
         graph.stream_cypher.assert_not_called()
+
+    async def test_schema_is_cut_to_one_label_and_to_names_when_large(self):
+        graph = Mock(database="synthetic")
+        graph.schema.return_value = {
+            "nodes": [{"label": "Ticket", "description": "A request"}, {"label": "Person"}, {"label": "Order"}],
+            "relationships": [{"name": "OPENED", "source": "Person", "target": "Ticket"}]}
+
+        @contextmanager
+        def stream(query, *args, **kwargs):
+            if "keys(n)" in query:
+                self.assertIn("(n:Person)", query)
+                yield iter([{"name": "city"}])
+                return
+            yield iter([{"name": "words", "labelsOrTypes": ["Ticket"], "properties": ["title"]}])
+
+        graph.stream_cypher.side_effect = stream
+        server = create_server(graph)
+
+        async def schema(**arguments):
+            response = await server.call_tool("brainwire_schema", arguments)
+            return json.loads(response.content[0].text)
+
+        whole = (await schema())["context"]
+        self.assertEqual((len(whole["nodes"]), whole["fulltext_indexes"][0]["name"]), (3, "words"))
+        one = (await schema(label="Person"))["context"]
+        self.assertEqual([n["label"] for n in one["nodes"]], ["Person"])
+        self.assertEqual((len(one["relationships"]), one["fulltext_indexes"]), (1, []))
+        self.assertEqual(one["found_properties"], ["city"])
+        self.assertEqual((await schema(max_bytes=170))["context"]["labels"], ["Ticket", "Person", "Order"])
+        self.assertEqual((await schema(max_bytes=20))["error"]["code"], "context_limit")
+        self.assertEqual((await schema(label="x) DELETE n"))["error"]["code"], "invalid_request")
+
+    async def test_cypher_is_opt_in_bounded_and_says_what_is_wrong(self):
+        graph = Mock(database="synthetic")
+        failure = None
+
+        @contextmanager
+        def stream(query, parameters, **kwargs):
+            if failure:
+                raise failure
+            yield iter([{"i": i, "at": Date(2026, 12, 24), "x": float("nan"), "raw": b"abc"} for i in range(9)])
+
+        graph.stream_cypher.side_effect = stream
+        self.assertNotIn("brainwire_cypher", {t.name for t in await create_server(graph).list_tools()})
+        server = create_server(graph, cypher=True)
+
+        async def cypher(**arguments):
+            response = await server.call_tool("brainwire_cypher", {"query": "RETURN 1", **arguments})
+            return json.loads(response.content[0].text)
+
+        context = (await cypher(limit=2))["context"]
+        self.assertEqual((len(context["rows"]), context["truncated"]), (2, True))
+        self.assertEqual(context["rows"][0], {"i": 0, "at": "2026-12-24", "x": "nan", "raw": "<3 bytes>"})
+        self.assertFalse((await cypher(limit=9))["context"]["truncated"])
+        self.assertEqual((await cypher(max_bytes=80))["error"]["code"], "context_limit")
+        failure = RuntimeError("driver text")
+        failure.code, failure.message = "Neo.ClientError.Statement.SyntaxError", "expected a clause"
+        self.assertEqual((await cypher())["error"],
+                         {"code": "invalid_query", "retryable": False, "message": "expected a clause"})
+        failure.code = "Neo.DatabaseError.General.UnknownError"
+        self.assertEqual((await cypher())["error"], {"code": "read_failed", "retryable": False})
+        graph.run_cypher.assert_not_called()
 
     async def test_input_bounds_fail_without_graph_access(self):
         graph = Mock(database="synthetic")
@@ -194,7 +259,7 @@ create_server(Graph()).run()
                 async with ClientSession(read, write, read_timeout_seconds=10) as client:
                     await client.initialize()
                     listed = await client.list_tools()
-                    self.assertEqual(len(listed.tools), 4)
+                    self.assertEqual(len(listed.tools), 6)
                     result = await client.call_tool("brainwire_nodes", {
                         "label": "Decision", "entity_ids": ["decision-1"], "properties": ["title"],
                     })

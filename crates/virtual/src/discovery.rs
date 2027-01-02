@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex};
 /// Property types by table and source column.
 pub type PropertyTypes = BTreeMap<String, BTreeMap<String, ScalarType>>;
 
-/// The procedures a virtual graph answers (`SHOW INDEXES` parses to one of them). `db.memory`
+/// The procedures a virtual graph answers (`SHOW INDEXES` and `SHOW CONSTRAINTS` parse to two of them). `db.memory`
 /// reports the server's query memory pool, which virtual queries draw from too.
-const PROCEDURES: [&str; 8] = [
+const PROCEDURES: [&str; 9] = [
     "dbms.components",
     "db.memory",
     "db.labels",
@@ -29,20 +29,13 @@ const PROCEDURES: [&str; 8] = [
     "db.schema",
     "db.indexes",
     "db.showIndexes",
+    "db.showConstraints",
 ];
 
 /// A query made only of supported procedure calls, `WITH` and `RETURN`, none of whose expressions
 /// reads graph data (a pattern such as `exists((a)-[]->(b))` would run on the empty store and answer
 /// falsely). Anything else with a `CALL` is not supported on a virtual graph.
 pub fn is_discovery(query: &Query) -> bool {
-    let proj = |p: &brainwire_cypher::ast::Projection| {
-        !p.items.iter().any(|i| reads_graph(&i.expr))
-            && !p.order.iter().any(|i| reads_graph(&i.expr))
-            && ![&p.skip, &p.limit, &p.where_]
-                .into_iter()
-                .flatten()
-                .any(reads_graph)
-    };
     query.unions.is_empty()
         && query
             .clauses
@@ -56,9 +49,21 @@ pub fn is_discovery(query: &Query) -> bool {
                     && !args.iter().any(reads_graph)
                     && !where_.as_ref().is_some_and(reads_graph)
             }
-            Clause::Return(p) | Clause::With(p) => proj(p),
-            _ => false,
+            c => projects(c),
         })
+}
+
+/// A `WITH` or `RETURN` that reads no graph data.
+pub(crate) fn projects(c: &Clause) -> bool {
+    let (Clause::Return(p) | Clause::With(p)) = c else {
+        return false;
+    };
+    !p.items.iter().any(|i| reads_graph(&i.expr))
+        && !p.order.iter().any(|i| reads_graph(&i.expr))
+        && ![&p.skip, &p.limit, &p.where_]
+            .into_iter()
+            .flatten()
+            .any(reads_graph)
 }
 
 /// Whether an expression contains a graph pattern.
@@ -136,6 +141,7 @@ fn columns(
         .into_iter()
         .zip(1u16..)
         .map(|((name, column), id)| Column {
+            description: None,
             id,
             property_type: types.get(table).and_then(|t| t.get(&column)).copied(),
             name,
@@ -157,6 +163,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
             .nodes
             .iter()
             .map(|n| NodeType {
+                synonyms: vec![],
                 description: None,
                 id: label_ids[n.label.as_str()],
                 label: n.label.clone(),
@@ -166,8 +173,10 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
                 display_color: None,
                 index_names: BTreeMap::new(),
                 populating: vec![],
+                extended_indexes: vec![],
                 retired_columns: vec![],
                 fulltext: vec![],
+                vector: vec![],
             })
             .collect(),
         edge_types: mapping
@@ -175,6 +184,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
             .iter()
             .zip(1u16..)
             .map(|(e, id)| EdgeType {
+                synonyms: vec![],
                 description: None,
                 id: EdgeTypeId(id),
                 name: e.rel_type.clone(),

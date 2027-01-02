@@ -3,7 +3,7 @@
 //! sequential and the parallel (large label) path, across policies on one thread.
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::value::Value;
-use brainwire_cypher::{Out, QueryTransaction, ReadVisibility};
+use brainwire_cypher::{ExecError, ExecutionLimits, Out, QueryTransaction, ReadVisibility};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use brainwire_store::graph::{merge_node, set_node_acl};
 use std::collections::BTreeMap;
@@ -59,6 +59,7 @@ fn restricted_scans_match_per_node_acls_on_small_and_large_labels() {
                     continue;
                 }
                 let who: &[&str] = match i % 3 {
+                    _ if i < 5 => &["alice", "bob", "dave"],
                     0 => &["alice"],
                     1 => &["bob"],
                     _ => &["alice", "bob"],
@@ -70,6 +71,21 @@ fn restricted_scans_match_per_node_acls_on_small_and_large_labels() {
             tx.commit().unwrap();
         }
     }
+    // Without the threads of a large scan there is an error to try again, no panic.
+    let all = |tx: &mut QueryTransaction<'_>| {
+        tx.run("MATCH (n:Large) RETURN count(n.n) AS c", &BTreeMap::new())
+    };
+    for threads in 0..2 {
+        brainwire_core::threads::allow_only(threads);
+        let refused = all(&mut QueryTransaction::begin(&db).unwrap());
+        brainwire_core::threads::allow_only(usize::MAX);
+        let code = brainwire_core::threads::NO_THREADS;
+        assert!(
+            matches!(&refused, Err(ExecError::External { code: found, .. }) if *found == code),
+            "{refused:?}"
+        );
+    }
+    all(&mut QueryTransaction::begin(&db).unwrap()).unwrap();
     for label in ["Small", "Large"] {
         let query = format!("MATCH (n:{label}) RETURN count(n.n) AS c");
         // Alternate policies on this thread: no decision may carry over.
@@ -77,6 +93,25 @@ fn restricted_scans_match_per_node_acls_on_small_and_large_labels() {
             assert_eq!(count(&db, &["alice"], &query), alice[label], "{label}");
             assert_eq!(count(&db, &["bob"], &query), bob[label], "{label}");
             assert_eq!(count(&db, &["carol"], &query), 0, "{label}");
+        }
+        // Threads share the memory limit and there are several only on the large label, most of
+        // which this reader is not shown: what fits on the small one fits there too.
+        for query in ["RETURN collect([n.n, $pad]) AS all", "RETURN n.n, $pad"] {
+            let limits = ExecutionLimits {
+                memory_bytes: 256 << 10,
+                ..Default::default()
+            };
+            let mut tx = QueryTransaction::begin_with_limits(&db, limits)
+                .unwrap()
+                .with_read_visibility(ReadVisibility {
+                    principals: vec!["dave".into()],
+                    ..ReadVisibility::default()
+                })
+                .unwrap();
+            let pad = BTreeMap::from([("pad".to_string(), Value::Str("x".repeat(12 << 10)))]);
+            let query = format!("MATCH (n:{label}) {query}");
+            tx.run(&query, &pad)
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
         }
     }
 }

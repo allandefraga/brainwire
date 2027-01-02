@@ -15,16 +15,32 @@ Python commands below use the environment from [Python setup](python-package.md)
    `PULL`/`DISCARD`, `COMMIT` and `ROLLBACK` run normally; the session closes
    as soon as it returns to an idle state.
 4. After `server.shutdown_grace_ms` (`BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS`,
-   default 8,000 ms, range 0–3,600,000), sessions still open are abandoned.
-   Open transactions that never reach commit are dropped. A write that already
-   reached commit can have an unknown outcome for the client. The process exits
-   with code 1 and reports how many sessions were abandoned. A complete drain
-   exits with code 0.
-5. After the drain, the process gives the async runtime up to one second to stop
-   and waits up to five more seconds for store handles to be released before
-   closing RocksDB on the main thread. If a
-   running engine call still holds them, it exits immediately with code 1
-   without running destructors. Acknowledged commits are already synced to the
+   default 8,000 ms, range 0–3,600,000), what is still open is ended and the log
+   says how many sessions that was. Running queries are cancelled, and open
+   transactions roll back. Each client gets
+   `Neo.TransientError.General.DatabaseUnavailable`, which drivers try again, and
+   its session closes, also in the middle of a page of records. A `COMMIT` that
+   began is not interrupted: it goes to its end and is answered. This takes a
+   moment, and 5 seconds at most. A client that does not read gets 1.5
+   seconds; below about 200 KB a second it can see a closed connection instead of
+   the error.
+
+   Some work stays although its transaction is rolled back: `CREATE DATABASE` and
+   `DROP DATABASE`, the procedures `db.bulk.*`, `db.hybrid.*`, `dbms.vgraph.*` and
+   `dbms.housekeeping.*`, `db.checkpoint`, and the batches that
+   `CALL { } IN TRANSACTIONS` committed. Such a statement gets its own result if it
+   ends in these 5 seconds. If it was stopped, or its transaction is still open,
+   the client gets `Neo.ClientError.Transaction.CommitOutcomeUnknown`, which
+   drivers do **not** try again: look at the graph first.
+5. The process then gives the async runtime up to one second to stop and waits up
+   to five more seconds for store handles to be released before closing RocksDB on
+   the main thread. If an engine call that did not hear its cancellation still
+   holds them, it exits immediately without running destructors.
+6. The exit code is 0 when every session ended and the stores closed, also when
+   work was cancelled in step 4: its clients know, except those that did not read.
+   It is 1 when a session did not end in time, so that a client may not know how
+   its last request ended, for example because it did not read the answer to a
+   commit. Acknowledged commits are already synced to the
    WAL in both cases (graph commits and consensus metadata write with RocksDB
    `sync=true`: `crates/store/src/txn.rs`, `crates/replication/src/storage.rs`).
 
@@ -32,9 +48,11 @@ The handlers are installed once the stores are open. A signal while RocksDB or
 consensus state is still opening stops the process immediately, as before; that
 path is covered by crash recovery.
 
-Allow the drain time plus the runtime and store shutdown time in your
-supervisor stop budget. The shipped Compose,
-Swarm and Kubernetes profiles allow 60 seconds, and the image starts the binary
+Give the supervisor the grace plus 11 seconds. The default of 8 seconds is for
+`docker stop`, which kills after 10. The shipped Compose, Swarm and Kubernetes
+profiles allow 60 seconds and set the grace to 40. In Kubernetes 5 more go to a
+`preStop` that waits while the endpoint leaves the Service and the server still
+accepts connections. The image starts the binary
 in exec form, so the signal reaches it directly (Compose also adds an init
 process). The Compose fixture `crates/server/tests/compose_restart.py` checks it
 in a Linux container: a transaction committed during the drain survives restart
@@ -49,10 +67,11 @@ system can answer with a reset, and the client may see a connection error
 instead of the refusal. Treat that as an unknown outcome, as for any lost
 connection; the refused request itself was not executed.
 
-What the drain does **not** do: it does not interrupt an engine call that is
-already running (the cooperative `server.query_timeout_ms` still applies), it
-does not hand leadership over in a quorum cluster, and it is not a
-continued-availability or failover mechanism. A client that loses its
+What the drain does **not** do: it does not interrupt a running query before the
+grace is over (`server.query_timeout_ms` still applies), a call that does not look
+at its cancellation, such as a long storage operation, can outlast the bound, and it
+is not a continued-availability or failover mechanism for one server. The leader of a
+[quorum cluster](quorum-replication.md) hands over before its drain begins. A client that loses its
 connection before an acknowledgement must still treat the outcome as unknown.
 
 ## Executable qualification
@@ -66,15 +85,15 @@ a 3,000 ms grace, and checks five stops:
    Exit code 0 before the grace. After restart, the CREATE and the overwritten
    index value are present and the old index value is gone.
 2. **Abandoned transaction.** An explicit transaction with a pending CREATE and
-   indexed overwrite is left open. Exit code 1 after the grace; after restart,
+   indexed overwrite is left open. Exit code 0 after the grace; after restart,
    all 1,000 acknowledged baseline rows and old index values remain and the
    pending changes are absent.
 3. **Unacknowledged RUN.** A raw-Bolt autocommit batch of 200 CREATEs is sent
    without reading any reply, then SIGTERM. Accepted outcomes are zero or all 200
-   nodes, with node lookups and scalar indexes agreeing, and exit code 0 or 1.
+   nodes, with node lookups and scalar indexes agreeing, and exit code 0.
 4. **Stalled reader.** A reader requests all 1,000 records of 4 KiB, sees the
    first RECORD and stops reading. The stream holds the drain until the grace;
-   exit code 1. Restart preserves the committed graph.
+   exit code 0. Restart preserves the committed graph.
 5. **Idle pool only.** With only an idle authenticated driver connection, the
    process exits 0 within milliseconds.
 
@@ -108,6 +127,6 @@ Run only one store owner. Configure the supervisor to restart the process with
 its persistent data mounted, and gate readiness on authenticated Bolt recovery.
 The listener closes as the drain starts, so readiness probes fail during it.
 
-Still separate work: interrupting running engine calls, an exact COMMIT-phase
+Still separate work: an exact COMMIT-phase
 fault hook, large-volume memory limits, orchestrator termination on a real
 Kubernetes/Swarm target, and replicated failover.

@@ -92,6 +92,7 @@ impl Run {
         Ok(Decoder {
             input: BufReader::with_capacity(BUFFER, File::open(&self.path).map_err(io)?),
             left: self.bytes,
+            next: None,
         })
     }
 }
@@ -147,7 +148,12 @@ impl Writer {
         self.out
             .write_all(&(self.buf.len() as u32).to_le_bytes())
             .and_then(|()| self.out.write_all(&self.buf))
-            .map_err(io)
+            .map_err(io)?;
+        // Nobody accounts for it, and the next record may be small.
+        if self.buf.capacity() > 8 * BUFFER {
+            self.buf = Vec::new();
+        }
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<Run, ExecError> {
@@ -160,16 +166,28 @@ impl Writer {
 pub(super) struct Decoder {
     input: BufReader<File>,
     left: u64,
+    next: Option<usize>,
 }
 
 impl Decoder {
+    /// How many bytes [`Self::next_record`] will allocate; 0 at the end.
+    pub fn next_bytes(&mut self) -> Result<usize, ExecError> {
+        if self.left == 0 {
+            return Ok(0);
+        }
+        if let Some(next) = self.next {
+            return Ok(next);
+        }
+        let mut len = [0u8; 4];
+        self.input.read_exact(&mut len).map_err(io)?;
+        Ok(*self.next.insert(u32::from_le_bytes(len) as usize))
+    }
     pub fn next_record(&mut self) -> Result<Option<Vec<u8>>, ExecError> {
         if self.left == 0 {
             return Ok(None);
         }
-        let mut len = [0u8; 4];
-        self.input.read_exact(&mut len).map_err(io)?;
-        let mut record = vec![0u8; u32::from_le_bytes(len) as usize];
+        let mut record = vec![0u8; self.next_bytes()?];
+        self.next = None;
         self.input.read_exact(&mut record).map_err(io)?;
         self.left -= record.len() as u64 + 4;
         Ok(Some(record))
@@ -212,6 +230,11 @@ pub(super) fn put_val(out: &mut Vec<u8>, value: &Val) {
             out.push(4);
             put_u64(out, s.len() as u64);
             out.extend_from_slice(s.as_bytes());
+        }
+        Val::Bytes(bytes) => {
+            out.push(11);
+            put_u64(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
         }
         Val::List(items) => {
             out.push(5);
@@ -306,7 +329,7 @@ impl Cursor<'_> {
             2 => Val::Int(self.u64()? as i64),
             3 => Val::Float(f64::from_bits(self.u64()?)),
             4 => Val::Str(self.string()?),
-            5 => Val::List(self.vals()?),
+            5 => Val::List(self.vals()?.into()),
             6 => {
                 let n = self.len()?;
                 let mut map = BTreeMap::new();
@@ -334,6 +357,10 @@ impl Cursor<'_> {
                         .ok_or_else(|| ExecError::Spill("corrupt spill value".into()))?,
                 )
             }
+            11 => {
+                let n = self.len()?;
+                Val::Bytes(self.take(n)?.to_vec())
+            }
             _ => return Err(ExecError::Spill("corrupt spill value".into())),
         })
     }
@@ -358,12 +385,17 @@ mod tests {
             Val::Int(-5),
             Val::Float(f64::NAN),
             Val::Str("é".into()),
-            Val::List(vec![
-                Val::Int(1),
-                Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
-            ]),
+            Val::List(
+                vec![
+                    Val::Int(1),
+                    Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
+                ]
+                .into(),
+            ),
             Val::Node(NodeId(9)),
-            Val::Temporal(Temporal::Date(-719_162)),
+            Val::Bytes(vec![]),
+            Val::Bytes(vec![0, 255, 1]),
+            Val::Temporal(Temporal::Date(365_241_780_471)),
             Val::Temporal(Temporal::LocalTime(86_399_999_999_999)),
             Val::Temporal(Temporal::LocalDateTime {
                 seconds: -5,
@@ -373,10 +405,15 @@ mod tests {
                 seconds: i64::MAX,
                 nanos: 1,
                 offset: -3600,
+                zone: brainwire_core::temporal::Zone::read("Europe/Paris"),
+            }),
+            Val::Temporal(Temporal::Time {
+                nanos: 5,
+                offset: 3600,
             }),
             Val::Temporal(Temporal::Duration {
-                months: i32::MIN,
-                days: i32::MAX,
+                months: -brainwire_core::temporal::LONGEST,
+                days: brainwire_core::temporal::LONGEST,
                 seconds: -1,
                 nanos: 7,
             }),

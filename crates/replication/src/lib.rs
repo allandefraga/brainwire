@@ -1,5 +1,7 @@
-//! Persistent OpenRaft state for one instance-wide group; no snapshot transfer yet.
+//! Persistent OpenRaft state for one instance-wide group.
+pub mod link;
 pub mod network;
+pub mod snapshot;
 pub mod storage;
 pub mod types;
 pub use storage::{LogStore, StateMachine, Storage};

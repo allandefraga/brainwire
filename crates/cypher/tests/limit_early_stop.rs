@@ -186,3 +186,96 @@ fn unlabelled_limit_counts_visible_rows_across_labels_in_its_snapshot() {
     fresh.rollback();
     assert_eq!(pool.usage().reserved_bytes, 0);
 }
+
+/// `(n:A|B {entity_id: ..})` and `(n {entity_id: ..})` look the key up in each label. A record
+/// that does not decode proves it: any scan would read it.
+#[test]
+fn a_key_without_one_label_reads_no_other_node() {
+    let (_directory, database) = setup();
+    execute(
+        &database,
+        "CREATE (:First {entity_id:'a',text:'1'}),(:First {entity_id:'both',text:'2'}),
+                (:Last {entity_id:'both',text:'3'}),(:First {entity_id:'broken'}),(:Last {entity_id:'bad'})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let catalog = database.catalog().unwrap().unwrap();
+    let of = |label: &str| catalog.node_type(label).unwrap().id;
+    let mut writer = database.begin();
+    for (label, key, reader) in [
+        ("First", "a", "other"),
+        ("First", "both", "reader"),
+        ("Last", "both", "other"),
+    ] {
+        let id = find_by_entity_id(&writer, key, Some(of(label))).unwrap()[0];
+        let acl = NodeAcl {
+            allow: vec![reader.into()],
+            ..Default::default()
+        };
+        set_node_acl(&mut writer, id, &acl).unwrap();
+    }
+    for (label, key) in [("First", "broken"), ("Last", "bad")] {
+        let id = find_by_entity_id(&writer, key, Some(of(label))).unwrap()[0];
+        writer.put(Cf::Node, id.0.to_be_bytes().to_vec(), vec![]);
+    }
+    writer.commit().unwrap();
+
+    let texts = |tx: &mut QueryTransaction, query: &str| -> Vec<String> {
+        let out = tx
+            .run(query, &BTreeMap::new())
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let text = |row: &Vec<Out>| match &row[0] {
+            Out::Value(Value::Str(s)) => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        out.rows.iter().map(text).collect()
+    };
+    for (query, all, restricted) in [
+        (
+            "MATCH (n:First|Last {entity_id:'both'}) RETURN n.text",
+            vec!["2", "3"],
+            vec!["2"],
+        ),
+        (
+            "MATCH (n {entity_id:'both'}) RETURN n.text",
+            vec!["2", "3"],
+            vec!["2"],
+        ),
+        (
+            "MATCH (n) WHERE n.entity_id = 'a' RETURN n.text",
+            vec!["1"],
+            vec![],
+        ),
+        (
+            "MATCH (n:Last|First) WHERE n.entity_id IN ['both','a','no'] RETURN n.text",
+            vec!["1", "2", "3"],
+            vec!["2"],
+        ),
+        (
+            "UNWIND ['a','both','no'] AS k MATCH (n:First|Last {entity_id:k}) RETURN n.text",
+            vec!["1", "2", "3"],
+            vec!["2"],
+        ),
+        (
+            "MATCH (n:First|Last {entity_id:'no'}) RETURN n.text",
+            vec![],
+            vec![],
+        ),
+        (
+            "MATCH (n:First|Last {entity_id:1}) RETURN n.text",
+            vec![],
+            vec![],
+        ),
+    ] {
+        let mut admin = QueryTransaction::begin(&database).unwrap();
+        assert_eq!(texts(&mut admin, query), all, "{query}");
+        let mut reader = QueryTransaction::begin(&database)
+            .unwrap()
+            .with_read_visibility(ReadVisibility {
+                principals: vec!["reader".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(texts(&mut reader, query), restricted, "{query}");
+    }
+}

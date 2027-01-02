@@ -94,6 +94,61 @@ fn add_property_types(
     Ok(())
 }
 
+/// The `synonyms` and `propertyDescriptions` that a type declares, charged before they are built.
+fn meaning_size(
+    ctx: &Context<'_, '_>,
+    size: &mut Size,
+    synonyms: &[String],
+    columns: &[brainwire_core::schema::Column],
+    node: bool,
+) -> Result<(), ExecError> {
+    if !synonyms.is_empty() {
+        size.add(&["synonyms"], 1)?;
+        for name in synonyms {
+            ctx.budget.check_deadline()?;
+            size.add(&[name], 1)?;
+        }
+    }
+    let mut described = false;
+    for column in columns {
+        ctx.budget.check_deadline()?;
+        let text = column.description.as_ref();
+        if let Some(text) = text.filter(|_| property(&column.name, node)) {
+            if !described {
+                size.add(&["propertyDescriptions"], 1)?;
+                described = true;
+            }
+            size.add(&[&column.name, text], 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_meaning(
+    ctx: &Context<'_, '_>,
+    fields: &mut BTreeMap<String, Value>,
+    synonyms: &[String],
+    columns: &[brainwire_core::schema::Column],
+    node: bool,
+) -> Result<(), ExecError> {
+    if !synonyms.is_empty() {
+        let names = synonyms.iter().cloned().map(Value::Str).collect();
+        fields.insert("synonyms".into(), Value::List(names));
+    }
+    let mut texts = BTreeMap::new();
+    for column in columns {
+        ctx.budget.check_deadline()?;
+        let text = column.description.as_ref();
+        if let Some(text) = text.filter(|_| property(&column.name, node)) {
+            texts.insert(column.name.clone(), Value::Str(text.clone()));
+        }
+    }
+    if !texts.is_empty() {
+        fields.insert("propertyDescriptions".into(), Value::Map(texts));
+    }
+    Ok(())
+}
+
 /// `virtual`, `sourceKind` and (for an attached graph) `graph` on a virtual entry; a
 /// relationship's `source` is already its start label.
 fn mark(fields: &mut BTreeMap<String, Value>, source: &str, graph: Option<&str>) {
@@ -149,6 +204,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
             size.add(&["description", description], 1)?;
         }
         property_types_size(ctx, &mut size, &ty.columns, true)?;
+        meaning_size(ctx, &mut size, &ty.synonyms, &ty.columns, true)?;
         for column in &ty.columns {
             ctx.budget.check_deadline()?;
             if property(&column.name, true) {
@@ -187,6 +243,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
                 size.add(&["description", description], 1)?;
             }
             property_types_size(ctx, &mut size, &ty.columns, false)?;
+            meaning_size(ctx, &mut size, &ty.synonyms, &ty.columns, false)?;
             if !ty.merge_key_fields.is_empty() {
                 size.add(&["mergeKeyFields"], 1)?;
                 for field in &ty.merge_key_fields {
@@ -247,7 +304,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
         .saturating_mul(yield_count.saturating_add(1));
     ctx.budget.charge(bytes)?;
 
-    let visible = super::visible_schema(ctx)?;
+    let visible = super::visible_schema(ctx, true)?;
     let mut nodes = Vec::with_capacity(ctx.catalog.node_types.len());
     for ty in &ctx.catalog.node_types {
         if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
@@ -275,6 +332,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
             fields.insert("description".into(), Value::Str(description.clone()));
         }
         add_property_types(ctx, &mut fields, &ty.columns, true)?;
+        add_meaning(ctx, &mut fields, &ty.synonyms, &ty.columns, true)?;
         if let Some(source) = &ctx.catalog.virtual_source {
             mark(&mut fields, source, None);
         }
@@ -330,6 +388,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
                 fields.insert("description".into(), Value::Str(description.clone()));
             }
             add_property_types(ctx, &mut fields, &ty.columns, false)?;
+            add_meaning(ctx, &mut fields, &ty.synonyms, &ty.columns, false)?;
             if !ty.merge_key_fields.is_empty() {
                 let mut keys = Vec::with_capacity(ty.merge_key_fields.len());
                 for field in &ty.merge_key_fields {

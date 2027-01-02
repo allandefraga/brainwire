@@ -221,6 +221,10 @@ fn cached_graph_filters_restricted_readers_like_the_source() {
             let a = norm(run(&mut plain.begin(Some(v)).unwrap(), q));
             let b = norm(run(&mut cached.begin(Some(v)).unwrap(), q));
             assert_eq!(a, b, "{q} {v:?}");
+            // A copy is dropped by any write to the source, so a plan does not tell of it.
+            let plan = |g: &VirtualGraph, v| run(&mut g.begin(v).unwrap(), &format!("EXPLAIN {q}"));
+            assert_eq!(plan(&plain, Some(v)), plan(&cached, Some(v)), "{q}");
+            assert_ne!(plan(&plain, None), plan(&cached, None), "{q}");
         }
     }
 }

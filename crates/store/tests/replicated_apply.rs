@@ -220,7 +220,7 @@ fn invalid_entries_and_bounds_fail_without_data_or_progress() {
     let limits = ApplyLimits::default();
     let invalid = [
         Batch {
-            version: 2,
+            version: 3,
             ..batch(1)
         },
         Batch {

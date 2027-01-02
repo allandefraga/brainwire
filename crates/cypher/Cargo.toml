@@ -13,6 +13,7 @@ serde_json.workspace = true
 uuid.workspace = true
 regex-automata = "0.4"
 regex-syntax = "0.8"
+rustix = { version = "1.1", features = ["time"] }
 
 [dev-dependencies]
 proptest.workspace = true

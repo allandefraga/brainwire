@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemoryCapacityKind {
+pub(crate) enum MemoryCapacityKind {
     HostPhysical,
     Cgroup,
 }
@@ -17,13 +17,13 @@ impl MemoryCapacityKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MemoryLimit {
+pub(crate) struct MemoryLimit {
     pub bytes: u64,
     pub source: String,
     pub kind: MemoryCapacityKind,
 }
 
-pub(super) fn detect() -> Option<MemoryLimit> {
+pub(crate) fn detect() -> Option<MemoryLimit> {
     #[cfg(target_os = "linux")]
     {
         let host = std::fs::read_to_string("/proc/meminfo")
@@ -138,6 +138,41 @@ fn discover(
     best
 }
 
+/// What the kernel charges this container for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContainerMemory {
+    pub used: u64,
+    pub file: u64,
+    pub dirty: u64,
+    /// Times it reached its limit, and the kernel took pages back or killed.
+    pub at_limit: u64,
+}
+
+/// `None` outside a container, and under cgroup v1.
+pub(crate) fn container_memory() -> Option<ContainerMemory> {
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
+    let mounts = read(Path::new("/proc/self/mountinfo"))?;
+    let groups = visible_memory_groups(&read(Path::new("/proc/self/cgroup"))?, &mounts);
+    let group = groups.iter().find(|group| group.v2)?;
+    container_from(|file| read(&group.directory.join(file)))
+}
+
+fn container_from(read: impl Fn(&str) -> Option<String>) -> Option<ContainerMemory> {
+    let field = |text: &str, name: &str| {
+        let mut lines = text.lines().filter_map(|line| line.split_once(' '));
+        let (_, value) = lines.find(|(found, _)| *found == name)?;
+        value.trim().parse::<u64>().ok()
+    };
+    let stat = read("memory.stat")?;
+    let events = read("memory.events")?;
+    Some(ContainerMemory {
+        used: read("memory.current")?.trim().parse().ok()?,
+        file: field(&stat, "file")?,
+        dirty: field(&stat, "file_dirty")?,
+        at_limit: field(&events, "max")?,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryGroup {
     pub directory: PathBuf,
@@ -206,6 +241,27 @@ pub(crate) fn visible_memory_groups(cgroups: &str, mounts: &str) -> Vec<MemoryGr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_container_tells_what_it_is_charged_for() {
+        let read = |file: &str| {
+            Some(match file {
+                "memory.current" => "300\n".into(),
+                "memory.stat" => "anon 90\nfile 200\nfile_mapped 5\nfile_dirty 40\n".into(),
+                "memory.events" => "low 0\nmax 7\noom 2\noom_kill 1\n".to_string(),
+                _ => return None,
+            })
+        };
+        let told = container_from(read).unwrap();
+        let ContainerMemory {
+            used,
+            file,
+            dirty,
+            at_limit,
+        } = told;
+        assert_eq!((used, file, dirty, at_limit), (300, 200, 40, 7));
+        assert_eq!(container_from(|_| None), None);
+    }
     const V2: &str = "1 0 0:1 / /cg rw - cgroup2 cgroup rw";
     fn fixture(
         cgroup: &str,

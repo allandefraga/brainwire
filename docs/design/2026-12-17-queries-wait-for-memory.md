@@ -47,7 +47,7 @@ it, so there is one order and one set of counters.
 - **Bound.** `server.admission_wait_ms`, default 5,000; 0 refuses at once as
   before. It is the total per RUN for pool waits, and separately for the gate.
   The wait always ends at the caller's deadline and counts against it.
-- **Length.** 128 waiters. Each one holds a thread and a connection; past that a
+- **Length.** 128 waiting queries, however many workers each has. Each one holds a thread and a connection; past that a
   query is refused at once.
 - **Never waits:** a request larger than the pool, an optional cache, a Bolt
   message being read (it happens before there is a query to queue).
@@ -67,7 +67,10 @@ and wait for the others.
   tries once more, and if it still does not fit it gets the transient error and
   releases all it holds.
 
-The oldest query is never chosen while a younger one waits, so it always goes
+One that runs once is passed over while it holds less than 1/8 of what the largest
+waiting query holds: refusing it would free next to nothing.
+
+The oldest query is not chosen while a younger one of its size waits, so it goes
 on. A single waiter is never stuck behind itself: alone in the pool its request
 fits, or it was larger than the pool and never joined.
 
@@ -152,7 +155,8 @@ so, with the limit, instead of `query allocation guard exceeded`.
 
 ## What is still refused
 
-`M` is `Neo.TransientError.General.MemoryPressure`.
+`M` is `Neo.TransientError.General.MemoryPressure`; since 0.46 `statement_limit` answers
+`Neo.ClientError.Statement.MemoryLimitExceeded` instead.
 
 | Reason | Query shape | Code |
 |---|---|---|

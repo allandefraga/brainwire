@@ -1,9 +1,15 @@
 //! Expression evaluation over a slot row.
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
+use crate::strict;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hasher};
+
+/// A value of a type the operator or function does not take.
+pub(super) fn mismatch(message: impl Into<String>) -> ExecError {
+    ExecError::statement(TYPE, message)
+}
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -18,6 +24,50 @@ const REGEX_PROGRAM_BYTES: usize = 64 << 10;
 std::thread_local! { static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 mod fns_parity;
+
+/// Admits `bytes` of a value before any of it is allocated: every function and operator that
+/// builds something as large as the caller's data asks here first. [`call`] and [`arith`] end the
+/// admission with their scope and charge the finished value in its place, so `bytes` is what that
+/// value takes and never more.
+fn admit(ctx: &Context<'_, '_>, bytes: usize) -> Result<(), ExecError> {
+    ctx.budget.charge(bytes)?;
+    ctx.budget.check_deadline()
+}
+
+/// A copy of `s`, admitted first.
+fn copy(s: &str, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    admit(ctx, s.len())?;
+    Ok(Val::Str(s.to_owned()))
+}
+
+/// A text whose length is known only at its end. Its buffer is admitted each time before it
+/// grows, to at most twice the text.
+struct Growing<'t, 'c, 'b> {
+    out: String,
+    ctx: &'t Context<'c, 'b>,
+}
+impl<'t, 'c, 'b> Growing<'t, 'c, 'b> {
+    fn new(ctx: &'t Context<'c, 'b>) -> Self {
+        Self {
+            out: String::new(),
+            ctx,
+        }
+    }
+    fn push(&mut self, s: &str) -> Result<(), ExecError> {
+        let (length, capacity) = (self.out.len() + s.len(), self.out.capacity());
+        if length > capacity {
+            let grown = length.max(capacity.saturating_mul(2));
+            admit(self.ctx, grown - capacity)?;
+            self.out.reserve_exact(grown - self.out.len());
+        }
+        self.out.push_str(s);
+        Ok(())
+    }
+    fn done(mut self) -> Val {
+        self.out.shrink_to_fit();
+        Val::Str(self.out)
+    }
+}
 
 fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError> {
     compile_regex_mode(pattern, true)
@@ -159,7 +209,7 @@ fn check_regex(pattern: &Expr, anchored: bool, ctx: &Context<'_, '_>) -> Result<
 }
 
 pub(super) fn type_error(what: &str, value: &Val) -> ExecError {
-    ExecError::Semantic(format!("{what} does not accept {}", value.type_name()))
+    mismatch(format!("{what} does not accept {}", value.type_name()))
 }
 
 pub(super) fn truth(value: Option<bool>) -> Val {
@@ -171,7 +221,7 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
     match value {
         Val::Null => Ok(None),
         Val::Bool(b) => Ok(Some(b)),
-        other => Err(semantic(format!(
+        other => Err(mismatch(format!(
             "expected boolean or null, found {}",
             other.type_name()
         ))),
@@ -180,15 +230,12 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
 
 /// Evaluate a row-independent expression (procedure arguments, SKIP, LIMIT).
 pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, ExecError> {
-    eval(expr, &[], ctx)?.into_stored()
+    eval(expr, &[], ctx)?.into_value()
 }
 
 /// Neo4j's error for an integer division or modulo by zero.
 pub(super) fn by_zero() -> ExecError {
-    ExecError::External {
-        code: "Neo.ClientError.Statement.ArithmeticError",
-        message: "/ by zero".into(),
-    }
+    ExecError::statement(ARITHMETIC, "/ by zero")
 }
 
 pub(super) fn predicate(
@@ -313,12 +360,12 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             return Ok(truth(cmp(&a, *op, &b)));
         }
         Expr::Chain(first, rest) => return chain(first, rest, row, ctx),
-        Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?)?,
+        Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?, ctx)?,
         Expr::Neg(a) => match eval(a, row, ctx)? {
             Val::Null => Val::Null,
             Val::Int(i) => Val::Int(
                 i.checked_neg()
-                    .ok_or_else(|| semantic("integer overflow"))?,
+                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow"))?,
             ),
             Val::Float(f) => Val::Float(-f),
             other => return Err(type_error("unary minus", &other)),
@@ -330,6 +377,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
         }
         Expr::In(a, b) => {
             let value = eval(a, row, ctx)?;
+            // Nor is the list of a variable.
+            if let Expr::Var(name) = b.as_ref() {
+                return is_member(&value, var(name, row, ctx)?, ctx);
+            }
             // A parameter list is borrowed, not copied, for every row.
             if let Expr::Param(name) = b.as_ref() {
                 if let Some(list) = ctx.param_vals.and_then(|vals| vals.get(name)) {
@@ -340,10 +391,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                             return Ok(found);
                         }
                     }
-                    return membership(&value, list);
+                    return is_member(&value, list, ctx);
                 }
             }
-            membership(&value, &eval(b, row, ctx)?)?
+            is_member(&value, &eval(b, row, ctx)?, ctx)?
         }
         Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
             // Evaluate both operands: invalid operand types must not be hidden by short circuiting.
@@ -370,6 +421,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                 let label = graph::label_of(ctx, id)?;
                 Val::Bool(labels.iter().all(|l| *l == *label))
             }
+            Val::Rel(rel) => {
+                let ty = graph::type_of(ctx, &rel)?;
+                Val::Bool(labels.iter().all(|l| *l == *ty))
+            }
             other => return Err(type_error("a label predicate", &other)),
         },
         Expr::Index(base, index) => match base.as_ref() {
@@ -381,7 +436,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             let bound = |e: &Option<Box<Expr>>| -> Result<Option<Val>, ExecError> {
                 e.as_ref().map(|e| eval(e, row, ctx)).transpose()
             };
-            slice(base, bound(from)?, bound(to)?)?
+            slice(base, bound(from)?, bound(to)?, ctx)?
         }
         Expr::Case {
             operand,
@@ -403,6 +458,22 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                 None => Val::Null,
             }
         }
+        Expr::ListComp { .. }
+        | Expr::Quantifier { .. }
+        | Expr::Reduce { .. }
+        | Expr::MapProjection { .. } => return over_items(expr, row, ctx),
+        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
+        Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
+    };
+    ctx.budget.charge(value.bytes())?;
+    Ok(value)
+}
+
+/// The expressions that bind a variable per item. Their locals stay out of the frame of [`eval`],
+/// which every level of a nested expression pays for.
+#[inline(never)]
+fn over_items(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    let value = match expr {
         Expr::ListComp {
             var,
             list,
@@ -442,7 +513,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                 )?;
                 out.push(mapped);
             }
-            Val::List(out)
+            Val::List(out.into())
         }
         Expr::Quantifier {
             kind,
@@ -536,8 +607,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             }
             Val::Map(out)
         }
-        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
-        Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
+        _ => return Err(semantic("not an expression over items")),
     };
     ctx.budget.charge(value.bytes())?;
     Ok(value)
@@ -558,7 +628,7 @@ fn borrowed_property(base: &Val, name: &str, ctx: &Context<'_, '_>) -> Result<Va
         Val::Rel(edge) => Ok(Val::from(graph::edge_property(ctx, edge, name)?)),
         Val::Temporal(t) => temporal::component(t, name),
         Val::Null => Ok(Val::Null),
-        other => Err(semantic(format!(
+        other => Err(mismatch(format!(
             "property access needs a node, relationship or map, found {}",
             other.type_name()
         ))),
@@ -573,7 +643,7 @@ pub(super) fn property(base: Val, name: &str, ctx: &Context<'_, '_>) -> Result<V
         Val::Temporal(t) => temporal::component(&t, name)?,
         Val::Null => Val::Null,
         other => {
-            return Err(semantic(format!(
+            return Err(mismatch(format!(
                 "property access needs a node, relationship or map, found {}",
                 other.type_name()
             )));
@@ -608,8 +678,28 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
         CmpOp::Eq => equals(a, b),
         CmpOp::Ne => equals(a, b).map(|eq| !eq),
         _ => {
-            // Lists compare element-wise; other cross-type comparisons are unknown.
-            let ord = compare(a, b)?;
+            // Lists compare element-wise; other cross-type comparisons are unknown. NaN is a
+            // number that orders against no number: false, not unknown.
+            let numbers = |a: &Val, b: &Val| {
+                matches!(
+                    (a, b),
+                    (Val::Int(_) | Val::Float(_), Val::Int(_) | Val::Float(_))
+                )
+            };
+            let Some(ord) = compare(a, b) else {
+                return numbers(a, b).then_some(false);
+            };
+            // Durations are only equal or not: `<=` of equal ones is true, `<` is unknown.
+            let durations = matches!(
+                (a, b),
+                (
+                    Val::Temporal(brainwire_core::temporal::Temporal::Duration { .. }),
+                    Val::Temporal(brainwire_core::temporal::Temporal::Duration { .. })
+                )
+            );
+            if durations && matches!(op, CmpOp::Lt | CmpOp::Gt) {
+                return None;
+            }
             Some(match op {
                 CmpOp::Lt => ord.is_lt(),
                 CmpOp::Le => ord.is_le(),
@@ -628,19 +718,21 @@ const IN_SET_MIN: usize = 32;
 /// only a few times (a point query) never pays for it.
 const IN_SET_PROBES: usize = 16;
 
-/// Hash index over the string members of one list: chains of positions,
-/// keyed by the string's hash, so nothing is copied from the list.
-struct StrIndex {
-    hasher: std::collections::hash_map::RandomState,
+/// Hash index over the members of one list: chains of positions, keyed by the member's hash,
+/// so nothing is copied from the list.
+struct ListIndex {
+    hasher: std::hash::RandomState,
     head: HashMap<u64, u32>,
     next: Vec<u32>,
     has_null: bool,
+    /// What the budget retains for it.
+    credit: usize,
 }
 
 struct InSlot {
     probes: std::sync::atomic::AtomicUsize,
     /// `None` once the budget refused the index: callers keep scanning.
-    index: std::sync::OnceLock<Option<StrIndex>>,
+    index: std::sync::OnceLock<Option<ListIndex>>,
     /// Index builds attempted (the charge is taken once per build).
     builds: std::sync::atomic::AtomicUsize,
 }
@@ -653,37 +745,53 @@ struct InSlot {
 #[derive(Default)]
 pub(super) struct InSets(HashMap<String, InSlot>);
 
-impl StrIndex {
+impl ListIndex {
     /// An optional cache: `None` when the budget does not admit it, and the
     /// caller scans the list as it would without an index.
-    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<StrIndex>, ExecError> {
+    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<Self>, ExecError> {
         // Head table, chain and slack, per member.
-        if !budget.try_retain_cache(items.len().saturating_mul(48).saturating_add(256), 0)? {
+        let credit = items.len().saturating_mul(48).saturating_add(256);
+        if !budget.try_retain_cache(credit, 0)? {
             return Ok(None);
         }
-        let hasher = std::collections::hash_map::RandomState::new();
-        let mut head: HashMap<u64, u32> = HashMap::new();
-        let mut next = vec![u32::MAX; items.len()];
-        let mut has_null = false;
+        let mut index = ListIndex {
+            hasher: Default::default(),
+            head: HashMap::new(),
+            next: vec![u32::MAX; items.len()],
+            has_null: false,
+            credit,
+        };
         for (i, item) in items.iter().enumerate() {
             if i % 8192 == 0 {
                 budget.tick()?;
             }
-            match item {
-                Val::Str(s) => {
-                    let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
-                    next[i] = std::mem::replace(slot, i as u32);
-                }
-                Val::Null => has_null = true,
-                _ => {}
+            if item.is_null() {
+                index.has_null = true;
+                continue;
             }
+            let slot = index.head.entry(index.hash(item)).or_insert(u32::MAX);
+            index.next[i] = std::mem::replace(slot, i as u32);
         }
-        Ok(Some(StrIndex {
-            hasher,
-            head,
-            next,
-            has_null,
-        }))
+        Ok(Some(index))
+    }
+
+    fn hash(&self, value: &Val) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        val::hash_val(value, &mut state);
+        state.finish()
+    }
+
+    /// What [`membership`] answers for a value with no null inside, given its hash and which
+    /// members it equals.
+    fn find(&self, items: &[Val], hash: u64, equal: impl Fn(&Val) -> bool) -> Val {
+        let mut at = self.head.get(&hash).copied().unwrap_or(u32::MAX);
+        while at != u32::MAX {
+            if equal(&items[at as usize]) {
+                return Val::Bool(true);
+            }
+            at = self.next[at as usize];
+        }
+        truth(if self.has_null { None } else { Some(false) })
     }
 }
 
@@ -738,7 +846,7 @@ impl InSets {
                 let built = slot.index.get_or_init(|| {
                     slot.builds
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    StrIndex::build(items, budget).unwrap_or_else(|e| {
+                    ListIndex::build(items, budget).unwrap_or_else(|e| {
                         failed = Some(e);
                         None
                     })
@@ -752,19 +860,92 @@ impl InSets {
         let Some(index) = index else {
             return Ok(None);
         };
-        let mut at = index
-            .head
-            .get(&index.hasher.hash_one(text))
-            .copied()
-            .unwrap_or(u32::MAX);
-        while at != u32::MAX {
-            if matches!(&items[at as usize], Val::Str(s) if s == text) {
-                return Ok(Some(Val::Bool(true)));
-            }
-            at = index.next[at as usize];
-        }
-        Ok(Some(truth(if index.has_null { None } else { Some(false) })))
+        let mut hash = index.hasher.build_hasher();
+        val::hash_str(text, &mut hash);
+        Ok(Some(index.find(
+            items,
+            hash.finish(),
+            |item| matches!(item, Val::Str(s) if s == text),
+        )))
     }
+}
+
+/// How many lists a worker keeps an index of: a condition may test a few at a time.
+const LISTS_KEPT: usize = 8;
+
+struct ListSlot {
+    list: val::ListId,
+    probes: usize,
+    /// `Some(None)` once the budget refused the index: the list is scanned.
+    index: Option<Option<ListIndex>>,
+}
+
+/// Hash indexes of the lists a worker keeps testing `IN` against and that rows carry, such as
+/// one collected before a `MATCH`. In the worker's budget, which is charged for them.
+#[derive(Default)]
+pub(super) struct ListSets {
+    slots: Vec<ListSlot>,
+    /// The slot that the next new list takes when all are taken.
+    oldest: usize,
+}
+
+impl ListSets {
+    /// `None` means the caller should scan the list.
+    fn contains(
+        &mut self,
+        value: &Val,
+        list: &val::List,
+        budget: &Budget<'_>,
+    ) -> Result<Option<Val>, ExecError> {
+        let Some(slot) = self.slots.iter_mut().find(|slot| list.is(&slot.list)) else {
+            let new = ListSlot {
+                list: list.id(),
+                probes: 1,
+                index: None,
+            };
+            if self.slots.len() < LISTS_KEPT {
+                self.slots.push(new);
+            } else {
+                let old = std::mem::replace(&mut self.slots[self.oldest], new);
+                self.oldest = (self.oldest + 1) % LISTS_KEPT;
+                if let Some(Some(index)) = old.index {
+                    let credit = index.credit;
+                    drop(index);
+                    budget.release_cache(credit);
+                }
+            }
+            return Ok(None);
+        };
+        if slot.index.is_none() {
+            slot.probes += 1;
+            if slot.probes <= IN_SET_PROBES {
+                return Ok(None);
+            }
+            slot.index = Some(ListIndex::build(list, budget)?);
+        }
+        let Some(Some(index)) = &slot.index else {
+            return Ok(None);
+        };
+        let hash = index.hash(value);
+        Ok(Some(index.find(list, hash, |item| {
+            equals(value, item) == Some(true)
+        })))
+    }
+}
+
+/// [`membership`], by hash when `list` is long and tested again and again.
+fn is_member(value: &Val, list: &Val, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    if let Val::List(items) = list {
+        // What is inside a list or a map may be null, which makes the answer unknown.
+        let plain = !matches!(value, Val::Null | Val::List(_) | Val::Map(_) | Val::Path(_));
+        if plain && (IN_SET_MIN..u32::MAX as usize).contains(&items.len()) {
+            let mut sets = ctx.budget.list_sets.borrow_mut();
+            if let Some(found) = sets.contains(value, items, ctx.budget)? {
+                return Ok(found);
+            }
+        }
+    }
+    membership(value, list)
 }
 
 /// Cypher list membership: true on an equal element; otherwise null when the value
@@ -775,6 +956,9 @@ fn membership(value: &Val, list: &Val) -> Result<Val, ExecError> {
         Val::List(items) => items,
         other => return Err(type_error("IN", other)),
     };
+    if value.is_null() && !items.is_empty() {
+        return Ok(Val::Null);
+    }
     let mut unknown = false;
     for item in items {
         match equals(value, item) {
@@ -801,7 +985,7 @@ fn fits_integer(value: f64) -> bool {
 
 // Cypher keeps ties towards +infinity at precision zero, and away from zero
 // at positive precision. Splitting the scale avoids overflowing 10^precision.
-fn round_number(x: f64, precision: u32) -> f64 {
+pub fn round_number(x: f64, precision: u32) -> f64 {
     if !x.is_finite() || precision > 324 {
         return x;
     }
@@ -828,30 +1012,45 @@ fn round_number(x: f64, precision: u32) -> f64 {
     }
 }
 
-fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
+fn arith(a: Val, op: ArithOp, b: Val, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
     if a.is_null() || b.is_null() {
         return Ok(Val::Null);
     }
-    let overflow = || semantic("integer overflow");
+    let _scope = ctx.budget.scope();
+    let joined = |mut a: String, b: &str| {
+        admit(ctx, a.len().saturating_add(b.len()))?;
+        a.reserve_exact(b.len());
+        a.push_str(b);
+        Ok::<_, ExecError>(Val::Str(a))
+    };
+    let slots = |n: usize| admit(ctx, n.saturating_mul(std::mem::size_of::<Val>()));
+    let overflow = || ExecError::statement(ARITHMETIC, "integer overflow");
     Ok(match (op, a, b) {
         (ArithOp::Add, Val::List(mut a), Val::List(b)) => {
+            slots(a.len() + b.len())?;
+            a.reserve_exact(b.len());
             a.extend(b);
             Val::List(a)
         }
         (ArithOp::Add, Val::List(mut a), b) => {
+            slots(a.len() + 1)?;
+            a.reserve_exact(1);
             a.push(b);
             Val::List(a)
         }
         (ArithOp::Add, a, Val::List(b)) => {
-            let mut out = vec![a];
+            slots(b.len() + 1)?;
+            let mut out = Vec::with_capacity(b.len() + 1);
+            out.push(a);
             out.extend(b);
-            Val::List(out)
+            Val::List(out.into())
         }
         (op, a, b) if matches!(a, Val::Temporal(_)) || matches!(b, Val::Temporal(_)) => {
             temporal::arith(&a, op, &b)?
         }
-        (ArithOp::Add, Val::Str(a), b) => Val::Str(a + &text(&b)?),
-        (ArithOp::Add, a, Val::Str(b)) => Val::Str(text(&a)? + &b),
+        (ArithOp::Add, Val::Str(a), Val::Str(b)) => joined(a, &b)?,
+        (ArithOp::Add, Val::Str(a), b) => joined(a, &text(&b)?)?,
+        (ArithOp::Add, a, Val::Str(b)) => joined(text(&a)?, &b)?,
         (op, Val::Int(a), Val::Int(b)) => match op {
             ArithOp::Add => Val::Int(a.checked_add(b).ok_or_else(overflow)?),
             ArithOp::Sub => Val::Int(a.checked_sub(b).ok_or_else(overflow)?),
@@ -864,7 +1063,7 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
         },
         (op, a, b) => {
             let (Some(x), Some(y)) = (float(&a), float(&b)) else {
-                return Err(semantic(format!(
+                return Err(mismatch(format!(
                     "cannot apply arithmetic to {} and {}",
                     a.type_name(),
                     b.type_name()
@@ -955,7 +1154,7 @@ fn borrowed_index(base: &Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, 
         (base @ (Val::Map(_) | Val::Node(_) | Val::Rel(_)), Val::Str(key)) => {
             borrowed_property(base, &key, ctx)
         }
-        (base, index) => Err(semantic(format!(
+        (base, index) => Err(mismatch(format!(
             "cannot index {} with {}",
             base.type_name(),
             index.type_name()
@@ -979,7 +1178,7 @@ fn index_value(base: Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, Exec
             property(base, &key, ctx)?
         }
         (base, index) => {
-            return Err(semantic(format!(
+            return Err(mismatch(format!(
                 "cannot index {} with {}",
                 base.type_name(),
                 index.type_name()
@@ -988,7 +1187,12 @@ fn index_value(base: Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, Exec
     })
 }
 
-fn slice(base: Val, from: Option<Val>, to: Option<Val>) -> Result<Val, ExecError> {
+fn slice(
+    base: Val,
+    from: Option<Val>,
+    to: Option<Val>,
+    ctx: &Context<'_, '_>,
+) -> Result<Val, ExecError> {
     let items = match base {
         Val::Null => return Ok(Val::Null),
         Val::List(items) => items,
@@ -1007,13 +1211,15 @@ fn slice(base: Val, from: Option<Val>, to: Option<Val>) -> Result<Val, ExecError
         return Ok(Val::Null);
     };
     Ok(Val::List(if from >= to {
-        vec![]
+        Default::default()
     } else {
         let count = (to - from) as usize;
+        let _scope = ctx.budget.scope();
+        admit(ctx, count.saturating_mul(std::mem::size_of::<Val>()))?;
         // Collect may reuse the entire input allocation for a tiny slice.
         let mut out = Vec::with_capacity(count);
         out.extend(items.into_iter().skip(from as usize).take(count));
-        out
+        out.into()
     }))
 }
 
@@ -1032,6 +1238,54 @@ fn str_arg<'v>(v: &'v Val, what: &str) -> Result<Option<&'v str>, ExecError> {
         Val::Str(s) => Ok(Some(s)),
         other => Err(type_error(what, other)),
     }
+}
+
+/// `range(..)` of these expressions, one number at a time.
+pub(super) fn range(
+    args: &[Expr],
+    row: &[Val],
+    ctx: &Context<'_, '_>,
+) -> Result<impl Iterator<Item = Val>, ExecError> {
+    let args = args.iter().map(|arg| eval(arg, row, ctx));
+    let (_, values) = range_values(&args.collect::<Result<Vec<_>, _>>()?)?;
+    Ok(values)
+}
+
+/// How many values `range(from, to[, step])` has, and the values one by one.
+fn range_values(args: &[Val]) -> Result<(u128, impl Iterator<Item = Val>), ExecError> {
+    let name = "range";
+    arity(name, args, 2, 3)?;
+    let bound = |v: &Val| match v {
+        Val::Null | Val::Int(_) => int_arg(v, name),
+        Val::Float(f) if f.fract() == 0.0 => int_arg(v, name),
+        v => Err(ExecError::statement(
+            ARGUMENT,
+            format!("range does not accept {}", v.type_name()),
+        )),
+    };
+    let step = match args.get(2) {
+        Some(v) => {
+            bound(v)?.ok_or_else(|| ExecError::statement(ARGUMENT, "range step cannot be null"))?
+        }
+        None => 1,
+    };
+    let (Some(from), Some(to)) = (bound(&args[0])?, bound(&args[1])?) else {
+        return Err(ExecError::statement(
+            ARGUMENT,
+            "range bounds cannot be null",
+        ));
+    };
+    if step == 0 {
+        return Err(ExecError::statement(ARGUMENT, "range step cannot be zero"));
+    }
+    let count = if (step > 0 && from > to) || (step < 0 && from < to) {
+        0
+    } else {
+        ((to as i128 - from as i128) / step as i128 + 1) as u128
+    };
+    let (from, step) = (i128::from(from), i128::from(step));
+    let values = (0..count).map(move |n| Val::Int((from + n as i128 * step) as i64));
+    Ok((count, values))
 }
 
 fn arity(name: &str, args: &[Val], min: usize, max: usize) -> Result<(), ExecError> {
@@ -1060,9 +1314,19 @@ fn call(name: &str, args: &[Expr], row: &[Val], ctx: &Context<'_, '_>) -> Result
         .iter()
         .map(|e| eval(e, row, ctx))
         .collect::<Result<Vec<_>, _>>()?;
-    let result = function(name, values, ctx)?;
+    let result = {
+        let _scope = ctx.budget.scope();
+        function(name, values, ctx)?
+    };
     ctx.budget.charge(result.bytes())?;
     Ok(result)
+}
+
+/// What `trim` takes off: the whitespace of Java, as other Cypher engines do. It leaves the
+/// no-break spaces, which a text has on purpose, and takes the four ASCII separators.
+fn blank(c: char) -> bool {
+    matches!(c, '\u{1c}'..='\u{1f}')
+        || c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
 }
 
 fn numeric_boolean_conversion(name: &str, value: Val) -> Result<Val, ExecError> {
@@ -1091,7 +1355,15 @@ fn numeric_boolean_conversion(name: &str, value: Val) -> Result<Val, ExecError> 
         "tofloat" | "tofloatornull" => match value {
             Val::Int(i) => Val::Float(i as f64),
             Val::Float(f) => Val::Float(f),
-            Val::Str(s) => s.trim().parse::<f64>().map(Val::Float).unwrap_or(Val::Null),
+            Val::Str(s) => {
+                let s = s.trim();
+                // Rust also reads `inf`, `nan` and any case of them, which are words here.
+                let spelled = matches!(s.trim_start_matches(['+', '-']), "NaN" | "Infinity");
+                (spelled || s.bytes().any(|b| b.is_ascii_digit()))
+                    .then(|| s.parse().ok())
+                    .flatten()
+                    .map_or(Val::Null, Val::Float)
+            }
             Val::Null => Val::Null,
             _ if name == "tofloatornull" => Val::Null,
             other => return Err(type_error("toFloat", &other)),
@@ -1133,13 +1405,52 @@ fn split_parts<'a>(
         output.push(Val::Str(part.to_string()));
     }
     ctx.budget.check_deadline()?;
-    Ok(Val::List(output))
+    Ok(Val::List(output.into()))
+}
+
+/// Where the character `n` of `s` begins; the end of `s` when it has no more than `n`.
+fn char_offset(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map_or(s.len(), |(at, _)| at)
+}
+
+const NO_MAPS: &str = "a property cannot hold a map or a list of maps";
+
+/// Whether a map is in `value`, other than the one that `point()` makes.
+fn holds_map(value: &Val) -> bool {
+    match value {
+        Val::Map(map) => {
+            !(map.len() == 2
+                && ["latitude", "longitude"]
+                    .iter()
+                    .all(|k| map.contains_key(*k)))
+        }
+        Val::List(items) => items.iter().any(holds_map),
+        _ => false,
+    }
 }
 
 fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
-    let first = || args.first().cloned().unwrap_or(Val::Null);
     let one = |args: &[Val]| arity(name, args, 1, 1);
     Ok(match name {
+        strict::INTEGER | strict::PROPERTY | strict::PROPERTIES | strict::NOT_NULL => {
+            let value = args.swap_remove(0);
+            let refused = match (name, &value) {
+                (strict::INTEGER, Val::Float(_)) => Some((ARGUMENT, "range() takes integers")),
+                (strict::NOT_NULL, Val::Null) => Some((
+                    SEMANTIC,
+                    "a relationship cannot be merged on a property that is null",
+                )),
+                (strict::PROPERTY, value) if holds_map(value) => Some((TYPE, NO_MAPS)),
+                (strict::PROPERTIES, Val::Map(map)) if map.values().any(holds_map) => {
+                    Some((TYPE, NO_MAPS))
+                }
+                _ => None,
+            };
+            if let Some((code, message)) = refused {
+                return Err(ExecError::statement(code, format!("{message} (strict)")));
+            }
+            value
+        }
         "nullif" => {
             arity(name, &args, 2, 2)?;
             if equals(&args[0], &args[1]) == Some(true) {
@@ -1150,77 +1461,101 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "id" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Node(id) => Val::Int(id.0 as i64),
-                Val::Rel(rel) => Val::Int(rel.legacy_id()),
-                other => return Err(type_error("id", &other)),
+                Val::Node(id) => Val::Int(graph::shown_id(ctx, *id).0 as i64),
+                Val::Rel(rel) => Val::Int(graph::shown_rel(ctx, rel)),
+                other => return Err(type_error("id", other)),
             }
         }
         "elementid" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Node(id) if super::hybrid::is_virtual(id) => {
-                    Val::Str(super::hybrid::element_id(ctx, id)?)
+                Val::Node(id) if super::hybrid::is_virtual(*id) => {
+                    Val::Str(super::hybrid::element_id(ctx, *id)?)
                 }
-                Val::Rel(rel) if super::hybrid::is_virtual_rel(&rel) => {
-                    Val::Str(super::hybrid::rel_element_id(ctx, &rel)?)
+                Val::Rel(rel) if super::hybrid::is_virtual_rel(rel) => {
+                    Val::Str(super::hybrid::rel_element_id(ctx, rel)?)
                 }
-                Val::Node(id) => Val::Str(id.element_id()),
-                Val::Rel(rel) => Val::Str(rel.element_id()),
-                other => return Err(type_error("elementId", &other)),
+                Val::Node(id) => Val::Str(graph::shown_id(ctx, *id).element_id()),
+                Val::Rel(rel) => Val::Str(graph::shown_rel_element(ctx, rel)),
+                other => return Err(type_error("elementId", other)),
             }
         }
         "labels" => {
             one(&args)?;
-            match first() {
+            match args[0] {
                 Val::Null => Val::Null,
-                Val::Node(id) => Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())]),
-                other => return Err(type_error("labels", &other)),
+                // The id alone gives the label; only a query that wrote can have deleted the node.
+                Val::Node(id)
+                    if ctx.txn.estimated_memory_bytes() > 0
+                        && !super::hybrid::is_virtual(id)
+                        && !brainwire_store::graph::node_exists(ctx.txn, id)? =>
+                {
+                    return Err(graph::deleted("node"));
+                }
+                Val::Node(id) => {
+                    Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())].into())
+                }
+                ref other => return Err(type_error("labels", other)),
             }
         }
         "type" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
-                Val::Rel(rel) => Val::Str(graph::type_of(ctx, &rel)?.to_string()),
-                other => return Err(type_error("type", &other)),
+                Val::Rel(rel) => Val::Str(graph::type_of(ctx, rel)?.to_string()),
+                other => return Err(type_error("type", other)),
             }
         }
         "properties" => {
             one(&args)?;
-            properties(&first(), ctx)?
+            match args.pop().unwrap() {
+                map @ Val::Map(_) => map,
+                base => properties(&base, ctx)?,
+            }
         }
         "keys" => {
             one(&args)?;
-            match properties(&first(), ctx)? {
+            let map = match args.pop().unwrap() {
+                map @ Val::Map(_) => map,
+                base => properties(&base, ctx)?,
+            };
+            match map {
                 Val::Map(map) => Val::List(map.into_keys().map(Val::Str).collect()),
                 _ => Val::Null,
             }
         }
         "startnode" | "endnode" => {
             one(&args)?;
-            match first() {
+            match &args[0] {
                 Val::Null => Val::Null,
                 Val::Rel(rel) => Val::Node(if name == "startnode" {
                     rel.source
                 } else {
                     rel.target
                 }),
-                other => return Err(type_error(name, &other)),
+                other => return Err(type_error(name, other)),
             }
         }
         "nodes" | "relationships" | "length" => {
             one(&args)?;
-            match first() {
+            let slots = |n: usize| admit(ctx, n.saturating_mul(std::mem::size_of::<Val>()));
+            match &args[0] {
                 Val::Null => Val::Null,
                 Val::Path(path) => match name {
-                    "nodes" => Val::List(path.nodes.iter().copied().map(Val::Node).collect()),
-                    "relationships" => Val::List(path.rels.iter().copied().map(Val::Rel).collect()),
+                    "nodes" => {
+                        slots(path.nodes.len())?;
+                        Val::List(path.nodes.iter().copied().map(Val::Node).collect())
+                    }
+                    "relationships" => {
+                        slots(path.rels.len())?;
+                        Val::List(path.rels.iter().copied().map(Val::Rel).collect())
+                    }
                     _ => Val::Int(path.rels.len() as i64),
                 },
-                other => return Err(type_error(name, &other)),
+                other => return Err(type_error(name, other)),
             }
         }
         "size" => {
@@ -1266,16 +1601,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "tostring" | "tostringornull" => {
             one(&args)?;
-            match first() {
+            match args.pop().unwrap() {
                 Val::Null => Val::Null,
                 Val::Temporal(t) => Val::Str(t.to_string()),
-                v @ (Val::Str(_) | Val::Int(_) | Val::Float(_) | Val::Bool(_)) => {
-                    Val::Str(text(&v)?)
-                }
-                other if name == "tostringornull" => {
-                    let _ = other;
-                    Val::Null
-                }
+                v @ Val::Str(_) => v,
+                v @ (Val::Int(_) | Val::Float(_) | Val::Bool(_)) => Val::Str(text(&v)?),
+                _ if name == "tostringornull" => Val::Null,
                 other => return Err(type_error("toString", &other)),
             }
         }
@@ -1294,7 +1625,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                         "tointegerlist" => "tointegerornull",
                         _ => "tofloatornull",
                     };
-                    for item in &mut items {
+                    for item in items.iter_mut() {
                         ctx.budget.check_deadline()?;
                         let value = std::mem::replace(item, Val::Null);
                         *item = numeric_boolean_conversion(scalar, value)?;
@@ -1309,14 +1640,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             let Some(s) = str_arg(&args[0], name)? else {
                 return Ok(Val::Null);
             };
-            Val::Str(
-                match name {
-                    "trim" => s.trim(),
-                    "ltrim" => s.trim_start(),
-                    _ => s.trim_end(),
-                }
-                .to_string(),
-            )
+            let kept = match name {
+                "trim" => s.trim_matches(blank),
+                "ltrim" => s.trim_start_matches(blank),
+                _ => s.trim_end_matches(blank),
+            };
+            copy(kept, ctx)?
         }
         "replace" => {
             arity(name, &args, 3, 3)?;
@@ -1376,13 +1705,14 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 None => None,
             };
             if start < 0 || length.is_some_and(|n| n < 0) {
-                return Err(semantic("substring bounds must be nonnegative"));
+                return Err(ExecError::statement(
+                    ARGUMENT,
+                    "substring bounds must be nonnegative",
+                ));
             }
-            let chars = s.chars().skip(start as usize);
-            Val::Str(match length {
-                Some(n) => chars.take(n as usize).collect(),
-                None => chars.collect(),
-            })
+            let s = &s[char_offset(s, start as usize)..];
+            let end = length.map_or(s.len(), |n| char_offset(s, n as usize));
+            copy(&s[..end], ctx)?
         }
         "left" | "right" => {
             arity(name, &args, 2, 2)?;
@@ -1390,15 +1720,19 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 return Ok(Val::Null);
             };
             if n < 0 {
-                return Err(semantic(format!("{name} length must be nonnegative")));
+                return Err(ExecError::statement(
+                    ARGUMENT,
+                    format!("{name} length must be nonnegative"),
+                ));
             }
             let count = s.chars().count();
             let n = (n as usize).min(count);
-            Val::Str(if name == "left" {
-                s.chars().take(n).collect()
+            let kept = if name == "left" {
+                &s[..char_offset(s, n)]
             } else {
-                s.chars().skip(count - n).collect()
-            })
+                &s[char_offset(s, count - n)..]
+            };
+            copy(kept, ctx)?
         }
         "split" => {
             arity(name, &args, 2, 2)?;
@@ -1421,7 +1755,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match args.pop().unwrap() {
                 Val::Null => Val::Null,
-                Val::Str(s) => Val::Str(s.chars().rev().collect()),
+                Val::Str(s) => {
+                    admit(ctx, s.len())?;
+                    let mut out = String::with_capacity(s.len());
+                    out.extend(s.chars().rev());
+                    Val::Str(out)
+                }
                 Val::List(mut items) => {
                     items.reverse();
                     Val::List(items)
@@ -1444,22 +1783,27 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 let precision = u32::try_from(precision)
                     .ok()
                     .filter(|precision| *precision <= i32::MAX as u32)
-                    .ok_or_else(|| semantic("round precision must be between 0 and 2147483647"))?;
+                    .ok_or_else(|| {
+                        ExecError::statement(
+                            ARGUMENT,
+                            "round precision must be between 0 and 2147483647",
+                        )
+                    })?;
                 Val::Float(round_number(x, precision))
             }
         }
         "abs" | "ceil" | "floor" | "sqrt" | "sign" | "exp" | "log" | "log10" => {
             arity(name, &args, 1, 2)?;
-            match (name, first()) {
+            match (name, &args[0]) {
                 (_, Val::Null) => Val::Null,
                 ("abs", Val::Int(i)) => Val::Int(
                     i.checked_abs()
-                        .ok_or_else(|| semantic("integer overflow"))?,
+                        .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow"))?,
                 ),
                 ("sign", Val::Int(i)) => Val::Int(i.signum()),
                 (_, v) => {
-                    let Some(x) = float(&v) else {
-                        return Err(type_error(name, &v));
+                    let Some(x) = float(v) else {
+                        return Err(type_error(name, v));
                     };
                     match name {
                         "abs" => Val::Float(x.abs()),
@@ -1485,57 +1829,33 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             match args.pop().unwrap() {
                 Val::Null => Val::Null,
                 Val::List(mut items) => match name {
-                    "head" => items.into_iter().next().unwrap_or(Val::Null),
-                    "last" => items.pop().unwrap_or(Val::Null),
-                    _ => Val::List(items.into_iter().skip(1).collect()),
+                    "head" => items.first().cloned().unwrap_or(Val::Null),
+                    "last" => items.last().cloned().unwrap_or(Val::Null),
+                    _ => {
+                        if !items.is_empty() {
+                            items.remove(0);
+                        }
+                        Val::List(items)
+                    }
                 },
                 other => return Err(type_error(name, &other)),
             }
         }
         "range" => {
-            arity(name, &args, 2, 3)?;
-            let step = match args.get(2) {
-                Some(v) => {
-                    int_arg(v, name)?.ok_or_else(|| semantic("range step cannot be null"))?
-                }
-                None => 1,
-            };
-            let (Some(from), Some(to)) = (int_arg(&args[0], name)?, int_arg(&args[1], name)?)
-            else {
-                return Err(semantic("range bounds cannot be null"));
-            };
-            if step == 0 {
-                return Err(semantic("range step cannot be zero"));
-            }
-            let count = if (step > 0 && from > to) || (step < 0 && from < to) {
-                0
-            } else {
-                ((to as i128 - from as i128) / step as i128 + 1) as u128
-            };
+            let (count, values) = range_values(&args)?;
             ctx.budget.charge(
                 usize::try_from(count)
                     .unwrap_or(usize::MAX)
                     .saturating_mul(std::mem::size_of::<Val>()),
             )?;
-            let mut out = Vec::with_capacity(count as usize);
-            let mut current = from as i128;
-            for _ in 0..count {
-                out.push(Val::Int(current as i64));
-                current += step as i128;
-            }
-            Val::List(out)
+            Val::List(values.collect())
         }
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),
         "rand" => {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let mut x = u64::from(nanos) ^ 0x9E37_79B9_7F4A_7C15;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            Val::Float((x >> 11) as f64 / (1u64 << 53) as f64)
+            // The low half of a random UUID holds 62 random bits under its two variant bits.
+            let random = uuid::Uuid::new_v4().as_u128() as u64 & (u64::MAX >> 11);
+            Val::Float(random as f64 / (1u64 << 53) as f64)
         }
         "timestamp" => {
             arity(name, &args, 0, 0)?;
@@ -1553,6 +1873,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     Val::Int(_) => "INTEGER NOT NULL",
                     Val::Float(_) => "FLOAT NOT NULL",
                     Val::Str(_) => "STRING NOT NULL",
+                    Val::Bytes(_) => "BYTEARRAY NOT NULL",
                     Val::List(_) => "LIST<ANY> NOT NULL",
                     Val::Map(_) => "MAP NOT NULL",
                     Val::Node(_) => "NODE NOT NULL",
@@ -1621,7 +1942,10 @@ pub(super) fn limit(expr: &Expr, ctx: &Context<'_, '_>) -> Result<usize, ExecErr
         Value::Int(n) if n >= 0 => {
             usize::try_from(n).map_err(|_| semantic("LIMIT exceeds platform capacity"))
         }
-        _ => Err(semantic("SKIP and LIMIT need a nonnegative integer")),
+        _ => Err(ExecError::statement(
+            SYNTAX,
+            "SKIP and LIMIT need a nonnegative integer",
+        )),
     }
 }
 
@@ -1767,6 +2091,56 @@ mod regex_cache_tests {
             let roomy = budget(1 << 20);
             assert!(probe(&sets, &params, &roomy, "m7").is_none());
             assert_eq!(sets.builds("l"), 1);
+        }
+
+        fn found(b: &Budget<'_>, value: Val, list: &val::List) -> Option<Val> {
+            b.list_sets.borrow_mut().contains(&value, list, b).unwrap()
+        }
+
+        #[test]
+        fn lists_of_rows_are_indexed_once_charged_and_given_back() {
+            let b = budget(1 << 20);
+            let list: val::List = (0..100).map(Val::Int).collect();
+            for _ in 0..IN_SET_PROBES {
+                assert!(found(&b, Val::Int(7), &list).is_none());
+            }
+            assert_eq!(b.retained(), 0);
+            for _ in 0..3 {
+                // Any row's copy is the same list.
+                assert_eq!(
+                    found(&b, Val::Float(7.0), &list.clone()),
+                    Some(truth(Some(true)))
+                );
+                assert_eq!(found(&b, Val::Int(-1), &list), Some(truth(Some(false))));
+                assert_eq!(b.retained(), 100 * 48 + 256);
+            }
+            // A changed copy is another list.
+            let mut changed = list.clone();
+            changed.push(Val::Null);
+            for _ in 0..IN_SET_PROBES {
+                assert!(found(&b, Val::Int(-1), &changed).is_none());
+            }
+            assert_eq!(found(&b, Val::Int(-1), &changed), Some(Val::Null));
+            assert_eq!(found(&b, Val::Int(-1), &list), Some(truth(Some(false))));
+            // Others take the places of both.
+            for n in 0..LISTS_KEPT {
+                found(
+                    &b,
+                    Val::Int(0),
+                    &(0..100 + n as i64).map(Val::Int).collect(),
+                );
+            }
+            assert_eq!(b.retained(), 0);
+        }
+
+        #[test]
+        fn a_refused_list_index_is_not_retried() {
+            let b = budget(100);
+            let list: val::List = (0..100).map(Val::Int).collect();
+            for _ in 0..100 {
+                assert!(found(&b, Val::Int(7), &list).is_none());
+            }
+            assert_eq!(b.retained(), 0);
         }
     }
 }

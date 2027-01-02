@@ -6,7 +6,7 @@ pub(crate) fn run(directory: &Path, graph: &str) -> Result<(), String> {
     initialize(directory, graph)?;
     println!("Created policy.json, admin.json and health.json; no credentials printed.");
     println!(
-        "Set BRAINWIRE_SERVER_AUTH_FILE to policy.json and restart the server to load grants."
+        "Set BRAINWIRE_SERVER_AUTH_FILE to policy.json. A server that already uses this path loads it by itself."
     );
     Ok(())
 }
@@ -20,18 +20,16 @@ fn initialize(directory: &Path, graph: &str) -> Result<(), String> {
         io::{Read, Write},
         os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     };
-    if graph.is_empty()
-        || graph.len() > 128
-        || !graph
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    {
-        return Err("invalid graph name".into());
-    }
     let mut clients = Vec::new();
     let mut principals = Vec::new();
     let mut random = File::open("/dev/urandom").map_err(|_| "cannot open OS random source")?;
     for (name, access, instance_admin) in [("admin", "write", true), ("health", "read", false)] {
+        // A probe reads one graph: no reason for its token to open them all.
+        let granted = if graph.ends_with('*') && !instance_admin {
+            "default"
+        } else {
+            graph
+        };
         let mut bytes = [0u8; 32];
         random
             .read_exact(&mut bytes)
@@ -42,12 +40,11 @@ fn initialize(directory: &Path, graph: &str) -> Result<(), String> {
             .collect::<String>();
         let verifier = format!("{:x}", Sha256::digest(token.as_bytes()));
         clients.push((name, json!({"principal": name, "credentials": token})));
-        principals.push(json!({"id": name, "token_sha256": verifier, "graphs": {graph: access}, "instance_admin": instance_admin}));
+        principals.push(json!({"id": name, "token_sha256": verifier, "graphs": {granted: access}, "instance_admin": instance_admin}));
     }
     let policy = json!({"principals": principals});
     let encoded = serde_json::to_vec(&policy).map_err(|_| "cannot encode authentication policy")?;
-    brainwire_bolt::auth::AuthPolicy::from_json(&encoded)
-        .map_err(|_| "invalid generated authentication policy")?;
+    brainwire_bolt::auth::AuthPolicy::from_json(&encoded).map_err(|_| "invalid graph name")?;
     DirBuilder::new()
         .mode(0o700)
         .create(directory)
@@ -141,9 +138,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_prefix_covers_later_graphs_for_the_admin_alone() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("auth");
+        initialize(&directory, "*").unwrap();
+        let policy: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("policy.json")).unwrap()).unwrap();
+        assert_eq!(
+            policy["principals"][0]["graphs"],
+            serde_json::json!({"*": "write"})
+        );
+        assert_eq!(
+            policy["principals"][1]["graphs"],
+            serde_json::json!({"default": "read"})
+        );
+    }
+
+    #[test]
     fn invalid_graph_does_not_create_files() {
         let temporary = tempfile::tempdir().unwrap();
-        for graph in ["", "../other", "default graph", &"x".repeat(129)] {
+        for graph in ["", "../other", "default graph", "*x", &"x".repeat(129)] {
             let directory = temporary.path().join("auth");
             assert!(initialize(&directory, graph).is_err());
             assert!(!directory.exists());

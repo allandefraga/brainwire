@@ -24,7 +24,9 @@ The equivalent TOML options are `server.tls_cert_file` and
 `server.tls_key_file`. Set both together. The configured listener accepts TLS
 1.2 and 1.3 and starts Bolt negotiation after successful TLS setup. With no
 certificate and key configured, the listener serves plaintext. Rotate the
-certificate or key by replacing the files and restarting the server. Raft peer
+certificate or key by replacing the files: the running server reads them again every 5
+seconds and shows the new certificate to new connections; open ones go on. A certificate that
+does not match the key yet is ignored, with a warning, until both are in place. Raft peer
 TLS has its own configuration.
 
 Python's `bolt+s://` validates certificates against its trust store. For a
@@ -237,9 +239,10 @@ with connect(
 
 The example checks pooled sockets idle for 30 seconds before reuse. This is
 below the proxy's 60-second idle timeout and the native server's 300-second IO
-default. A query that runs longer than the proxy's inactivity limit can lose
-its connection even while the engine continues working. If no acknowledgement
-arrives, treat the mutation outcome as unknown and reconcile durable IDs or
+default. A query that runs longer than the proxy's inactivity limit keeps its
+connection: the server sends an empty chunk every 10 seconds
+([limits](connection-limits.md#connections-behind-a-proxy)). If no acknowledgement
+arrives for another reason, treat the mutation outcome as unknown and reconcile durable IDs or
 checkpoints before retrying. Proxy expiry is not native query cancellation or
 graceful drain.
 

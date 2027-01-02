@@ -217,9 +217,9 @@ fn a_read_that_sent_a_row_is_never_run_again() {
 fn a_heavy_read_that_waits_for_slow_ones_does_not_hold_up_the_others() {
     let f = fixture();
     // Needs almost the whole pool, in one list.
-    const ALL: &str = "UNWIND range(0, 99) AS a UNWIND range(1, 450) AS b \
+    const ALL: &str = "UNWIND range(0, 99) AS a UNWIND range(1, 600) AS b \
                        WITH collect(a * b) AS ids RETURN size(ids)";
-    assert_eq!(f.read(ALL), 45_000);
+    assert_eq!(f.read(ALL), 60_000);
     let peak = f.pool.usage().peak_bytes;
     assert!(peak > POOL / 4 * 3, "{peak}");
     // Never waits itself, like a result that a slow client reads: not everybody is stuck.
@@ -233,7 +233,7 @@ fn a_heavy_read_that_waits_for_slow_ones_does_not_hold_up_the_others() {
         assert!(asked.elapsed() < Duration::from_secs(10));
         assert!(!heavy.is_finished());
         drop(holder);
-        assert_eq!(heavy.join().unwrap(), 45_001);
+        assert_eq!(heavy.join().unwrap(), 60_001);
     });
     assert_eq!(f.pool.usage().waits_refused, 0);
 }
@@ -397,4 +397,70 @@ fn results_kept_across_runs_stay_counted_until_released() {
     open.results_released();
     assert_eq!(f.pool.usage().reserved_bytes, 0);
     assert_eq!(f.read(HEAVY), 20_000);
+}
+
+/// Together these need several times the pool. The first statement of a transaction was not
+/// answered yet, so one that must give way throws its changes away and writes them again.
+#[test]
+fn many_large_writes_at_once_are_all_written_once() {
+    let f = fixture();
+    const ROWS: i64 = 3_000;
+    let mut seed = f.begin(None);
+    seed.run("CREATE (:T {entity_id: 'sum', n: 0})", &BTreeMap::new())
+        .unwrap();
+    seed.commit().unwrap();
+    let write = |own: i64| {
+        let query = "MERGE (s:T {entity_id: 'sum'}) SET s.n = s.n + 1 WITH s \
+                     UNWIND range(1, $rows) AS i \
+                     MERGE (t:T {entity_id: toString($own) + '-' + toString(i)}) SET t.n = $own \
+                     RETURN count(t)";
+        let params = BTreeMap::from([
+            ("rows".into(), Value::Int(ROWS)),
+            ("own".into(), Value::Int(own)),
+        ]);
+        loop {
+            let mut tx = f.begin(None).taking_turns();
+            let out = tx.run(query, &params).unwrap();
+            assert_eq!(int(&out.rows[0][0]), ROWS);
+            match tx.commit() {
+                Ok(_) => break,
+                Err(ExecError::Conflict) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    write(0);
+    assert!(f.pool.usage().peak_bytes > POOL / 3, "too small to matter");
+    std::thread::scope(|scope| {
+        for own in 1..=12 {
+            let write = &write;
+            scope.spawn(move || write(own));
+        }
+    });
+    assert_eq!(f.read("MATCH (s:T {entity_id: 'sum'}) RETURN s.n"), 13);
+    assert_eq!(f.read("MATCH (t:T) RETURN count(t)"), 13 * ROWS + 1);
+    let usage = f.pool.usage();
+    assert_eq!((usage.reserved_bytes, usage.waits_refused), (0, 0));
+}
+
+/// The client has the answer of its first statement, so the second runs once.
+#[test]
+fn a_later_write_of_a_transaction_that_must_give_way_is_refused() {
+    let mut f = fixture();
+    f.pool = Arc::new(QueryMemoryPool::new(POOL));
+    f.pool.set_admission_wait(Duration::from_millis(300));
+    let _holder = f.hold(POOL * 9 / 10);
+    let mut tx = f.begin(None).taking_turns();
+    tx.run("CREATE (:T {entity_id: 'first'})", &BTreeMap::new())
+        .unwrap();
+    let error = tx
+        .run(
+            "UNWIND range(1, 20000) AS i CREATE (:T {entity_id: toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ExecError::MemoryPoolExhausted { .. }),
+        "{error}"
+    );
 }

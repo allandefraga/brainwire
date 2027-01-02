@@ -20,10 +20,9 @@ SOURCE_PREFIX = f"{REPOSITORY}/blob/main/"
 IMAGE_TYPES = {".gif", ".jpeg", ".jpg", ".png", ".webp"}
 README_SECTIONS = {
     "quickstart": "start",
-    "try-a-connection-with-docker": "docker-quickstart",
-    "connect-a-python-application-optional": "python",
-    "try-agent-context": "agent-memory",
-    "explore-in-the-terminal": "terminal",
+    "try-a-connection-with-docker": "start",
+    "start-the-docker-server": "start",
+    "connect-a-python-application": "start",
     "current-limits": "limits",
 }
 
@@ -83,7 +82,7 @@ def render_guide(markdown: MarkdownIt, source: Path, page: Path, guides: dict[Pa
                     suffix += 1
                 ids.add(slug)
                 token.attrSet("id", slug)
-                if token.tag in {"h2", "h3"}:
+                if token.tag == "h2":
                     headings[slug] = label
         for child in token.children or []:
             attribute = {"link_open": "href", "image": "src"}.get(child.type)

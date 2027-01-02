@@ -14,6 +14,8 @@ sorted by CF name and key with length-prefixed CF/key and tagged optional value.
 SHA-256 binds the complete encoding, including its index. Decoding rejects
 truncation, trailing bytes, unsupported versions, invalid operations and
 noncanonical order; announced lengths/counts are checked before copying.
+Version 2 is the same encoding with a row that holds a date, a time or a duration:
+a replica too old to read one refuses the batch.
 
 Default bounds are 100,000 mutations, 64 MiB canonical bytes, 64 KiB keys and
 16 MiB values. These do not define RSS or total process memory. The caller already
@@ -40,8 +42,8 @@ Apply-only stores must not perform independent writes. Quorum transactions stage
 allocator counters in the exported overlay and invalidate local allocator caches
 after apply. Per-graph compare-and-set revisions reject stale leader proposals;
 request identities distinguish crash replay from a separate identical mutation.
-The quorum implementation retains its entire log; snapshot transfer, compaction,
-dynamic membership and replacement of a permanently erased voter remain pending.
+The [quorum guide](quorum-replication.md) says how a voter gets a copy of the leader when the
+log no longer reaches back.
 
 ```sh
 cargo test -p brainwire-store --test replicated_apply --locked --offline

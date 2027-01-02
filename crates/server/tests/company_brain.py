@@ -178,7 +178,7 @@ async def verify_mcp(uri, auth, writer_auth, first, third, *, installed=False):
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "brainwire.mcp_server", "--uri", uri, "--database", "company_demo",
-              "--auth-file", str(auth / "reader.json")],
+              "--auth-file", str(auth / "reader.json"), "--allow-cypher"],
         cwd=tempfile.gettempdir() if installed else str(ROOT),
         env={} if installed else {"PYTHONPATH": str(ROOT)},
     )
@@ -188,8 +188,17 @@ async def verify_mcp(uri, auth, writer_auth, first, third, *, installed=False):
                 await client.initialize()
                 tools = await client.list_tools()
                 assert {tool.name for tool in tools.tools} == {
+                    "brainwire_schema", "brainwire_search", "brainwire_cypher",
                     "brainwire_nodes", "brainwire_search_text", "brainwire_neighbors", "brainwire_evidence"
                 }
+
+                async def answer(tool, **arguments):
+                    result = await client.call_tool(tool, arguments)
+                    assert not result.is_error
+                    return json.loads(result.content[0].text)
+
+                refused = await answer("brainwire_cypher", query="MATCH (n:Source) SET n.title = 'x'")
+                assert refused["error"]["code"] == "access_denied", refused
                 async def visible_sources():
                     result = await client.call_tool("brainwire_nodes", {
                         "label": "Source", "entity_ids": [first["source_id"], third["source_id"]],
@@ -201,6 +210,11 @@ async def verify_mcp(uri, auth, writer_auth, first, third, *, installed=False):
                     return {record["entity_id"] for record in payload["context"]["records"]}
 
                 async def verify_source_context(visible):
+                    ids = [row["id"] for row in (await answer("brainwire_cypher",
+                        query="MATCH (s:Source) RETURN s.entity_id AS id"))["context"]["rows"]]
+                    assert ids == ([first["source_id"]] if visible else []), "hidden or revoked query result"
+                    schema = (await answer("brainwire_schema", label="Source"))["context"]
+                    assert ("title" in schema["found_properties"]) == visible, schema
                     result = await client.call_tool("brainwire_search_text", {
                         "label": "Source", "text": "E", "field": "title",
                         "entity_ids": [first["source_id"], third["source_id"]],

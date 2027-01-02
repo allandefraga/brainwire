@@ -1,0 +1,34 @@
+# Three voters: see README.md. Not run on a cluster yet, only rendered and checked.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../kubernetes-public-release
+  - disruption-budget.yaml
+# A changed setting gives the map a new name, and the voters restart one at a time.
+configMapGenerator:
+  - name: brainwire-quorum
+    literals:
+      - BRAINWIRE_AVAILABILITY_MODE=quorum
+      - BRAINWIRE_AVAILABILITY_CLUSTER_ID=brainwire
+      - BRAINWIRE_AVAILABILITY_LISTEN=0.0.0.0:19000
+      - BRAINWIRE_AVAILABILITY_TOKEN_FILE=/run/peers/token
+      - BRAINWIRE_AVAILABILITY_TLS_CERT_FILE=/run/peers/tls.crt
+      - BRAINWIRE_AVAILABILITY_TLS_KEY_FILE=/run/peers/tls.key
+      - BRAINWIRE_AVAILABILITY_TLS_CA_FILE=/run/peers/ca.crt
+      # Clients of other namespaces need the full names after the slash:
+      # brainwire-0.brainwire.NAMESPACE.svc.cluster.local:7687
+      - BRAINWIRE_QUORUM_PEERS=1=brainwire-0.brainwire:19000/brainwire-0.brainwire:7687,2=brainwire-1.brainwire:19000/brainwire-1.brainwire:7687,3=brainwire-2.brainwire:19000/brainwire-2.brainwire:7687
+patches:
+  - path: voters.yaml
+# The pinned image is written once, in ../kubernetes-public-release.
+replacements:
+  - source:
+      kind: StatefulSet
+      name: brainwire
+      fieldPath: spec.template.spec.containers.[name=brainwire].image
+    targets:
+      - select:
+          kind: StatefulSet
+          name: brainwire
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=provision].image

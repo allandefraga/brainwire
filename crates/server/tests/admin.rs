@@ -34,12 +34,11 @@ fn check_audits_only_the_named_existing_graph() {
     assert!(!Database::open(&target, &resources)
         .unwrap()
         .has_relationship_index_format());
-    let startup = command(&dir).args(["db", "list"]).output().unwrap();
-    assert!(
-        !startup.status.success(),
-        "opening all graphs must still reject corruption"
-    );
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("broken"));
+    // Listed without the damaged one, and never as if nothing were wrong.
+    let listed = command(&dir).args(["db", "list"]).output().unwrap();
+    assert!(!listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("healthy"));
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("damaged, not listed: broken"));
 }
 
 #[test]
@@ -300,6 +299,73 @@ fn applying_an_ontology_without_a_previous_label_preserves_existing_graph_data()
     assert!(stats.status.success(), "{stats:?}");
     let stats: serde_json::Value = serde_json::from_slice(&stats.stdout).unwrap();
     assert_eq!(stats["nodes"], 1);
+}
+
+#[test]
+fn a_dry_run_lists_what_an_ontology_changes_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ontology = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+    ontology(
+        "one.json",
+        r#"{"version":"1","nodes":[{"label":"Customer","properties":["name","city"],
+            "indexed_fields":["name"]}]}"#,
+    );
+    ontology(
+        "two.json",
+        r#"{"version":"2","nodes":[
+            {"label":"Customer","properties":["name","city","email"],"indexed_fields":["email"],
+             "description":"Someone who buys"},
+            {"label":"Order","properties":["total"]}],
+            "edges":[{"type":"PLACED","from":{"label":"Customer"},"to":{"label":"Order"}}]}"#,
+    );
+    ontology(
+        "wrong.json",
+        r#"{"version":"3","nodes":[],"edges":[{"type":"X","from":{"label":"A"},"to":{"label":"B"}}]}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = command(&dir).args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (out.status.success(), text)
+    };
+    let schema = || run(&["db", "schema", "research", "--json"]).1;
+    let plan = |file| run(&["db", "apply-ontology", "research", file, "--dry-run"]);
+    assert!(run(&["db", "create", "research", "--ontology", "one.json"]).0);
+    let before = schema();
+    assert_eq!(
+        plan("one.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "\
++ Customer: property email
++ Customer: index on email
++ Customer: description \"Someone who buys\"
+- Customer: index on name
++ label Order
++ Order: property total
++ relationship type PLACED
++ PLACED: (Customer)-->(Order)
+8 change(s) to research; nothing was written
+"
+            .into()
+        )
+    );
+    assert!(!plan("wrong.json").0);
+    assert_eq!(schema(), before);
+    assert!(run(&["db", "apply-ontology", "research", "two.json"]).0);
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
 }
 
 #[test]
@@ -633,4 +699,52 @@ fn checkpoint_cli_refuses_overwrite_and_reopens_independent_graph() {
         serde_json::from_slice::<serde_json::Value>(&reopened.stdout).unwrap()["rows"],
         serde_json::json!([["one"]])
     );
+}
+
+#[test]
+fn acl_verify_tells_its_outcomes_apart_by_exit_code() {
+    use brainwire_store::db::{Database, Resources, StoreConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let db = Database::open(&dir.path().join("data/tickets"), &resources).unwrap();
+    let mapping = r#"{"version":"1","nodes":[{"label":"Ticket","properties":["title"]}]}"#;
+    db.apply_ontology(&serde_json::from_str(mapping).unwrap())
+        .unwrap();
+    // Without an ACL, so hidden from every restricted reader.
+    let create = "CREATE (:Ticket {entity_id: 'private-key', title: 'private title'})";
+    brainwire_cypher::execute(&db, create, &Default::default()).unwrap();
+    let policy = dir.path().join("policy.json");
+    let token = "c".repeat(64);
+    let login = serde_json::json!({"id": "ana", "token_sha256": token, "graphs": {"tickets": "read"},
+        "instance_admin": false, "node_visibility": {"principals": ["ana"]}});
+    std::fs::write(
+        &policy,
+        serde_json::json!({ "principals": [login] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("q.cypher"), "RETURN 1;").unwrap();
+    let verify = |more: &[&str]| {
+        let output = command(&dir)
+            .args(["acl", "verify", "tickets", "--as", "ana"])
+            .args(more)
+            .env("BRAINWIRE_SERVER_AUTH_FILE", &policy)
+            .output()
+            .unwrap();
+        let text = [&output.stdout[..], &output.stderr[..]].concat();
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            !text.contains("private") && !text.contains(&token),
+            "{text}"
+        );
+        (output.status.code().unwrap(), text)
+    };
+    let (code, text) = verify(&[]);
+    assert!(code == 1 && text.contains("error:"), "{text}");
+    drop(db);
+    let (code, text) = verify(&["--json"]);
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(code == 0 && report["different"] == 0, "{text}");
+    assert!(report["sensitive"].as_u64().unwrap() > 0, "{text}");
+    let (code, text) = verify(&["--queries", "q.cypher"]);
+    assert!(code == 4 && text.contains("NOTHING WAS TESTED"), "{text}");
 }

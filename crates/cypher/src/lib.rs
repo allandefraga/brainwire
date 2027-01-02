@@ -7,20 +7,27 @@
 //! into the AST in `ast`. The executor (Task 4) walks
 //! that AST against one atomic store transaction.
 
+#[macro_use(eprintln)]
+extern crate brainwire_core;
+
 pub mod ast;
 pub mod functions;
 pub mod lexer;
 pub mod parser;
 pub mod procnames;
+pub mod shape;
+mod strict;
+#[cfg(debug_assertions)]
+mod tck;
 
 pub use brainwire_core::acl::ReadVisibility;
-pub use parser::{parse, ParseError};
+pub use parser::{limit_query_text, parse, ParseError};
 
 pub mod exec;
 pub use exec::{
-    configure_spill, execute, execute_with_limits, float_text, run_catalog_query, spill_bytes,
-    spill_files_created, ExecError, ExecutionLimits, ExternalQueryBudget, LazyRun, NodeOut, Out,
-    PathOut, PreparedReplication, QueryAccess, QueryMemoryPool, QueryMemoryUsage, QueryOutput,
-    QueryStream, QueryTransaction, QueryTransactionState, RelationshipOut, RunOutput,
-    RESULT_TOO_LARGE,
+    configure_spill, execute, execute_with_limits, explain_prefix, float_text, only_reads,
+    round_number, run_catalog_query, run_without_graph, spill_bytes, spill_files_created,
+    ExecError, ExecutionLimits, ExternalQueryBudget, LazyRun, NodeOut, Out, Parsed, PathOut,
+    PreparedReplication, QueryAccess, QueryMemoryPool, QueryMemoryUsage, QueryOutput, QueryStream,
+    QueryTransaction, QueryTransactionState, RelationshipOut, RunOutput, RESULT_TOO_LARGE,
 };

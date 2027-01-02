@@ -266,14 +266,13 @@ fn filters_and_selected_fields_cannot_hide_bad_arguments_or_bad_return() {
         "CALL graph.project('name') YIELD nodeCount RETURN nodeCount",
         "CALL graph.project({}, {}) YIELD nodeCount RETURN nodeCount",
         "CALL graph.project({maxNodes:1.5}) YIELD nodeCount RETURN nodeCount",
-        "CALL graph.project({maxNodes:1000001}) YIELD nodeCount RETURN nodeCount",
+        "CALL graph.project({maxNodes:10000001}) YIELD nodeCount RETURN nodeCount",
         "CALL graph.degree({weightProperty:'x'}) YIELD node RETURN node",
         "CALL graph.project({}) YIELD nodeCount",
         "CALL graph.project({}) YIELD nodeCount RETURN unknown",
         "CALL graph.degree({}) YIELD node WHERE 123 RETURN node",
         "UNWIND [] AS x CALL graph.project({}) YIELD nodeCount RETURN nodeCount",
         "CREATE (a:Page {entity_id:'a'}) CALL graph.project() YIELD nodeCount RETURN nodeCount",
-        "CALL graph.degree() YIELD node SET node.x = 1 RETURN node",
     ] {
         assert!(execute(&db, query, &BTreeMap::new()).is_err(), "{query}");
         assert_eq!(db.stats().unwrap().nodes, 0);

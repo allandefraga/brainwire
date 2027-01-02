@@ -2,8 +2,8 @@
 
 The templates run one durable server with multiple named graphs. These
 templates do not enable replication: increasing replicas creates independent stores.
-The [experimental quorum profile](quorum-replication.md) has a separate deployment
-path. Keep one writer per RocksDB directory. Non-loopback listeners now require
+The experimental [three voters](../deploy/kubernetes-quorum/README.md) have a manifest of their own,
+which was not run on a cluster; see [how available the database is](availability.md). Keep one writer per RocksDB directory. Non-loopback listeners now require
 a valid auth policy. Use the protected [Compose, Kubernetes or Swarm profile](protected-containers.md)
 for real data and shared access. The unauthenticated opt-in is only for isolated
 synthetic development. For optional native Bolt TLS, configure the listener,
@@ -12,7 +12,7 @@ client trust and probes together. [Transport guidance](protected-transport.md)
 The proposed [distributed deployment and routing design](design/2026-10-12-distributed-deployment.md)
 explains future member identities, separate peer/client endpoints, host placement,
 bootstrap, load balancing and drain/fencing. It does not change these single-node
-templates or provide a runnable replicated cluster.
+templates.
 
 ## Docker Compose
 
@@ -112,6 +112,47 @@ rm -- "$BRAINWIRE_KUBECONFIG"
 rmdir -- "$BRAINWIRE_KUBE_DIR"
 ```
 
+### Give it more memory, CPU or disk
+
+One number grows a server: the memory of its container. The block cache, the query memory and
+the write buffers are shares of it ([memory defaults](memory-defaults.md)), so do not pin them.
+The data stays on its volume; the server restarts once, and clients that retry do not notice more
+than a pause.
+
+```mermaid
+flowchart LR
+  A["Container of 2 GiB<br/>cache 512 MiB"] -->|"stop, same volume, start"| B["Container of 8 GiB<br/>cache 2 GiB"]
+  V[("Volume<br/>graph files")] --- A
+  V --- B
+```
+
+Docker Compose:
+
+```sh
+BRAINWIRE_CONTAINER_MEMORY=8g docker compose -f deploy/compose.yaml -f deploy/compose.auth.yaml up --detach --wait
+```
+
+Kubernetes, in the shell of the quickstart above. The request is what the node reserves: raise it
+with the limit, or the Pod is the first to go when the node runs out of memory.
+
+```sh
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo set resources statefulset/brainwire \
+  --requests=cpu=2,memory=8Gi --limits=cpu=4,memory=8Gi
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo rollout status statefulset/brainwire --timeout=900s
+kubectl --kubeconfig "$BRAINWIRE_KUBECONFIG" --context kind-brainwire-demo -n brainwire-demo logs brainwire-0 | grep "cache="
+```
+
+Put the same numbers in your overlay, or the next `apply` takes them back. For more disk, edit the
+claim and not the StatefulSet, whose volume template cannot change. The storage class must say
+`allowVolumeExpansion: true`; the one of kind does not:
+
+```sh
+kubectl patch pvc data-brainwire-0 --patch '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'
+```
+
+More replicas do not make it grow: each one would be another database. For a copy to take over,
+see [standby](standby.md).
+
 ### Existing isolated cluster
 
 Render locally without contacting a cluster. The base manifest is a building
@@ -180,7 +221,7 @@ kubectl kustomize deploy/kubernetes-release
 kubectl apply -n YOUR_TEST_NAMESPACE -k deploy/kubernetes-release
 ```
 
-Both versioned overlays pin `ghcr.io/allandefraga/brainwire:v0.45.0`. <!-- brainwire-release-version --> The local
+Both versioned overlays pin `ghcr.io/allandefraga/brainwire:v0.46.0`. <!-- brainwire-release-version --> The local
 release helper updates both tags with the Cargo workspace version. The private
 overlay references `ghcr-pull`; logging in on your workstation alone does not
 authenticate cluster nodes. The public overlay needs no image-pull secret. For
@@ -203,8 +244,9 @@ losing a node-local disk loses that member's data.
 UID/GID and `fsGroup` are 10001; the volume driver must support this access.
 Only `/data` is writable. Startup runs a query-ready probe with a 15-minute
 recovery window. Until startup succeeds, readiness and liveness are deferred.
-Readiness executes `RETURN 1`; liveness only negotiates a Bolt session, avoiding
-storage queries. Tune the window using real recovery measurements. Probes use
+Readiness executes `RETURN 1`; liveness only negotiates a Bolt session, without a
+login or a storage query. Both pass when every connection is in use, see
+[connection limits](connection-limits.md#health-probes-of-a-full-server). Tune the window using real recovery measurements. Probes use
 a 500 ms overall deadline and a 5 s outer orchestrator timeout.
 
 The memory limit is 2 GiB, cache 256 MiB, memtables 32 MiB inside that cache,
@@ -212,9 +254,12 @@ and query setting 256 MiB. The query setting is a conservative per-RUN
 allocation guard and a shared concurrent reservation pool. It is not an RSS
 ceiling; the default cooperative execution deadline is 30 seconds. See
 [its boundaries](query-allocation-guards.md). On SIGTERM the server
-drains for `server.shutdown_grace_ms` (default 8 s, inside the 60 s allowance);
-transactions still open after it are abandoned, so draining every transaction is
-not promised. Acknowledged
+drains for `server.shutdown_grace_ms`, which the manifest sets to 40 s inside the
+60 s allowance. Before the signal a `preStop` of 5 s lets the endpoint leave the
+Service while the server still accepts connections. Queries and transactions still
+open after the grace are cancelled and their clients told to try again
+([termination](termination-recovery.md)). If you raise one of these numbers, keep
+`terminationGracePeriodSeconds` at the `preStop` plus the grace plus 11 seconds. Acknowledged
 commits sync the WAL; interrupted uncommitted writes must disappear.
 
 ### Protect against accidental voluntary eviction
@@ -256,7 +301,7 @@ described in [protected Swarm setup](protected-containers.md):
 
 ```sh
 export BRAINWIRE_SWARM_NODE_ID=YOUR_STORAGE_NODE_ID
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.46.0 # brainwire-release-version
 docker secret create brainwire-auth-policy /secure/path/policy.json
 docker secret create brainwire-health-auth /secure/path/health.json
 docker stack config -c deploy/swarm.yaml -c deploy/swarm.auth.yaml

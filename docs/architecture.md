@@ -59,6 +59,17 @@ query memory, indexes and a bounded relationship sample. See the
 
 ## RocksDB files, levels and compaction
 
+```mermaid
+flowchart LR
+  W["commit"] -->|"fsync"| L[("WAL")]
+  W --> M["memtable"]
+  M -->|"flush"| S0["SST files, L0"]
+  S0 -->|"compaction"| S1["L1 and deeper levels"]
+  R["read"] --> M
+  R --> C["block cache"] --> S0
+  C --> S1
+```
+
 RocksDB is an embedded key/value engine inside the Brainwire process. It stores
 graph records, adjacency, catalog information and indexes in column families.
 Each column family has its own memtables and SST organization; the same graph
@@ -186,8 +197,7 @@ three-voter quorum setup gives each voter its own storage and uses Raft for
 replicated writes and recovery.
 
 Quorum tests cover local processes, simulated partitions and restarts. Production
-failover across machines remains unqualified. Snapshot transfer and log purge
-are not implemented; capacity diagnostics are advisory. The experimental
+failover across machines remains unqualified. The experimental
 relationship-index disk format is not supported by quorum stores. Read the
 [quorum guide](quorum-replication.md) before evaluating that mode.
 

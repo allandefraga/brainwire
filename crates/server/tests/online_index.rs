@@ -239,3 +239,56 @@ fn create_index_over_bolt_becomes_online_on_a_running_server() {
         .unwrap();
     assert!(check.status.success(), "{check:?}");
 }
+
+/// One client, one statement after the other, each sent on its own: the background job that
+/// builds and drops the indexes writes the catalog in between, and no statement loses to it.
+#[test]
+fn schema_statements_in_sequence_never_lose_to_the_index_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let created = command(dir.path())
+        .args(["db", "create", "tickets"])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let mut server = Server(
+        command(dir.path())
+            .arg("serve")
+            .env("BRAINWIRE_SERVER_LISTEN", &address)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(&address).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        assert!(Instant::now() < deadline, "server not ready");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let mut bolt = Bolt::connect(&address);
+    bolt.query("CALL db.createLabel('Page')");
+    // More than one batch of the job for each index.
+    bolt.query("UNWIND range(1, 1500) AS i CREATE (:Page {entity_id: toString(i), n: i})");
+    for i in 0..60 {
+        // `query` panics on any failure.
+        bolt.query(&format!("CREATE INDEX i{i} FOR (p:Page) ON (p.f{i})"));
+        bolt.query(&format!("CALL db.createLabel('L{i}')"));
+        bolt.query(&format!(
+            "CALL db.createRelationshipType('R{i}', 'Page', 'L{i}')"
+        ));
+        bolt.query(&format!("CREATE (:L{i} {{entity_id: 'x', f{i}: 1}})"));
+        if i % 2 == 0 {
+            bolt.query(&format!("DROP INDEX i{i}"));
+        }
+    }
+    let ready =
+        "CALL db.indexes() YIELD state WHERE state = 'scalar_equality_ready' RETURN count(*)";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while bolt.query(ready) != [[PackValue::Int(30)]] {
+        assert!(Instant::now() < deadline, "indexes never became online");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

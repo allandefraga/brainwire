@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
-from examples.python.checkpoint_backup import copy_checkpoint, main, verify_copy
+from examples.python.checkpoint_backup import MANIFEST, copy_checkpoint, main, prune_copies, verify_copy
 from examples.python.client import GraphClient
 
 
@@ -432,6 +432,37 @@ with patch.object(checkpoint_backup, '_fsync', check_permissions):
         self.assertEqual(main(["verify", str(destination)]), 0)
         (destination / "CURRENT").write_text("changed")
         self.assertEqual(main(["verify", str(destination)]), 1)
+
+    def test_prune_never_deletes_the_last_good_copies(self):
+        root = self.root / "copies"
+        root.mkdir()
+
+        def copy(name, day, graph="research"):
+            copy_checkpoint(self.source, root / name, {**receipt(), "graph": graph})
+            manifest = json.loads((root / name / MANIFEST).read_text())
+            manifest["copied_at"] = f"2026-11-{day:02}T00:00:00+00:00"
+            (root / name / MANIFEST).write_text(json.dumps(manifest))
+
+        for day in range(1, 6):
+            copy(f"d{day}", day)
+        copy("alone", 1, graph="other")
+        (root / "notes").mkdir()
+        for day in (4, 5):
+            (root / f"d{day}" / "CURRENT").write_text("damaged")
+        dry = prune_copies(root, 2, delete=False)
+        self.assertEqual(dry["deleted"], ["d1"])
+        self.assertTrue((root / "d1").exists())
+        # The two newest are damaged: they do not count, and the good ones before them stay.
+        self.assertEqual(prune_copies(root, 2), dry)
+        self.assertEqual(sorted(dry["damaged"]), ["d4", "d5"])
+        self.assertEqual(sorted(p.name for p in root.iterdir()),
+                         ["alone", "d2", "d3", "d4", "d5", "notes"])
+        # Fewer good ones than asked for: nothing goes.
+        self.assertEqual(prune_copies(root, 9)["deleted"], [])
+        with self.assertRaises(ValueError):
+            prune_copies(root, 0)
+        self.assertEqual(main(["prune", str(root), "--keep", "1"]), 1)
+        self.assertFalse((root / "d2").exists())
 
 
 if __name__ == "__main__":

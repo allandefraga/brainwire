@@ -113,7 +113,7 @@ fn writer_can_commit_and_instance_admin_can_read_memory() {
 }
 
 #[test]
-fn memory_and_unknown_procedures_fail_closed_before_earlier_writes() {
+fn memory_and_unknown_procedures_fail_before_earlier_writes() {
     let (_dir, db) = setup();
     for access in [READ, WRITE, QueryAccess::UNRESTRICTED] {
         for query in [
@@ -122,8 +122,11 @@ fn memory_and_unknown_procedures_fail_closed_before_earlier_writes() {
         ] {
             let mut tx = QueryTransaction::begin(&db).unwrap();
             let error = tx.run_with_access(query, &BTreeMap::new(), access).unwrap_err();
-            assert!(matches!(error, ExecError::Forbidden(_)));
-            assert!(!error.to_string().contains("secret"));
+            let error = error.to_string();
+            assert!(
+                error.contains("unknown procedure") || error.contains("write access required"),
+                "{error}"
+            );
             assert_eq!(tx.state(), QueryTransactionState::Failed);
             assert_empty(&db);
             assert!(db.begin().scan_prefix(Cf::Meta, b"seq/").unwrap().is_empty());

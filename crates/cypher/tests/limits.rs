@@ -5,6 +5,7 @@ use brainwire_cypher::{
 };
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 fn setup() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
@@ -204,4 +205,30 @@ fn source_and_unused_parameters_share_one_run_guard() {
         Err(ExecError::MemoryLimit { .. })
     ));
     assert_eq!(tx.state(), QueryTransactionState::Failed);
+}
+
+/// Planning looks at the clock too, and reads what is after each `UNWIND` once, not once each.
+#[test]
+fn a_long_chain_of_unwinds_is_planned_in_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let chain: String = (1..20_000)
+        .map(|i| format!(" UNWIND [x{}] AS x{i}", i - 1))
+        .collect();
+    let query = format!("EXPLAIN UNWIND [1] AS x0{chain} RETURN 1");
+    let run = |timeout| {
+        let limits = ExecutionLimits {
+            memory_bytes: 1 << 30,
+            timeout: Some(timeout),
+        };
+        let started = Instant::now();
+        let mut tx = QueryTransaction::begin_with_limits(&db, limits).unwrap();
+        let result = tx.run(&query, &BTreeMap::new());
+        (result.map(|_| ()), started.elapsed())
+    };
+    let (result, took) = run(Duration::from_secs(20));
+    assert!(result.is_ok(), "{result:?} after {took:?}");
+    let (result, took) = run(Duration::from_millis(1));
+    assert!(matches!(result, Err(ExecError::TimedOut)), "{result:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }

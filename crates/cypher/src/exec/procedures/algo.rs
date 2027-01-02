@@ -5,25 +5,20 @@
 //! `graph::edge_visible`, hidden ones never counted or hinted at). BFS and the path
 //! searches walk from the start node instead and touch only what they reach.
 use super::*;
-use brainwire_core::{
-    ids::EdgeTypeId,
-    sparse::{SparseMatrix, SparseMatrixError},
-};
+use brainwire_core::{ids::EdgeTypeId, sparse::Rows};
 use brainwire_store::graph as store;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use val::{PathVal, Val};
 
-type Map = BTreeMap<String, Val>;
+mod more;
+
+pub(super) type Map = BTreeMap<String, Val>;
 type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
-type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
+pub(super) type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
 const EPS: f64 = 1e-12;
 const NO_LIMIT: usize = usize::MAX >> 1;
-/// Ceilings of one loaded projection. What really bounds a call is the query memory budget,
-/// charged per node and relationship as they load, and the deadline.
-const MAX_NODES: usize = 10_000_000;
-const MAX_RELATIONSHIPS: usize = 100_000_000;
 
 pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
@@ -35,6 +30,13 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         "algo.HarmonicCentrality" => &["node", "score", "reachable"],
         "algo.MSF" => &["edges", "nodes"],
         "algo.maxFlow" => &["nodes", "edges", "edgeFlows", "maxFlow"],
+        "algo.louvain" => &["node", "communityId", "modularity"],
+        "algo.nodeSimilarity" => &["node1", "node2", "similarity"],
+        "algo.triangleCount" => &["node", "triangles", "coefficient"],
+        "algo.kCore" => &["node", "coreValue"],
+        "algo.closeness" => &["node", "score", "reachable"],
+        "algo.fastRP" => &["node", "embedding"],
+        "algo.eigenvectorCentrality" => &["node", "score"],
         _ => return None,
     })
 }
@@ -65,7 +67,7 @@ fn config(name: &str, args: &[Val], allowed: &[&str]) -> Result<Map, ExecError> 
     Ok(map)
 }
 
-fn names(map: &Map, key: &str) -> Result<Option<Vec<String>>, ExecError> {
+pub(super) fn names(map: &Map, key: &str) -> Result<Option<Vec<String>>, ExecError> {
     match map.get(key) {
         None | Some(Val::Null) => Ok(None),
         Some(Val::List(items)) => items
@@ -88,7 +90,7 @@ fn text(map: &Map, key: &str) -> Result<Option<String>, ExecError> {
     }
 }
 
-fn count(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, ExecError> {
+pub(super) fn count(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, ExecError> {
     match map.get(key) {
         None | Some(Val::Null) => Ok(default),
         Some(Val::Int(n)) if *n >= 0 && (*n as u64) <= max as u64 => Ok(*n as usize),
@@ -148,21 +150,59 @@ fn num(x: f64) -> Val {
     }
 }
 
-struct Edge {
-    rel: Relationship,
-    from: usize,
-    to: usize,
-}
-/// The visible subgraph: nodes in id order, relationships with both ends in it.
-pub(in crate::exec) struct Net {
-    ids: Vec<NodeId>,
-    edges: Vec<Edge>,
-    out: Vec<Vec<usize>>,
-    inn: Vec<Vec<usize>>,
+/// What an algorithm needs of the relationships, so that no more is kept.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    /// Where each node leads: 4 bytes per relationship.
+    Out,
+    /// The same in id order, parallel relationships once.
+    Distinct,
+    /// Where each node leads and what leads to it: 8 bytes per relationship.
+    Both,
+    /// The relationships themselves, for an algorithm that returns them or reads their
+    /// properties, and no lists.
+    Edges,
 }
 
-/// What defines a projection: the labels, the types and the two size limits.
-type Projection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>, usize, usize);
+struct Edge {
+    rel: Relationship,
+    from: u32,
+    to: u32,
+}
+/// The visible subgraph: nodes in id order, relationships with both ends in it. A node is its
+/// place in `ids`. The relationships of a node keep the order of the store.
+pub(in crate::exec) struct Net {
+    ids: Vec<NodeId>,
+    out: Rows<u32>,
+    inn: Rows<u32>,
+    edges: Vec<Edge>,
+    /// Visible relationships, parallel ones included.
+    count: usize,
+}
+
+impl Net {
+    /// The ends of every relationship, in the order of the store.
+    fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let listed = (0..self.out.len())
+            .flat_map(|from| self.out.row(from).iter().map(move |&to| (from as u32, to)));
+        self.edges.iter().map(|e| (e.from, e.to)).chain(listed)
+    }
+    fn allocated_bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<NodeId>()
+            + self.out.allocated_bytes()
+            + self.inn.allocated_bytes()
+            + self.edges.capacity() * size_of::<Edge>()
+    }
+}
+
+/// What defines a projection: the labels, the types, the two size limits and the shape.
+type Projection = (
+    Option<Vec<TypeId>>,
+    Option<Vec<EdgeTypeId>>,
+    usize,
+    usize,
+    Shape,
+);
 
 /// The last projection loaded, for a CALL that runs once per row, with the bytes retained
 /// for it. Kept only when the query budget has room.
@@ -187,8 +227,8 @@ fn load(
     ctx: &Context<'_, '_>,
     who: &str,
     map: &Map,
-    mut labels: Option<Vec<TypeId>>,
-    mut types: Option<Vec<EdgeTypeId>>,
+    (mut labels, mut types): Selection,
+    shape: Shape,
 ) -> Result<Rc<Net>, ExecError> {
     let max_nodes = count(map, "maxNodes", MAX_NODES, MAX_NODES)?;
     let max_edges = count(
@@ -213,7 +253,7 @@ fn load(
     if let Some(types) = &mut types {
         types.sort_unstable();
     }
-    let projection = (labels, types, max_nodes, max_edges);
+    let projection = (labels, types, max_nodes, max_edges, shape);
     let kept = ctx.cache.map(|cache| &cache.7);
     if let Some(kept) = kept {
         if let Some((found, net, _)) = &*kept.0.borrow() {
@@ -226,7 +266,7 @@ fn load(
     let (net, bytes) = {
         let _scope = ctx.budget.scope();
         let net = Rc::new(read(ctx, who, &projection)?);
-        let bytes = net.ids.len() * 128 + net.edges.len() * 96;
+        let bytes = net.allocated_bytes();
         (net, bytes)
     };
     match kept {
@@ -241,11 +281,11 @@ fn load(
 fn read(
     ctx: &Context<'_, '_>,
     who: &str,
-    (labels, types, max_nodes, max_edges): &Projection,
+    (labels, types, max_nodes, max_edges, shape): &Projection,
 ) -> Result<Net, ExecError> {
     #[cfg(test)]
     LOADS.with(|n| n.set(n.get() + 1));
-    let (max_nodes, max_edges) = (*max_nodes, *max_edges);
+    let (max_nodes, max_edges, shape) = (*max_nodes, *max_edges, *shape);
     let mut ids = Vec::new();
     for ty in &ctx.catalog.node_types {
         if labels.as_ref().is_some_and(|l| !l.contains(&ty.id)) {
@@ -257,14 +297,19 @@ fn read(
                 if ids.len() == max_nodes {
                     return Err(too_large(who, "nodes", max_nodes));
                 }
-                ctx.budget.charge(128)?;
+                // A list that doubles, while it is copied.
+                ctx.budget.charge(3 * size_of::<NodeId>())?;
                 ids.push(id);
             }
             Ok(())
         })?;
     }
     ids.sort_unstable();
-    let mut edges = Vec::new();
+    ids.shrink_to_fit();
+    let control = &mut |bytes| ctx.budget.charge(bytes);
+    let listed = shape != Shape::Edges;
+    let mut out = Rows::with_rows(if listed { ids.len() } else { 0 }, control)?;
+    let (mut edges, mut count) = (Vec::new(), 0);
     for (from, &source) in ids.iter().enumerate() {
         ctx.budget.tick()?;
         store::visit_edges::<ExecError>(ctx.txn, Cf::Out, source, |e| {
@@ -284,37 +329,57 @@ fn read(
             if !graph::edge_visible(ctx, &rel)? {
                 return Ok(());
             }
-            if edges.len() == max_edges {
+            if count == max_edges {
                 return Err(too_large(who, "relationships", max_edges));
             }
+            count += 1;
+            // The ceiling on nodes keeps their places within 32 bits.
+            let (from, to) = (from as u32, to as u32);
+            if listed {
+                return out.push(to, control);
+            }
             ctx.budget.charge(96)?;
+            if edges.len() == edges.capacity() {
+                // By two fifths: the old list and the new one stay within what was charged.
+                edges.reserve_exact((edges.len() * 2 / 5).max(1));
+            }
             edges.push(Edge { rel, from, to });
             Ok(())
         })?;
+        if listed {
+            let row = out.open_row();
+            let keep = if shape == Shape::Distinct {
+                row.sort_unstable();
+                distinct(row)
+            } else {
+                row.len()
+            };
+            out.end_row(keep);
+        }
     }
-    let mut out = vec![Vec::new(); ids.len()];
-    let mut inn = vec![Vec::new(); ids.len()];
-    for (i, e) in edges.iter().enumerate() {
-        ctx.budget.tick()?;
-        out[e.from].push(i);
-        inn[e.to].push(i);
-    }
+    let inn = match shape {
+        Shape::Both => out.transposed(ids.len(), control)?,
+        _ => Rows::default(),
+    };
     Ok(Net {
         ids,
-        edges,
         out,
         inn,
+        edges,
+        count,
     })
 }
 
-/// Bytes per entry while [`SparseMatrix::from_entries`] sorts and merges its copies.
-const MATRIX_ENTRY: usize = 48;
-
-fn sparse(error: SparseMatrixError) -> ExecError {
-    match error {
-        SparseMatrixError::Interrupted => ExecError::TimedOut,
-        e => semantic(e.to_string()),
+/// Moves the distinct values of a sorted list to its front, and counts them.
+fn distinct(sorted: &mut [u32]) -> usize {
+    let mut kept = 0;
+    for i in 0..sorted.len() {
+        if i == 0 || sorted[i] != sorted[kept - 1] {
+            sorted[kept] = sorted[i];
+            kept += 1;
+        }
     }
+    kept
 }
 
 pub(super) fn run(
@@ -339,6 +404,13 @@ pub(super) fn run(
         "algo.HarmonicCentrality" => harmonic(ctx, args, bind),
         "algo.MSF" => msf(ctx, args, bind),
         "algo.maxFlow" => max_flow(ctx, args, bind),
+        "algo.louvain" => more::louvain_call(ctx, args, bind),
+        "algo.nodeSimilarity" => more::similarity_call(ctx, args, bind),
+        "algo.triangleCount" => more::triangles_call(ctx, args, bind),
+        "algo.kCore" => more::k_core_call(ctx, args, bind),
+        "algo.closeness" => more::closeness_call(ctx, args, bind),
+        "algo.fastRP" => more::fast_rp_call(ctx, args, bind),
+        "algo.eigenvectorCentrality" => more::eigenvector_call(ctx, args, bind),
         _ => unreachable!("validated procedure"),
     }
 }
@@ -362,29 +434,22 @@ fn page_rank(
             "algo.pageRank takes a label and a relationship type, or null",
         )),
     };
+    let selection = (
+        label_ids(ctx, one(&args[0])?),
+        type_ids(ctx, one(&args[1])?),
+    );
+    // The adjacency is boolean, as FalkorDB's: parallel relationships count once.
     let net = load(
         ctx,
         "algo.pageRank",
         &Map::new(),
-        label_ids(ctx, one(&args[0])?),
-        type_ids(ctx, one(&args[1])?),
+        selection,
+        Shape::Distinct,
     )?;
-    // The adjacency is boolean, as FalkorDB's: parallel relationships count once.
-    let mut pairs: Vec<_> = net.edges.iter().map(|e| (e.from, e.to)).collect();
-    ctx.budget
-        .charge(net.edges.len() * (16 + MATRIX_ENTRY) + net.ids.len() * 48)?;
-    pairs.sort_unstable();
-    pairs.dedup();
-    ctx.budget.check_deadline()?;
-    let matrix = SparseMatrix::from_entries(
-        net.ids.len(),
-        net.ids.len(),
-        pairs.into_iter().map(|(a, b)| (a, b, 1.0)),
-    )
-    .map_err(sparse)?;
-    let ranks = matrix
-        .pagerank_with_check(100, 0.85, 1e-4, || ctx.budget.check_deadline().is_err())
-        .map_err(sparse)?;
+    ctx.budget.charge(net.ids.len() * 24)?;
+    let ranks = net
+        .out
+        .pagerank_with_check(100, 0.85, 1e-4, || ctx.budget.check_deadline().is_err())?;
     net.ids
         .iter()
         .zip(ranks.scores)
@@ -394,24 +459,21 @@ fn page_rank(
 
 fn wcc(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindings>, ExecError> {
     let map = config("algo.WCC", args, &["nodeLabels", "relationshipTypes"])?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.WCC", &map, labels, types)?;
-    ctx.budget
-        .charge(net.ids.len() * 128 + net.edges.len() * MATRIX_ENTRY)?;
-    let matrix = SparseMatrix::from_entries(
-        net.ids.len(),
-        net.ids.len(),
-        net.edges.iter().map(|e| (e.from, e.to, 1.0)),
-    )
-    .map_err(sparse)?;
-    let result = matrix
-        .weak_components_with_check(|| ctx.budget.check_deadline().is_err())
-        .map_err(sparse)?;
+    let net = load(ctx, "algo.WCC", &map, selection(ctx, &map)?, Shape::Out)?;
+    ctx.budget.charge(net.ids.len() * 24)?;
+    let result = net
+        .out
+        .weak_components_with_check(|| ctx.budget.check_deadline().is_err())?;
     // The component id is `id()` of its first node, like FalkorDB's internal id.
     net.ids
         .iter()
         .zip(&result.components)
-        .map(|(id, rep)| bind(vec![Val::Node(*id), Val::Int(net.ids[*rep].0 as i64)]))
+        .map(|(id, rep)| {
+            bind(vec![
+                Val::Node(*id),
+                Val::Int(graph::shown_id(ctx, net.ids[*rep]).0 as i64),
+            ])
+        })
         .collect()
 }
 
@@ -426,30 +488,38 @@ fn label_propagation(
         &["nodeLabels", "relationshipTypes", "maxIterations"],
     )?;
     let rounds = count(&map, "maxIterations", 10, 1000)?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.labelPropagation", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.labelPropagation",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Both,
+    )?;
     let n = net.ids.len();
     ctx.budget.charge(n * 24)?;
-    let mut label: Vec<i64> = net.ids.iter().map(|id| id.0 as i64).collect();
+    // A label is a place in `ids`, which has the order of the ids.
+    let mut label: Vec<u32> = (0..n as u32).collect();
     let mut next = label.clone();
-    let mut seen: Vec<i64> = Vec::new();
+    let (mut votes, mut voted) = (vec![0u32; n], Vec::<u32>::new());
     // Synchronous (LDBC Graphalytics) propagation: the most frequent label among in- and
     // out-neighbours, the smallest one on a tie. It can oscillate, like FalkorDB's.
     for _ in 0..rounds {
         let mut changed = false;
         for v in 0..n {
             ctx.budget.tick()?;
-            seen.clear();
-            seen.extend(net.out[v].iter().map(|&e| label[net.edges[e].to]));
-            seen.extend(net.inn[v].iter().map(|&e| label[net.edges[e].from]));
-            seen.sort_unstable();
-            let (mut best, mut best_count, mut i) = (label[v], 0, 0);
-            while i < seen.len() {
-                let j = seen[i..].partition_point(|x| *x == seen[i]) + i;
-                if j - i > best_count {
-                    (best, best_count) = (seen[i], j - i);
+            for &other in net.out.row(v).iter().chain(net.inn.row(v)) {
+                let l = label[other as usize];
+                if votes[l as usize] == 0 {
+                    voted.push(l);
                 }
-                i = j;
+                votes[l as usize] += 1;
+            }
+            let (mut best, mut most) = (label[v], 0);
+            for l in voted.drain(..) {
+                let count = std::mem::take(&mut votes[l as usize]);
+                if count > most || count == most && l < best {
+                    (best, most) = (l, count);
+                }
             }
             changed |= best != label[v];
             next[v] = best;
@@ -462,7 +532,10 @@ fn label_propagation(
     net.ids
         .iter()
         .zip(label)
-        .map(|(id, l)| bind(vec![Val::Node(*id), Val::Int(l)]))
+        .map(|(id, l)| {
+            let community = graph::shown_id(ctx, net.ids[l as usize]).0 as i64;
+            bind(vec![Val::Node(*id), Val::Int(community)])
+        })
         .collect()
 }
 
@@ -483,8 +556,8 @@ fn distances(
         ctx.budget.tick()?;
         let u = queue[head];
         head += 1;
-        for &e in &net.out[u] {
-            let v = net.edges[e].to;
+        for &v in net.out.row(u) {
+            let v = v as usize;
             if dist[v] < 0 {
                 dist[v] = dist[u] + 1;
                 queue.push(v);
@@ -515,8 +588,13 @@ fn betweenness(
         Some(Val::Int(n)) => *n,
         Some(_) => return Err(semantic("samplingSeed must be an integer")),
     };
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.betweenness", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.betweenness",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Both,
+    )?;
     let n = net.ids.len();
     ctx.budget.charge(n * 80)?;
     let mut sources: Vec<usize> = (0..n).collect();
@@ -547,8 +625,8 @@ fn betweenness(
         sigma[s] = 1.0;
         for &u in &order {
             ctx.budget.tick()?;
-            for &e in &net.out[u] {
-                let v = net.edges[e].to;
+            for &v in net.out.row(u) {
+                let v = v as usize;
                 if dist[v] == dist[u] + 1 {
                     sigma[v] += sigma[u];
                 }
@@ -556,8 +634,8 @@ fn betweenness(
         }
         for &w in order.iter().rev() {
             ctx.budget.tick()?;
-            for &e in &net.inn[w] {
-                let v = net.edges[e].from;
+            for &v in net.inn.row(w) {
+                let v = v as usize;
                 if dist[v] >= 0 && dist[w] == dist[v] + 1 {
                     delta[v] += sigma[v] / sigma[w] * (1.0 + delta[w]);
                 }
@@ -584,11 +662,16 @@ fn harmonic(
         args,
         &["nodeLabels", "relationshipTypes"],
     )?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.HarmonicCentrality", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.HarmonicCentrality",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Out,
+    )?;
     let n = net.ids.len();
     // Exact (FalkorDB estimates with sketches): one search per node.
-    let work = n.saturating_mul(n + net.edges.len());
+    let work = n.saturating_mul(n + net.count);
     if work > 400_000_000 {
         return Err(semantic(format!(
             "algo.HarmonicCentrality: {n} nodes is too many for the exact computation; restrict it with nodeLabels/relationshipTypes"
@@ -639,7 +722,7 @@ fn bfs(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     let mut level = vec![start];
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     let mut reached = 0;
-    while !level.is_empty() && (depth < 0 || reached < depth) {
+    while !level.is_empty() && (depth <= 0 || reached < depth) {
         // Ascending id within a level; the lowest-id parent claims a node.
         let mut next: BTreeMap<NodeId, Relationship> = BTreeMap::new();
         for &u in &level {
@@ -673,7 +756,10 @@ fn bfs(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
         }
         reached += 1;
     }
-    Ok(vec![bind(vec![Val::List(nodes), Val::List(edges)])?])
+    Ok(vec![bind(vec![
+        Val::List(nodes.into()),
+        Val::List(edges.into()),
+    ])?])
 }
 
 struct Partial {
@@ -987,8 +1073,7 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
         Some(_) => return Err(semantic("objective must be minimize or maximize")),
     };
     let weight = text(&map, "weightAttribute")?;
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.MSF", &map, labels, types)?;
+    let net = load(ctx, "algo.MSF", &map, selection(ctx, &map)?, Shape::Edges)?;
     let n = net.ids.len();
     // A union-find entry, a chosen relationship and a tree's two lists per node, and what the
     // lists hold, which can have twice the room they need.
@@ -1010,8 +1095,8 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     for (_, i) in order {
         ctx.budget.tick()?;
         let (a, b) = (
-            find(&mut parent, net.edges[i].from),
-            find(&mut parent, net.edges[i].to),
+            find(&mut parent, net.edges[i].from as usize),
+            find(&mut parent, net.edges[i].to as usize),
         );
         if a != b {
             parent[a] = b;
@@ -1026,13 +1111,13 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     }
     for i in chosen {
         ctx.budget.tick()?;
-        let root = find(&mut parent, net.edges[i].from);
+        let root = find(&mut parent, net.edges[i].from as usize);
         trees[root].0.push(Val::Rel(net.edges[i].rel));
     }
     trees
         .into_iter()
         .filter(|(_, nodes)| !nodes.is_empty())
-        .map(|(edges, nodes)| bind(vec![Val::List(edges), Val::List(nodes)]))
+        .map(|(edges, nodes)| bind(vec![Val::List(edges.into()), Val::List(nodes.into())]))
         .collect()
 }
 
@@ -1069,8 +1154,13 @@ fn max_flow(
         ));
     }
     let capacity = text(&map, "capacityProperty")?.unwrap_or_else(|| "capacity".into());
-    let (labels, types) = selection(ctx, &map)?;
-    let net = load(ctx, "algo.maxFlow", &map, labels, types)?;
+    let net = load(
+        ctx,
+        "algo.maxFlow",
+        &map,
+        selection(ctx, &map)?,
+        Shape::Edges,
+    )?;
     let (n, m) = (net.ids.len(), net.edges.len());
     let index = |ids: &[NodeId]| -> Vec<usize> {
         ids.iter()
@@ -1083,9 +1173,9 @@ fn max_flow(
     }
     // Arc 2k is relationship k, arc 2k+1 its reverse; the super source/sink are n and n+1.
     let (s, t) = (n, n + 1);
+    ctx.budget.charge(2 * (m + n) * 48 + (n + 2) * 48)?;
     let mut cap: Vec<f64> = Vec::with_capacity(2 * (m + n));
     let mut arcs: Vec<(usize, usize)> = Vec::with_capacity(2 * (m + n));
-    ctx.budget.charge(2 * (m + n) * 48 + (n + 2) * 48)?;
     for e in &net.edges {
         let c = match graph::edge_property(ctx, &e.rel, &capacity)? {
             Value::Int(c) if c >= 0 => c as f64,
@@ -1097,7 +1187,8 @@ fn max_flow(
                 )))
             }
         };
-        arcs.extend([(e.from, e.to), (e.to, e.from)]);
+        let (from, to) = (e.from as usize, e.to as usize);
+        arcs.extend([(from, to), (to, from)]);
         cap.extend([c, 0.0]);
     }
     for &x in &sources {
@@ -1170,7 +1261,7 @@ fn max_flow(
         ctx.budget.tick()?;
         let flow = original[2 * k] - cap[2 * k];
         if flow > EPS {
-            nodes.extend([e.from, e.to]);
+            nodes.extend([e.from as usize, e.to as usize]);
             edges.push(Val::Rel(e.rel));
             flows.push(Val::Float(flow));
         }
@@ -1178,8 +1269,8 @@ fn max_flow(
     let nodes = nodes.into_iter().map(|v| Val::Node(net.ids[v])).collect();
     Ok(vec![bind(vec![
         Val::List(nodes),
-        Val::List(edges),
-        Val::List(flows),
+        Val::List(edges.into()),
+        Val::List(flows.into()),
         num(total),
     ])?])
 }
@@ -1222,10 +1313,20 @@ mod tests {
             "algo.labelPropagation({nodeLabels:['A', 'B'], relationshipTypes:['T']})",
             "algo.betweenness({samplingSeed: 7})",
             "algo.HarmonicCentrality()",
+            "algo.louvain()",
+            "algo.triangleCount()",
+            "algo.kCore()",
+            "algo.closeness()",
+            "algo.fastRP({embeddingDimension: 8})",
+            "algo.eigenvectorCentrality()",
         ] {
             let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
             assert_eq!(run(&q), (1, rows(2500)), "{call}");
         }
+        assert_eq!(
+            run("MATCH (a:A) CALL algo.nodeSimilarity() YIELD node1 RETURN count(node1)"),
+            (1, rows(0))
+        );
         assert_eq!(
             run("MATCH (a:A) CALL algo.MSF() YIELD nodes RETURN count(nodes)"),
             (1, rows(50 * 49))

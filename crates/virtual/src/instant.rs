@@ -145,6 +145,11 @@ pub fn from_text(text: &str) -> Option<String> {
     if t.len() >= EPOCH_MIN_DIGITS && t.bytes().all(|b| b.is_ascii_digit()) {
         return from_epoch(t.parse().ok()?);
     }
+    from_micros(iso_micros(t)?)
+}
+
+/// An ISO-8601 date or date-time as microseconds since the epoch (UTC).
+pub(crate) fn iso_micros(t: &str) -> Option<i128> {
     let b = t.as_bytes();
     let (y, m, d, rest) = if b.get(4) == Some(&b'-') {
         if b.get(7) != Some(&b'-') {
@@ -188,7 +193,7 @@ pub fn from_text(text: &str) -> Option<String> {
             _ => return None,
         }
     }
-    from_micros(us)
+    Some(us)
 }
 
 #[cfg(test)]

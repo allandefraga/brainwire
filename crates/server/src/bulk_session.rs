@@ -3,8 +3,10 @@
 //! and publishes them with the store's SST bulk loader instead of transactional writes.
 //!
 //! The loader owns its catalog and scratch files and borrows nothing, so a session is just a
-//! `BulkLoader` behind a `Mutex` (calls serialize, a batch never interleaves with another).
-//! Edge calls take the database from the registry for the length of the call only: a session
+//! `BulkLoader` behind a `Mutex`. Calls check, resolve and encode their rows outside of it, so
+//! several connections can feed one session; adding a batch is what takes turns, and a batch
+//! never interleaves with another.
+//! Edge calls take the database from the registry while they resolve end nodes only: a session
 //! never keeps the database open, which is what lets a publish take it exclusively.
 //!
 //! Publish drains the database: it leaves the registry (new work on it fails with a transient
@@ -13,21 +15,24 @@
 //! puts it back. The engine ends the calling transaction first (see `engine.rs`), because the
 //! call's own transaction is one of those owners.
 //!
-//! Publish refuses (and the load is lost) if anything else wrote a relationship to the
-//! database, of any type, or a node of a loaded label, while the session was open: the store
-//! checks its id counters at publish. Stream into a database nothing else writes to.
-//! The session mutex is never held while draining: a session being published answers
+//! Publish refuses (and the load is lost) if anything else wrote a relationship of a loaded
+//! type or a node of a loaded label while the session was open: the store watches the commits
+//! and checks its id counters at publish. Stream into a database nothing else writes to.
+//! The session mutex is held neither while merging nor while draining: a session being published answers
 //! `nodes`, `edges` and `abort` with an immediate error.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::packstream::PackValue;
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::value::Value;
-use brainwire_store::bulk::{BulkError, BulkLoader, PreparedLoad, DEFAULT_BUDGET};
+use brainwire_store::bulk::{
+    BulkError, BulkLoader, BulkReader, EdgeRow, NodeRow, PreparedLoad, DEFAULT_BUDGET,
+};
 
 use crate::databases::Databases;
 
@@ -35,7 +40,8 @@ use crate::databases::Databases;
 const MAX_BUDGET: i64 = 16 << 30;
 
 pub(crate) const PROCEDURES: [(&str, &[&str]); 6] = [
-    ("db.bulk.begin", &["session"]),
+    // `boundedMemory` tells a client that a session holds nothing per key: any size fits.
+    ("db.bulk.begin", &["session", "boundedMemory"]),
     ("db.bulk.nodes", &["accepted"]),
     ("db.bulk.edges", &["accepted", "missing", "missingIndex"]),
     ("db.bulk.publish", &["nodes", "edges", "millis"]),
@@ -50,6 +56,7 @@ pub(crate) const PROCEDURES: [(&str, &[&str]); 6] = [
             "rows",
             "heldBytes",
             "idleSeconds",
+            "scratchBytes",
         ],
     ),
 ];
@@ -78,6 +85,47 @@ enum State {
     Done,
 }
 
+/// Bytes the open sessions hold in memory and how many are open, read without the map's lock: a
+/// session that starts may keep that lock for long, and the memory guard must not wait for it.
+#[derive(Default)]
+struct Total {
+    bytes: AtomicU64,
+    open: AtomicUsize,
+}
+
+/// One session's part of [`Total`], until it is dropped.
+struct Held {
+    bytes: AtomicU64,
+    total: Arc<Total>,
+}
+
+impl Held {
+    fn new(total: &Arc<Total>) -> Self {
+        total.open.fetch_add(1, Ordering::Relaxed);
+        Self {
+            bytes: AtomicU64::new(0),
+            total: Arc::clone(total),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, bytes: u64) {
+        self.total.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let before = self.bytes.swap(bytes, Ordering::Relaxed);
+        self.total.bytes.fetch_sub(before, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.set(0);
+        self.total.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Session {
     id: String,
     database: String,
@@ -87,7 +135,8 @@ struct Session {
     state: Mutex<State>,
     nodes: AtomicU64,
     edges: AtomicU64,
-    held: AtomicU64,
+    held: Held,
+    scratch: AtomicU64,
     /// Milliseconds after `opened` of the last call.
     last_used: AtomicU64,
 }
@@ -107,6 +156,56 @@ impl Session {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Keeps a load whose publish could not run, for a retry: what it waited for was use.
+    fn keep(&self, load: Box<PreparedLoad>) {
+        let mut state = self.lock();
+        self.touch();
+        *state = State::Prepared(load);
+    }
+
+    fn reader(&self) -> Result<BulkReader, Refusal> {
+        match &*self.lock() {
+            State::Open(loader) => Ok(loader.reader()),
+            _ => Err(not_open()),
+        }
+    }
+
+    /// Hands a prepared batch to the loader: `rows` counts what `add` says it took.
+    fn add(
+        &self,
+        rows: &AtomicU64,
+        add: impl FnOnce(&mut BulkLoader) -> (u64, Result<(), BulkError>),
+    ) -> Result<(u64, Result<(), BulkError>), Refusal> {
+        let mut state = self.lock();
+        let State::Open(loader) = &mut *state else {
+            return Err(not_open());
+        };
+        let (added, result) = add(loader);
+        rows.fetch_add(added, Ordering::Relaxed);
+        self.held.set(loader.held_bytes() as u64);
+        self.scratch
+            .store(loader.scratch_bytes(), Ordering::Relaxed);
+        self.touch();
+        Ok((added, result))
+    }
+}
+
+fn not_open() -> Refusal {
+    Failed(
+        "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
+    )
+}
+
+/// Row buffers worth writing to disk early when memory is short: less frees little, and makes
+/// many small runs to merge.
+const WORTH_FLUSHING: u64 = 8 << 20;
+
+/// The budget of a session that asks for none: a third of `memory.limit`, and 1 GiB at most.
+fn default_budget(limit: Option<u64>) -> usize {
+    limit
+        .and_then(|limit| usize::try_from(limit / 3).ok())
+        .map_or(DEFAULT_BUDGET, |third| third.min(DEFAULT_BUDGET))
 }
 
 /// The server's bulk sessions: at most one open per database.
@@ -114,6 +213,23 @@ pub(crate) struct Sessions {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     idle_timeout: Duration,
     drain_timeout: Duration,
+    total: Arc<Total>,
+    /// A thread is writing row buffers to disk to give memory back.
+    relieving: AtomicBool,
+    /// Times it did.
+    pub(crate) early_flushes: AtomicU64,
+    /// Test hook of the next publish: 1 panics while the load finishes, 2 is a store that asks
+    /// to be opened again after it.
+    #[cfg(test)]
+    fail: std::sync::atomic::AtomicU8,
+}
+
+struct Relieving(Arc<Sessions>);
+
+impl Drop for Relieving {
+    fn drop(&mut self) {
+        self.0.relieving.store(false, Ordering::Release);
+    }
 }
 
 impl Sessions {
@@ -122,7 +238,23 @@ impl Sessions {
             sessions: Mutex::default(),
             idle_timeout,
             drain_timeout,
+            total: Arc::default(),
+            relieving: AtomicBool::new(false),
+            early_flushes: AtomicU64::new(0),
+            #[cfg(test)]
+            fail: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn told(&self, point: u8) -> bool {
+        let (seq, fail) = (Ordering::SeqCst, &self.fail);
+        fail.compare_exchange(point, 0, seq, seq).is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn told(&self, _point: u8) -> bool {
+        false
     }
 
     fn map(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Session>>> {
@@ -161,7 +293,8 @@ impl Sessions {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
-            if matches!(*state, State::Publishing) {
+            // It may have been used since it was found idle.
+            if matches!(*state, State::Publishing) || session.idle() < timeout {
                 continue;
             }
             *state = State::Done;
@@ -169,6 +302,81 @@ impl Sessions {
             ended += 1;
         }
         ended
+    }
+
+    /// Aborts the session of a database that is being dropped, once a call at work on it ends.
+    /// False, and nothing is ended, while its publish is running.
+    pub(crate) fn end_of(&self, database: &str) -> bool {
+        let open = self
+            .map()
+            .values()
+            .find(|s| s.database == database)
+            .cloned();
+        let Some(session) = open else {
+            return true;
+        };
+        let mut state = session.lock();
+        if matches!(*state, State::Publishing) {
+            return false;
+        }
+        *state = State::Done;
+        drop(state);
+        self.map().remove(&session.id);
+        true
+    }
+
+    /// Bytes the open sessions hold in memory, and how many are open.
+    pub(crate) fn held(&self) -> (u64, usize) {
+        let total = &self.total;
+        (
+            total.bytes.load(Ordering::Relaxed),
+            total.open.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The process is short of memory: writes the row buffers of the sessions to disk. Near the
+    /// limit no call is admitted, so a session would keep its rows, and the server stay shut,
+    /// until it expires. On a thread of its own, one at a time: the caller watches the memory.
+    pub(crate) fn relieve(self: &Arc<Self>) {
+        if self.held().0 < WORTH_FLUSHING || self.relieving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Dropped however the thread ends, and when it cannot start.
+        let relieving = Relieving(Arc::clone(self));
+        let _ = std::thread::Builder::new()
+            .name("brainwire-bulk-relief".into())
+            .spawn(move || relieving.0.flush());
+    }
+
+    fn flush(&self) {
+        let open: Vec<_> = self.map().values().cloned().collect();
+        for session in open {
+            // One at work flushes by its budget, and is asked again in a second.
+            let Ok(mut state) = session.state.try_lock() else {
+                continue;
+            };
+            let State::Open(loader) = &mut *state else {
+                continue;
+            };
+            let before = loader.held_bytes() as u64;
+            if before < WORTH_FLUSHING {
+                continue;
+            }
+            // An error ends the load, and the next call says why.
+            let _ = loader.flush();
+            let held = loader.held_bytes() as u64;
+            session.held.set(held);
+            session
+                .scratch
+                .store(loader.scratch_bytes(), Ordering::Relaxed);
+            if held < before {
+                self.early_flushes.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "bulk load: memory is short; wrote {} MiB of rows to disk early",
+                    (before - held) >> 20
+                );
+            }
+        }
     }
 
     /// The housekeeping tick: abandoned sessions free their memory and scratch files.
@@ -197,7 +405,7 @@ fn names(v: &Value, what: &str) -> Result<Vec<String>, Refusal> {
 
 fn arity(
     name: &str,
-    args: &[Value],
+    args: &[Cow<Value>],
     range: std::ops::RangeInclusive<usize>,
 ) -> Result<(), Refusal> {
     if range.contains(&args.len()) {
@@ -238,10 +446,34 @@ fn row<'a>(
     Ok(m)
 }
 
-fn props(m: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, Refusal> {
+/// A key of one row.
+fn key<'a>(m: &'a BTreeMap<String, Value>, what: &str) -> Result<&'a str, Refusal> {
+    match m.get(what) {
+        Some(Value::Str(s)) if !s.is_empty() => Ok(s),
+        _ => Err(Argument(format!("{what} must be a non-empty string"))),
+    }
+}
+
+/// The rows of a call up to the first that does not read, and why that one does not.
+fn parsed<'a, T>(
+    rows: &'a [Value],
+    parse: impl Fn(&'a Value) -> Result<T, Refusal>,
+) -> (Vec<T>, Option<Refusal>) {
+    let mut ready = Vec::with_capacity(rows.len());
+    for row in rows {
+        match parse(row) {
+            Ok(row) => ready.push(row),
+            Err(e) => return (ready, Some(e)),
+        }
+    }
+    (ready, None)
+}
+
+fn props(m: &BTreeMap<String, Value>) -> Result<&BTreeMap<String, Value>, Refusal> {
+    static NONE: BTreeMap<String, Value> = BTreeMap::new();
     match m.get("props") {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Map(p)) => Ok(p.clone()),
+        None | Some(Value::Null) => Ok(&NONE),
+        Some(Value::Map(p)) => Ok(p),
         Some(_) => Err(Argument("props must be a map".into())),
     }
 }
@@ -289,7 +521,7 @@ fn acl(m: &BTreeMap<String, Value>) -> Result<Option<NodeAcl>, Refusal> {
 /// caller is an admin and evaluated the arguments.
 pub(crate) fn procedure(
     name: &str,
-    args: &[Value],
+    args: &[Cow<Value>],
     databases: &Databases,
     graph: &str,
 ) -> Result<Vec<Vec<PackValue>>, Refusal> {
@@ -299,9 +531,11 @@ pub(crate) fn procedure(
             arity(name, args, 2..=3)?;
             let labels = names(&args[0], "labels")?;
             let rels = names(&args[1], "rels")?;
-            let budget = match args.get(2) {
-                None | Some(Value::Null) => DEFAULT_BUDGET,
-                Some(Value::Int(n)) if *n <= 0 => DEFAULT_BUDGET,
+            let default =
+                || default_budget(crate::process_memory::installed().map(|memory| memory.limit()));
+            let budget = match args.get(2).map(|v| &**v) {
+                None | Some(Value::Null) => default(),
+                Some(Value::Int(n)) if *n <= 0 => default(),
                 Some(Value::Int(n)) if *n > MAX_BUDGET => {
                     return Err(Argument(format!("budgetBytes may be at most {MAX_BUDGET}")))
                 }
@@ -346,47 +580,41 @@ pub(crate) fn procedure(
                     state: Mutex::new(State::Open(Box::new(loader))),
                     nodes: AtomicU64::new(0),
                     edges: AtomicU64::new(0),
-                    held: AtomicU64::new(0),
+                    held: Held::new(&sessions.total),
+                    scratch: AtomicU64::new(0),
                     last_used: AtomicU64::new(0),
                 }),
             );
-            Ok(vec![vec![PackValue::String(id)]])
+            Ok(vec![vec![PackValue::String(id), PackValue::Bool(true)]])
         }
         "db.bulk.nodes" => {
             arity(name, args, 3..=3)?;
             let session = sessions.find(&text(&args[0], "session")?, graph)?;
             let label = text(&args[1], "label")?;
-            let Value::List(rows) = &args[2] else {
+            let Value::List(rows) = &*args[2] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
-            let mut state = session.lock();
-            let State::Open(loader) = &mut *state else {
-                return Err(Failed(
-                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
-                ));
-            };
-            let mut accepted = 0u64;
-            let result = rows.iter().try_for_each(|r| {
+            let reader = session.reader()?;
+            let (rows, unread) = parsed(rows, |r| {
                 let m = row(r, "node", &["key", "props", "acl", "repeated"])?;
-                let key = text(m.get("key").unwrap_or(&Value::Null), "key")?;
-                loader
-                    .node(&label, &key, &props(m)?, acl(m)?.as_ref(), repeated(m)?)
-                    .map_err(bulk_failed)?;
-                accepted += 1;
-                Ok::<_, Refusal>(())
+                Ok(NodeRow {
+                    key: key(m, "key")?,
+                    props: props(m)?,
+                    acl: acl(m)?,
+                    repeated: repeated(m)?,
+                })
             });
-            session.nodes.fetch_add(accepted, Ordering::Relaxed);
-            session
-                .held
-                .store(loader.held_bytes() as u64, Ordering::Relaxed);
-            session.touch();
-            result.map_err(|e| match e {
-                Refusal::Failed(m) => Failed(format!(
-                    "{m} (at row {accepted} of this call, counting from 0; the rows before it are kept)"
-                )),
-                other => other,
+            let batch = reader.nodes(&label, rows);
+            let (accepted, result) = session.add(&session.nodes, |l| l.add_nodes(batch))?;
+            result.map_err(|e| {
+                Failed(format!(
+                    "{e} (at row {accepted} of this call, counting from 0; the rows before it are kept)"
+                ))
             })?;
-            Ok(vec![vec![int(accepted)]])
+            match unread {
+                Some(e) => Err(e),
+                None => Ok(vec![vec![int(accepted)]]),
+            }
         }
         "db.bulk.edges" => {
             arity(name, args, 5..=5)?;
@@ -394,56 +622,43 @@ pub(crate) fn procedure(
             let rel = text(&args[1], "rel")?;
             let src_label = text(&args[2], "srcLabel")?;
             let dst_label = text(&args[3], "dstLabel")?;
-            let Value::List(rows) = &args[4] else {
+            let Value::List(rows) = &*args[4] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
-            let mut state = session.lock();
-            let State::Open(loader) = &mut *state else {
-                return Err(Failed(
-                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
-                ));
-            };
-            // Held for this call only, and taken after the state check: an idle or refused
-            // session must not keep the database open.
-            let db = databases
-                .get(graph)
-                .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
-            let (mut accepted, mut missing) = (0u64, vec![]);
-            let result = rows.iter().enumerate().try_for_each(|(i, r)| {
+            let reader = session.reader()?;
+            let (rows, unread) = parsed(rows, |r| {
                 let m = row(r, "edge", &["src", "dst", "props", "repeated"])?;
-                let src = text(m.get("src").unwrap_or(&Value::Null), "src")?;
-                let dst = text(m.get("dst").unwrap_or(&Value::Null), "dst")?;
-                match loader.edge(
-                    &db,
-                    &rel,
-                    (&src_label, &src),
-                    (&dst_label, &dst),
-                    &props(m)?,
-                    repeated(m)?,
-                ) {
-                    Ok(()) => accepted += 1,
-                    // Skipped, as the transactional path skips an edge whose end is absent.
-                    Err(BulkError::MissingEndpoint { .. }) => missing.push(i as u64),
-                    Err(e) => return Err(bulk_failed(e)),
-                }
-                Ok(())
+                Ok(EdgeRow {
+                    src: key(m, "src")?,
+                    dst: key(m, "dst")?,
+                    props: props(m)?,
+                    repeated: repeated(m)?,
+                })
             });
-            session.edges.fetch_add(accepted, Ordering::Relaxed);
-            session
-                .held
-                .store(loader.held_bytes() as u64, Ordering::Relaxed);
-            session.touch();
-            result.map_err(|e| match e {
-                Refusal::Failed(m) => Failed(format!(
-                    "{m} ({accepted} edges of this call before it are kept)"
-                )),
-                other => other,
+            let mut batch = {
+                // Held to resolve the end nodes only, and taken after the state check: an idle
+                // or refused session must not keep the database open.
+                let db = databases
+                    .get(graph)
+                    .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
+                reader.edges(&db, &rel, (&src_label, &dst_label), &rows)
+            };
+            // Skipped, as the transactional path skips an edge whose end is absent.
+            let missing = std::mem::take(&mut batch.missing);
+            let (accepted, result) = session.add(&session.edges, |l| l.add_edges(batch))?;
+            result.map_err(|e| {
+                Failed(format!(
+                    "{e} ({accepted} edges of this call before it are kept)"
+                ))
             })?;
-            Ok(vec![vec![
-                int(accepted),
-                int(missing.len() as u64),
-                PackValue::List(missing.into_iter().map(int).collect()),
-            ]])
+            match unread {
+                Some(e) => Err(e),
+                None => Ok(vec![vec![
+                    int(accepted),
+                    int(missing.len() as u64),
+                    PackValue::List(missing.into_iter().map(|i| int(i as u64)).collect()),
+                ]]),
+            }
         }
         "db.bulk.publish" => {
             arity(name, args, 1..=1)?;
@@ -476,6 +691,7 @@ pub(crate) fn procedure(
             Ok(sessions
                 .map()
                 .values()
+                .filter(|s| s.database == graph)
                 .map(|s| {
                     vec![
                         PackValue::String(s.id.clone()),
@@ -483,8 +699,9 @@ pub(crate) fn procedure(
                         strings(&s.labels),
                         strings(&s.rels),
                         int(s.nodes.load(Ordering::Relaxed) + s.edges.load(Ordering::Relaxed)),
-                        int(s.held.load(Ordering::Relaxed)),
+                        int(s.held.get()),
                         int(s.idle().as_secs()),
+                        int(s.scratch.load(Ordering::Relaxed)),
                     ]
                 })
                 .collect())
@@ -495,41 +712,48 @@ pub(crate) fn procedure(
 fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue>>, Refusal> {
     let sessions = databases.bulk();
     let name = session.database.as_str();
-    let load = {
+    // The mutex is held to change the state only: neither the merge nor the drain below may
+    // block other calls on it.
+    let taken = {
         let mut state = session.lock();
-        if matches!(*state, State::Open(_)) {
-            let State::Open(loader) = std::mem::replace(&mut *state, State::Done) else {
-                unreachable!("checked above")
-            };
-            match (*loader).finish() {
-                Ok(prepared) => *state = State::Prepared(Box::new(prepared)),
-                Err(e) => {
+        match std::mem::replace(&mut *state, State::Publishing) {
+            State::Publishing => return Err(Failed("the session is already publishing".into())),
+            State::Done => {
+                *state = State::Done;
+                return Err(Failed("the session has ended".into()));
+            }
+            taken => taken,
+        }
+    };
+    let load = match taken {
+        // The database stays in service while the loader merges its files.
+        State::Open(loader) => {
+            // A panic must not leave the session publishing for ever.
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(!sessions.told(1), "injected panic");
+                (*loader).finish()
+            }));
+            match finished {
+                Ok(Ok(prepared)) => Box::new(prepared),
+                failed => {
+                    *session.lock() = State::Done;
                     sessions.map().remove(&session.id);
-                    return Err(bulk_failed(e));
+                    return Err(match failed {
+                        Ok(Err(e)) => bulk_failed(e),
+                        _ => Failed("the publish panicked; nothing was written".into()),
+                    });
                 }
             }
         }
-        match std::mem::replace(&mut *state, State::Publishing) {
-            State::Prepared(load) => load,
-            other @ (State::Publishing | State::Done) => {
-                let why = if matches!(other, State::Publishing) {
-                    "the session is already publishing"
-                } else {
-                    "the session has ended"
-                };
-                *state = other;
-                return Err(Failed(why.into()));
-            }
-            State::Open(_) => unreachable!("finished above"),
-        }
-        // The mutex is released here: the drain below must not block other calls on it.
+        State::Prepared(load) => load,
+        State::Publishing | State::Done => unreachable!("returned above"),
     };
     let started = Instant::now();
     // Out of service: new work on the database fails, retryably, until it is put back.
     let mut arc = match databases.take_for_bulk(name) {
         Ok(arc) => arc,
         Err(e) => {
-            *session.lock() = State::Prepared(load);
+            session.keep(load);
             return Err(if e.contains("already running") {
                 Refusal::Transient(e)
             } else {
@@ -546,7 +770,7 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
                 if Instant::now() >= deadline {
                     // The same handle, its index worker still running: no new one.
                     databases.restore_after_bulk(name, arc, false);
-                    *session.lock() = State::Prepared(load);
+                    session.keep(load);
                     return Err(Failed(format!(
                         "bulk publish waited {} s for running queries and transactions on {name:?} \
                          to end; nothing was written and the session is kept: retry \
@@ -562,6 +786,15 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
     let published =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.publish_bulk(*load)));
     let result = match published {
+        // The rows are there, but the store would refuse every write until it is opened again.
+        Ok(Ok(_)) if db.needs_reopen() || sessions.told(2) => {
+            drop(db);
+            databases.reopen_after_bulk(name).map_err(|why| {
+                Failed(format!(
+                    "the rows were published, but {why}; restart the server to use the database"
+                ))
+            })
+        }
         Ok(Ok(_)) => {
             databases.restore_after_bulk(name, Arc::new(db), true);
             Ok(())

@@ -9,17 +9,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::{AccessContext, GraphAccess};
-use brainwire_bolt::packstream::PackValue;
-use brainwire_bolt::session::{EngineError, OutputMemory, QueryEngine, QueryResult};
+use brainwire_bolt::packstream::{PackValue, MAX_DEPTH};
+use brainwire_bolt::session::{
+    EngineError, Lasting, OutputMemory, QueryEngine, QueryResult, Route,
+};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
-    ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream, QueryTransaction, RunOutput,
+    explain_prefix, ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream,
+    QueryTransaction, RunOutput,
 };
+use brainwire_store::txn::Changes;
 
-use crate::cluster::Replica;
+use crate::cluster::{Replica, NOT_APPLIED};
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
+#[path = "graph_ddl.rs"]
+mod graph_ddl;
 #[cfg(all(test, feature = "virtual-duckdb-engine"))]
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
@@ -42,6 +48,8 @@ enum Command {
         bool, // implicit autocommit RUN, distinct from an explicit BEGIN
         mpsc::Sender<Result<(), EngineError>>,
     ),
+    /// The snapshot the next BEGIN reads (`tx_metadata.brainwire_snapshot`).
+    At(PackValue, mpsc::Sender<Result<(), EngineError>>),
     /// The result and how many of its rows the worker still holds (deferred).
     Run(
         Option<String>,
@@ -53,6 +61,13 @@ enum Command {
     /// rows are left (`LAZY_OPEN` while a lazy result is still being produced).
     Pull(usize, bool, mpsc::Sender<Result<PulledRows, EngineError>>),
     Check(mpsc::Sender<Result<(), EngineError>>),
+    /// Account for this many bytes of rows the session keeps while the next RUN goes on.
+    Hold(
+        usize,
+        mpsc::Sender<Result<Option<OutputMemory>, EngineError>>,
+    ),
+    /// The database a ROUTE means; outside a transaction only.
+    Route(Option<String>, mpsc::Sender<Result<Route, EngineError>>),
     Commit(mpsc::Sender<Result<Option<String>, EngineError>>),
     Abort(mpsc::Sender<Result<(), EngineError>>),
 }
@@ -65,11 +80,23 @@ type PulledRows = (Vec<Vec<PackValue>>, usize, Option<OutputMemory>, usize);
 pub(crate) struct RunAdmission {
     pressure: Arc<PressureGuard>,
     pool: Arc<brainwire_cypher::QueryMemoryPool>,
-    /// The client closed its connection; ends waits, not running work.
+    /// The client left or sent RESET: ends waits and running work, never a commit that began.
     gone: Arc<AtomicBool>,
+    /// What the last RUN did that a rollback does not undo.
+    lasting: Arc<std::sync::Mutex<Lasting>>,
+    /// The last RUN was a read of its own that is over, and this its bookmark if it has one.
+    ended: Arc<std::sync::Mutex<Option<Option<String>>>>,
 }
 
 impl RunAdmission {
+    fn lasts(&self, lasting: Lasting) {
+        *self.lasting.lock().unwrap_or_else(|e| e.into_inner()) = lasting;
+    }
+
+    fn ended(&self) -> std::sync::MutexGuard<'_, Option<Option<String>>> {
+        self.ended.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Ok when process and container memory let a new RUN start, after waiting in the query
     /// pool's line if they do not and `server.admission_wait_ms` is set.
     /// An `open` transaction that ran before goes ahead of new queries: they may need what it holds.
@@ -97,8 +124,15 @@ impl RunAdmission {
 
 /// One worker owns each connection's scoped storage transaction. The worker's
 /// local database handle outlives its transaction, without unsafe lifetimes.
+///
+/// The worker starts with the first command that needs it: a connection that never runs a query
+/// has none, and a thread that the system refuses is the answer to that command.
 pub struct DbEngine {
-    sender: mpsc::SyncSender<Command>,
+    databases: Arc<Databases>,
+    default_database: String,
+    access: AccessContext,
+    replica: Option<Arc<Replica>>,
+    sender: Option<mpsc::SyncSender<Command>>,
     /// Joined on drop: the worker holds the databases and has run RocksDB on its thread, so it
     /// must be gone (its storage handles closed, its thread-local state destroyed) before the
     /// engine's owner goes on. A detached worker that outlives `main` runs RocksDB's thread-exit
@@ -113,10 +147,14 @@ pub struct DbEngine {
     last_pull_consumed: Option<usize>,
     /// The open transaction had a successful RUN.
     ran: bool,
+    /// What an autocommit BEGIN answers, read with the answer of its RUN: one wait, not two.
+    begun: Option<mpsc::Receiver<Result<(), EngineError>>>,
+    /// Nothing the worker answered since the last transaction ended was an error.
+    sound: bool,
 }
 
 impl DbEngine {
-    pub fn new(databases: Arc<Databases>, default_database: String) -> Result<Self, String> {
+    pub fn new(databases: Arc<Databases>, default_database: String) -> Self {
         Self::with_access(
             databases,
             default_database,
@@ -125,10 +163,7 @@ impl DbEngine {
         )
     }
 
-    pub fn new_protected(
-        databases: Arc<Databases>,
-        default_database: String,
-    ) -> Result<Self, String> {
+    pub fn new_protected(databases: Arc<Databases>, default_database: String) -> Self {
         Self::with_access(
             databases,
             default_database,
@@ -141,7 +176,7 @@ impl DbEngine {
         databases: Arc<Databases>,
         default_database: String,
         replica: Arc<Replica>,
-    ) -> Result<Self, String> {
+    ) -> Self {
         Self::with_access(
             databases,
             default_database,
@@ -155,7 +190,7 @@ impl DbEngine {
         default_database: String,
         access: AccessContext,
         replica: Option<Arc<Replica>>,
-    ) -> Result<Self, String> {
+    ) -> Self {
         Self::with_pressure(
             databases,
             default_database,
@@ -171,55 +206,71 @@ impl DbEngine {
         access: AccessContext,
         replica: Option<Arc<Replica>>,
         pressure: Arc<PressureGuard>,
-    ) -> Result<Self, String> {
-        let (sender, receiver) = mpsc::sync_channel(1);
+    ) -> Self {
         let admission = RunAdmission {
             pressure,
             pool: databases.query_pool(),
             gone: Arc::default(),
+            lasting: Arc::default(),
+            ended: Arc::default(),
         };
-        let worker_admission = admission.clone();
-        let worker = thread::Builder::new()
-            .name("brainwire-query".into())
-            .spawn(move || {
-                worker(
-                    receiver,
-                    databases,
-                    default_database,
-                    access,
-                    replica,
-                    worker_admission,
-                )
-            })
-            .map_err(|e| format!("cannot start query worker: {e}"))?;
-        Ok(Self {
-            sender,
-            worker: Some(worker),
+        Self {
+            databases,
+            default_database,
+            access,
+            replica,
+            sender: None,
+            worker: None,
             admission,
             deadline: None,
             deferred: 0,
             pull_memory: None,
             last_pull_consumed: None,
             ran: false,
-        })
+            begun: None,
+            sound: true,
+        }
+    }
+
+    fn started(&mut self) -> Result<&mpsc::SyncSender<Command>, EngineError> {
+        if self.sender.is_none() {
+            let (sender, receiver) = mpsc::sync_channel(2);
+            let (databases, name) = (Arc::clone(&self.databases), self.default_database.clone());
+            let (access, replica) = (self.access.clone(), self.replica.clone());
+            let admission = self.admission.clone();
+            let worker = brainwire_core::threads::spawn("brainwire-query", move || {
+                worker(receiver, databases, name, access, replica, admission)
+            })
+            .map_err(|refused| execution_error(refused.into()))?;
+            self.worker = Some(worker);
+            self.sender = Some(sender);
+        }
+        self.sender.as_ref().ok_or_else(worker_error)
     }
 
     fn ask<T>(
-        &self,
+        &mut self,
         command: impl FnOnce(mpsc::Sender<Result<T, EngineError>>) -> Command,
     ) -> Result<T, EngineError> {
         let (reply, receiver) = mpsc::channel();
-        self.sender
+        self.started()?
             .send(command(reply))
             .map_err(|_| worker_error())?;
-        receiver.recv().map_err(|_| worker_error())?
+        let answer = receiver.recv().unwrap_or_else(|_| Err(worker_error()));
+        // Without a BEGIN what came after it means nothing.
+        let answer = match self.begun.take().map(|begun| begun.recv()) {
+            Some(Ok(Err(refused))) => Err(refused),
+            _ => answer,
+        };
+        self.sound &= answer.is_ok();
+        answer
     }
 }
 
 impl Drop for DbEngine {
     fn drop(&mut self) {
         // Closing the channel ends the worker's loop once its current command is done.
-        drop(std::mem::replace(&mut self.sender, mpsc::sync_channel(0).0));
+        self.sender = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -228,6 +279,10 @@ impl Drop for DbEngine {
 
 impl QueryEngine for DbEngine {
     fn set_access(&mut self, access: AccessContext) -> Result<(), EngineError> {
+        if self.sender.is_none() {
+            self.access = access;
+            return Ok(());
+        }
         self.ask(|reply| Command::SetAccess(access, reply))
     }
 
@@ -286,6 +341,10 @@ impl QueryEngine for DbEngine {
         })
     }
 
+    fn set_snapshot(&mut self, snapshot: &PackValue) -> Result<(), EngineError> {
+        self.ask(|reply| Command::At(snapshot.clone(), reply))
+    }
+
     fn begin_with_timeout(
         &mut self,
         db: Option<&str>,
@@ -298,6 +357,7 @@ impl QueryEngine for DbEngine {
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
         self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
+        *self.admission.ended() = None;
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -323,8 +383,9 @@ impl QueryEngine for DbEngine {
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
         self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
-        self.ask(|reply| {
-            Command::Begin(
+        let (reply, begun) = mpsc::channel();
+        self.started()?
+            .send(Command::Begin(
                 db.map(str::to_owned),
                 read_only,
                 request_id.map(str::to_owned),
@@ -332,12 +393,22 @@ impl QueryEngine for DbEngine {
                 timeout,
                 true,
                 reply,
-            )
-        })
+            ))
+            .map_err(|_| worker_error())?;
+        self.begun = Some(begun);
+        Ok(())
     }
 
     fn check_transaction(&mut self) -> Result<(), EngineError> {
+        // Only a deadline ends a transaction whose last RUN went well.
+        if self.ran && self.sound && self.deadline.is_none() {
+            return Ok(());
+        }
         self.ask(Command::Check)
+    }
+
+    fn route(&mut self, db: Option<&str>) -> Result<Route, EngineError> {
+        self.ask(|reply| Command::Route(db.map(str::to_owned), reply))
     }
 
     fn run(
@@ -348,10 +419,15 @@ impl QueryEngine for DbEngine {
     ) -> Result<QueryResult, EngineError> {
         self.deferred = 0;
         self.last_pull_consumed = None;
-        // A later RUN of an open transaction is admitted by the worker, which knows its place.
-        if !self.ran {
+        self.admission.lasts(Lasting::No);
+        *self.admission.ended() = None;
+        // The worker admits every RUN before it converts its parameters. One with much to copy
+        // is asked here too, before it is copied; a later RUN of an open transaction is not,
+        // for only the worker knows its place.
+        if !self.ran && query.len() + pack_bytes(params) > COPIED_FREELY {
             if let Err(refusal) = self.admission.admit(self.deadline, None) {
                 // Direct engine callers also must not commit writes from a failed RUN.
+                self.begun = None;
                 self.ask(Command::Abort)?;
                 return Err(refusal);
             }
@@ -369,8 +445,24 @@ impl QueryEngine for DbEngine {
         Ok(result)
     }
 
+    fn all_told(&self) -> bool {
+        self.deferred == 0 && self.sound && self.admission.ended().is_some()
+    }
+
+    fn describe(&self, query: &str) -> Option<(&'static str, String)> {
+        brainwire_cypher::shape::shape(query)
+    }
+
     fn client_gone(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.admission.gone))
+    }
+
+    fn lasting(&self) -> Lasting {
+        *self
+            .admission
+            .lasting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn deferred_rows(&self) -> usize {
@@ -394,6 +486,11 @@ impl QueryEngine for DbEngine {
         }
     }
 
+    fn hold(&mut self, rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        let bytes = rows.iter().flatten().map(pack_bytes).sum();
+        self.ask(|reply| Command::Hold(bytes, reply))
+    }
+
     fn take_pull_memory(&mut self) -> Option<OutputMemory> {
         self.pull_memory.take()
     }
@@ -406,6 +503,10 @@ impl QueryEngine for DbEngine {
         self.deferred = 0;
         self.ran = false;
         self.last_pull_consumed = None;
+        self.sound = true;
+        if let Some(bookmark) = self.admission.ended().take() {
+            return Ok(bookmark);
+        }
         self.ask(Command::Commit)
     }
 
@@ -413,6 +514,12 @@ impl QueryEngine for DbEngine {
         self.deferred = 0;
         self.ran = false;
         self.last_pull_consumed = None;
+        self.begun = None;
+        self.sound = true;
+        *self.admission.ended() = None;
+        if self.sender.is_none() {
+            return Ok(());
+        }
         self.ask(Command::Abort)
     }
 }
@@ -426,9 +533,9 @@ fn graph_access(access: &AccessContext, graph: &str) -> Result<QueryAccess, Engi
         AccessContext::Unrestricted => Ok(QueryAccess::UNRESTRICTED),
         AccessContext::Unauthenticated => Err(forbidden()),
         AccessContext::Authenticated(principal) => {
-            let grant = principal.graphs.get(graph).ok_or_else(forbidden)?;
+            let grant = principal.access(graph).ok_or_else(forbidden)?;
             Ok(QueryAccess {
-                write: matches!(grant, GraphAccess::Write),
+                write: grant == GraphAccess::Write,
                 instance_admin: principal.instance_admin,
             })
         }
@@ -460,6 +567,87 @@ fn transaction_visibility(
     }
 }
 
+/// What a value takes in memory.
+fn pack_bytes(value: &PackValue) -> usize {
+    std::mem::size_of::<PackValue>()
+        + match value {
+            PackValue::String(text) => text.len(),
+            PackValue::Bytes(bytes) => bytes.len(),
+            PackValue::List(items) | PackValue::Struct { fields: items, .. } => {
+                items.iter().map(pack_bytes).sum()
+            }
+            PackValue::Map(entries) => entries
+                .iter()
+                .map(|(key, value)| std::mem::size_of::<String>() + key.len() + pack_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+/// Whether a transaction on `name` could begin here, as BEGIN itself decides it: the grant
+/// first, so a name the caller may not use looks the same whether it exists or not.
+fn route(
+    databases: &Databases,
+    access: &AccessContext,
+    replica: Option<&Replica>,
+    name: &str,
+) -> Result<Route, EngineError> {
+    graph_access(access, name)?;
+    let mut route = Route::here(name);
+    if let Some(replica) = replica {
+        // The driver asks the next address it was given.
+        route.group = replica
+            .route()
+            .map_err(|message| error("Neo.TransientError.General.DatabaseUnavailable", message))?;
+    }
+    #[cfg(feature = "virtual-duckdb-engine")]
+    if databases.virtual_graph(name).is_some() || databases.credentials_required(name).is_some() {
+        return Ok(route);
+    }
+    let found = open_database(databases, name);
+    if found.is_err() && replica.is_some_and(|replica| !replica.leads()) {
+        // This voter may not have the graph yet; the leader's answer is the one that counts.
+        return Err(error(
+            "Neo.TransientError.Database.DatabaseUnavailable",
+            format!("database {name:?} is not open on this voter; ask the leader"),
+        ));
+    }
+    found?;
+    Ok(route)
+}
+
+fn open_database(
+    databases: &Databases,
+    name: &str,
+) -> Result<Arc<brainwire_store::db::Database>, EngineError> {
+    databases.lookup(name).map_err(|publishing| {
+        if publishing {
+            error(
+                "Neo.TransientError.Database.DatabaseUnavailable",
+                format!("bulk publish in progress on database {name:?}; retry"),
+            )
+        } else if databases.is_damaged(name) {
+            // Never "not found": a client could answer that by creating and loading it again.
+            error(
+                "Neo.DatabaseError.Database.UnableToStartDatabase",
+                format!("database {name:?} is damaged and is not served; see the server log"),
+            )
+        } else {
+            error(
+                "Neo.ClientError.Database.DatabaseNotFound",
+                format!("database {name:?} not found"),
+            )
+        }
+    })
+}
+
+fn already_active() -> EngineError {
+    error(
+        "Neo.ClientError.Transaction.TransactionStartFailed",
+        "transaction already active",
+    )
+}
+
 fn worker_error() -> EngineError {
     error(
         "Neo.DatabaseError.General.UnknownError",
@@ -468,7 +656,7 @@ fn worker_error() -> EngineError {
 }
 
 fn worker(
-    receiver: mpsc::Receiver<Command>,
+    mut receiver: mpsc::Receiver<Command>,
     databases: Arc<Databases>,
     default_database: String,
     mut access: AccessContext,
@@ -478,14 +666,20 @@ fn worker(
     // A `db.bulk.publish` ended the transaction; the client's PULL (which checks it first) and its
     // COMMIT or ABORT still succeed. Only the next BEGIN or the COMMIT / ABORT closes it.
     let mut bulk_ended = false;
+    let mut at = None;
     while let Ok(command) = receiver.recv() {
         match command {
             Command::SetAccess(next, reply) => {
                 access = next;
                 let _ = reply.send(Ok(()));
             }
+            Command::At(snapshot, reply) => {
+                at = Some(snapshot);
+                let _ = reply.send(Ok(()));
+            }
             Command::Begin(name, read_only, request_id, delegated, timeout, autocommit, reply) => {
                 bulk_ended = false;
+                let at = at.take();
                 let name = name.as_deref().unwrap_or(&default_database);
                 let visibility = match transaction_visibility(&access, delegated) {
                     Ok(visibility) => visibility,
@@ -521,12 +715,19 @@ fn worker(
                     };
                     // A visibility that sees everything needs no row filter.
                     let visibility = visibility.filter(|visibility| !visibility.sees_everything());
+                    let at = match at.map(virtual_engine::snapshot).transpose() {
+                        Ok(at) => at.unwrap_or(brainwire_virtual::mapping::SnapshotSpec::Latest),
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
                     virtual_engine::serve(
                         &receiver,
                         &databases,
                         &graph,
                         query_access,
-                        visibility,
+                        (visibility, at),
                         deadline,
                         name,
                         &mut access,
@@ -540,6 +741,14 @@ fn worker(
                 if let Some(why) = databases.credentials_required(name) {
                     let _ =
                         reply.send(Err(error(brainwire_virtual::credentials::UNAVAILABLE, why)));
+                    continue;
+                }
+                if at.is_some() {
+                    let _ = reply.send(Err(error(
+                        "Neo.ClientError.Statement.NotSupported",
+                        "brainwire_snapshot reads a virtual graph over a ducklake source; a \
+                         stored graph keeps no snapshots",
+                    )));
                     continue;
                 }
                 let standalone_request = if let (Some(seed), None) = (&request_id, &replica) {
@@ -590,20 +799,10 @@ fn worker(
                 } else {
                     None
                 };
-                let database = match databases.lookup(name) {
+                let database = match open_database(&databases, name) {
                     Ok(database) => database,
-                    Err(publishing) => {
-                        let _ = reply.send(Err(if publishing {
-                            error(
-                                "Neo.TransientError.Database.DatabaseUnavailable",
-                                format!("bulk publish in progress on database {name:?}; retry"),
-                            )
-                        } else {
-                            error(
-                                "Neo.ClientError.Database.DatabaseNotFound",
-                                format!("database {name:?} not found"),
-                            )
-                        }));
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
                         continue;
                     }
                 };
@@ -642,6 +841,9 @@ fn worker(
                 if read_only {
                     transaction = transaction.read_only();
                 }
+                if autocommit {
+                    transaction = transaction.autocommit();
+                }
                 if let Some(deadline) = deadline {
                     transaction = transaction.with_deadline(deadline);
                     if let Err(err) = transaction.check_transaction_deadline() {
@@ -652,9 +854,11 @@ fn worker(
                 if let Some(root) = databases.checkpoint_dir() {
                     transaction = transaction.with_checkpoint_dir(root.to_path_buf());
                 }
-                if replica.is_some() {
-                    transaction = transaction.with_replicated_ids();
-                }
+                transaction = if replica.is_some() {
+                    transaction.with_replicated_ids()
+                } else {
+                    transaction.taking_turns()
+                };
                 #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(attached) = databases.hybrid(name) {
                     // Each attached graph needs its own read grant; without it, queries reading
@@ -742,23 +946,40 @@ fn worker(
                                 continue;
                             }
                             stream = None;
-                            // A RUN is accepted only when the previous result is pulled or
-                            // discarded, so nothing of it is held anymore.
+                            // What earlier results still hold was accounted for on its own
+                            // (`Command::Hold`), or their rows came with leases.
                             if ran_query {
                                 transaction.results_released();
                             }
                             let params = admission
                                 .admit(deadline, ran_query.then_some(&transaction))
-                                .and_then(|()| params_from_pack(&params));
+                                .and_then(|()| params_from_pack(params));
+                            let mut alone = false;
                             let output = match params {
                                 Err(error) => Err(error),
                                 Ok(params) => {
-                                    if databases.request_ledger_enabled() {
-                                        match standalone_requests::status_query(
-                                            &query,
-                                            &params,
-                                            databases.query_limits().memory_bytes,
-                                        ) {
+                                    // What the server runs itself. A syntax error is reported by
+                                    // the RUN below.
+                                    let own = if databases.request_ledger_enabled()
+                                        || online_admin::may_call(&query)
+                                    {
+                                        match transaction.parse(&query) {
+                                            Ok(parsed) => Some(parsed),
+                                            Err(brainwire_cypher::ExecError::Syntax(_)) => None,
+                                            Err(error) => {
+                                                transaction.rollback();
+                                                let _ = reply.send(Err(execution_error(error)));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(own) =
+                                        own.as_ref().filter(|_| databases.request_ledger_enabled())
+                                    {
+                                        match standalone_requests::status_query(&own.query, &params)
+                                        {
                                             Ok(Some(seed)) => {
                                                 let result = transaction
                                                     .admit_control_request(query.len(), &params)
@@ -790,8 +1011,9 @@ fn worker(
                                                 if result.is_err() {
                                                     transaction.rollback();
                                                 }
-                                                let _ =
-                                                    reply.send(result.map(|result| (result, 0)));
+                                                let _ = reply.send(result.map(|result| {
+                                                    (described(result, name, "r", NONE), 0)
+                                                }));
                                                 continue;
                                             }
                                             Err(error) => {
@@ -802,7 +1024,10 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
-                                    if online_admin::ends_transaction(&query)
+                                    let publishes = own
+                                        .as_ref()
+                                        .filter(|own| online_admin::ends_transaction(&own.query));
+                                    if publishes.is_some()
                                         && online_admin::is_admin(&access)
                                         && !restricted
                                         && query_access.write
@@ -817,11 +1042,11 @@ fn worker(
                                         )));
                                         continue;
                                     }
-                                    if online_admin::ends_transaction(&query)
-                                        && online_admin::is_admin(&access)
-                                        && !restricted
-                                        && query_access.write
-                                    {
+                                    if let Some(own) = publishes.filter(|_| {
+                                        online_admin::is_admin(&access)
+                                            && !restricted
+                                            && query_access.write
+                                    }) {
                                         // The publish needs this database to have one owner: end
                                         // this transaction and let go of the handle first. The
                                         // statement is the transaction's last; a COMMIT after it
@@ -832,7 +1057,7 @@ fn worker(
                                         drop(_writer_permit);
                                         drop(database);
                                         let result = online_admin::call(
-                                            &query,
+                                            &own.query,
                                             &params,
                                             &access,
                                             restricted,
@@ -841,38 +1066,87 @@ fn worker(
                                             name,
                                         )
                                         .expect("a bulk publish call");
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        admission.lasts(Lasting::Answered);
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         bulk_ended = true;
                                         break;
                                     }
-                                    if let Some(result) = online_admin::call(
-                                        &query,
-                                        &params,
-                                        &access,
-                                        restricted,
-                                        query_access.write,
-                                        &databases,
-                                        name,
-                                    ) {
+                                    if let Some(result) = graph_ddl::call(
+                                        &query, &access, restricted, !read_only, &databases, name,
+                                    )
+                                    .or_else(|| {
+                                        online_admin::call(
+                                            &own.as_ref()?.query,
+                                            &params,
+                                            &access,
+                                            restricted,
+                                            query_access.write,
+                                            &databases,
+                                            name,
+                                        )
+                                    }) {
                                         ran_query = true;
+                                        if graph_ddl::changes(&query)
+                                            || own.as_ref().is_some_and(|own| {
+                                                online_admin::changes(&own.query)
+                                            })
+                                        {
+                                            admission.lasts(Lasting::Answered);
+                                        }
                                         if result.is_err() {
                                             transaction.rollback();
                                         }
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         continue;
                                     }
+                                    drop(own);
                                     ran_query = true;
-                                    let (back, lazy) = lazy_run(
-                                        transaction,
-                                        &receiver,
+                                    let lazy = lazy_run(
+                                        &mut transaction,
+                                        &mut receiver,
                                         deadline,
+                                        &admission.gone,
                                         (&query, &params, query_access),
+                                        name,
                                         &reply,
                                     );
-                                    transaction = back;
+                                    if transaction.outlasts_rollback() {
+                                        admission.lasts(Lasting::Partly);
+                                    }
+                                    // A read on its own is over once its rows are found: nobody
+                                    // has to ask for its COMMIT.
+                                    alone = autocommit
+                                        && deadline.is_none()
+                                        && replica.is_none()
+                                        && standalone_request.is_none();
                                     match lazy {
                                         Lazy::Finished(next) => {
                                             pending = next;
+                                            continue;
+                                        }
+                                        Lazy::Answered(output) => {
+                                            let answer = (described(output, name, "r", NONE), 0);
+                                            if alone && transaction.only_reads() {
+                                                let read = end_read(transaction, name, restricted);
+                                                let _ = reply.send(read.map(|bookmark| {
+                                                    *admission.ended() = Some(bookmark);
+                                                    answer
+                                                }));
+                                                break;
+                                            }
+                                            let result = transaction.check_transaction_deadline();
+                                            if result.is_err() {
+                                                transaction.rollback();
+                                            }
+                                            let _ = reply.send(
+                                                result.map(|()| answer).map_err(execution_error),
+                                            );
                                             continue;
                                         }
                                         Lazy::Output(output) => output.map_err(execution_error),
@@ -889,6 +1163,7 @@ fn worker(
                                             memory: None,
                                             fields: rows.fields().to_vec(),
                                             rows: vec![],
+                                            summary: vec![],
                                         },
                                         Some(rows),
                                     )),
@@ -897,7 +1172,12 @@ fn worker(
                                     transaction
                                         .check_transaction_deadline()
                                         .map(|()| {
-                                            let mut output = output;
+                                            let (kind, changes) = transaction.take_summary();
+                                            let mut output = described(output, name, kind, changes);
+                                            if explain_prefix(&query).is_some() {
+                                                let plan = plan(&output.fields, &output.rows);
+                                                output.summary.extend(plan);
+                                            }
                                             output.memory = Some(OutputMemory::new(
                                                 transaction.output_memory_lease(),
                                             ));
@@ -913,6 +1193,18 @@ fn worker(
                             if result.is_err() {
                                 stream = None;
                                 transaction.rollback();
+                            }
+                            if alone
+                                && result.is_ok()
+                                && stream.is_none()
+                                && transaction.only_reads()
+                            {
+                                let read = end_read(transaction, name, restricted);
+                                let _ = reply.send(read.and_then(|bookmark| {
+                                    *admission.ended() = Some(bookmark);
+                                    result
+                                }));
+                                break;
                             }
                             let _ = reply.send(result);
                         }
@@ -948,6 +1240,20 @@ fn worker(
                                 stream = None;
                             }
                             let _ = reply.send(result);
+                        }
+                        Command::Hold(bytes, reply) => {
+                            // The RUN's own account is given back first, so its rows do not
+                            // count twice. Rows still in `stream` count again when fetched.
+                            transaction.results_released();
+                            let held = transaction.output_memory_lease().reserve_output(bytes);
+                            if held.is_err() {
+                                stream = None;
+                                transaction.rollback();
+                            }
+                            let _ = reply.send(
+                                held.map(|lease| Some(OutputMemory::new(lease)))
+                                    .map_err(execution_error),
+                            );
                         }
                         Command::Check(reply) => {
                             // The pre-dispatch check is this operation's deadline
@@ -987,6 +1293,8 @@ fn worker(
                                                 == "replicated transaction revision conflict"
                                             {
                                                 "Neo.TransientError.Transaction.Conflict"
+                                            } else if message.starts_with(NOT_APPLIED) {
+                                                "Neo.TransientError.General.DatabaseUnavailable"
                                             } else if message.contains("exceeds")
                                                 || message.contains("validation limits")
                                             {
@@ -1000,12 +1308,18 @@ fn worker(
                                     Err(err) => Err(execution_error(err)),
                                 }
                             } else if let Some((scope, seed)) = &standalone_request {
-                                transaction.commit_identified(scope, seed).map(|_| None).map_err(|error| match error {
+                                transaction.commit_identified(scope, seed).map(|receipt| Some(bookmark(name, receipt.sequence))).map_err(|error| match error {
                                     brainwire_cypher::exec::IdentifiedCommitError::Execution(error) => commit_error(error),
                                     brainwire_cypher::exec::IdentifiedCommitError::Ledger(error) => standalone_requests::ledger_error(error),
                                 })
                             } else {
-                                transaction.commit().map(|_| None).map_err(commit_error)
+                                // A write names its commit, a read the last commit it saw.
+                                let read = transaction.snapshot_sequence().filter(|_| !restricted);
+                                transaction
+                                    .commit()
+                                    .map(|wrote| wrote.or(read))
+                                    .map(|sequence| sequence.map(|n| bookmark(name, n)))
+                                    .map_err(commit_error)
                             };
                             let _ = reply.send(result);
                             break;
@@ -1015,11 +1329,11 @@ fn worker(
                             let _ = reply.send(Ok(()));
                             break;
                         }
-                        Command::Begin(_, _, _, _, _, _, reply) => {
-                            let _ = reply.send(Err(error(
-                                "Neo.ClientError.Transaction.TransactionStartFailed",
-                                "transaction already active",
-                            )));
+                        Command::Begin(_, _, _, _, _, _, reply) | Command::At(_, reply) => {
+                            let _ = reply.send(Err(already_active()));
+                        }
+                        Command::Route(_, reply) => {
+                            let _ = reply.send(Err(already_active()));
                         }
                     }
                 }
@@ -1027,6 +1341,10 @@ fn worker(
             Command::Abort(reply) => {
                 bulk_ended = false;
                 let _ = reply.send(Ok(()));
+            }
+            Command::Route(name, reply) => {
+                let name = name.as_deref().unwrap_or(&default_database);
+                let _ = reply.send(route(&databases, &access, replica.as_deref(), name));
             }
             Command::Check(reply) => {
                 let _ = reply.send(if bulk_ended {
@@ -1050,6 +1368,12 @@ fn worker(
                     "no active transaction",
                 )));
             }
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Err(error(
+                    "Neo.ClientError.Transaction.TransactionNotFound",
+                    "no active transaction",
+                )));
+            }
             Command::Commit(reply) => {
                 let ended = std::mem::take(&mut bulk_ended);
                 let _ = reply.send(if ended {
@@ -1064,6 +1388,20 @@ fn worker(
         }
     }
 }
+
+/// Ends a transaction that only read. Returns its bookmark: the last commit it saw.
+fn end_read(
+    mut transaction: QueryTransaction<'_>,
+    name: &str,
+    restricted: bool,
+) -> Result<Option<String>, EngineError> {
+    let read = transaction.snapshot_sequence().filter(|_| !restricted);
+    transaction.commit().map_err(commit_error)?;
+    Ok(read.map(|n| bookmark(name, n)))
+}
+
+/// A RUN whose text and parameters are no longer than this is copied for the worker unasked.
+const COPIED_FREELY: usize = 64 << 10;
 
 /// Output pages are bounded and own their accounting until transport delivery.
 const LAZY_PAGE: usize = 1000;
@@ -1085,6 +1423,8 @@ enum Lazy {
     /// The RUN was answered lazily and its result has ended (consumed, discarded or
     /// interrupted). Carries the command that interrupted it, if any.
     Finished(Option<Command>),
+    /// It was over before a helper took it: all its rows, for the RUN to answer with.
+    Answered(QueryResult),
     /// Not a lazy plan (or refused before its fields): the ordinary path's output.
     Output(Result<RunOutput, ExecError>),
 }
@@ -1092,11 +1432,40 @@ enum Lazy {
 /// What the worker holds of a lazy result between PULLs.
 struct LazyRows {
     produced: mpsc::Receiver<Produced>,
+    stop: StopRun,
     buffer: std::collections::VecDeque<LeasedRow>,
     bytes: usize,
     page_limit: usize,
     open: bool,
     failure: Option<EngineError>,
+}
+
+/// Stops a RUN whose client left or sent RESET.
+#[derive(Default)]
+struct StopRun {
+    gone: Arc<AtomicBool>,
+    cancellation: Arc<AtomicBool>,
+}
+
+impl StopRun {
+    /// The producer's next message, or `None` once it ended or was told to stop.
+    fn next(&self, produced: &mpsc::Receiver<Produced>) -> Option<Produced> {
+        loop {
+            if self.gone.load(Ordering::Acquire) {
+                self.cancellation.store(true, Ordering::Release);
+                return None;
+            }
+            // ponytail: polls; the flag has no waker, and only an open RUN looks at it.
+            match produced.recv_timeout(Duration::from_millis(10)) {
+                Ok(message) => return Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire)
+    }
 }
 
 impl LazyRows {
@@ -1123,9 +1492,13 @@ impl LazyRows {
             && self.open
             && self.failure.is_none()
         {
-            match self.produced.recv() {
-                Ok(message) => self.absorb(message),
-                Err(_) => self.open = false,
+            match self.stop.next(&self.produced) {
+                Some(message) => self.absorb(message),
+                None if self.stop.stopped() => {
+                    self.failure = Some(execution_error(ExecError::TimedOut));
+                }
+                // It says `Done` or why not: without either it died, and the rows are not all.
+                None => self.failure = Some(worker_error()),
             }
         }
         // Lookahead may add a page, so do not repeat it while an earlier page
@@ -1157,157 +1530,262 @@ impl LazyRows {
     }
 }
 
-/// Runs a RUN on a scoped producer thread (docs/design/lazy-executor.md). A plan that
-/// streams answers RUN with its fields and no records; PULL drains the bounded
-/// producer queue (at most two pages). Any other command stops the
-/// producer and is handed back; the transaction always comes back.
-fn lazy_run<'db>(
-    transaction: QueryTransaction<'db>,
-    receiver: &mpsc::Receiver<Command>,
+/// What a helper hands back once a lazy result ended.
+struct Served {
+    receiver: mpsc::Receiver<Command>,
+    /// The fields were sent: RUN is answered.
+    started: bool,
+    interrupted: Option<Command>,
+}
+
+/// How long a RUN may work before a helper answers for it. Most reads by key are over by then,
+/// and each time a thread waits for another costs them more than their own work.
+const HEAD_START: Duration = Duration::from_millis(1);
+
+/// What a helper needs to answer the client while the RUN goes on.
+struct Serving {
+    lazy: LazyRows,
+    commands: mpsc::Receiver<Command>,
+    lease: brainwire_cypher::exec::QueryMemoryLease,
+    hand_back: mpsc::Sender<Served>,
+}
+
+/// Runs a RUN here while a helper thread answers the client (docs/design/lazy-executor.md). A
+/// plan that streams answers RUN with its fields and no records; PULL drains the bounded queue
+/// of the rows found (at most two pages). Any other command stops the RUN and is handed back.
+/// A RUN that ends within [`HEAD_START`] and one page has no use for the helper.
+fn lazy_run(
+    transaction: &mut QueryTransaction<'_>,
+    receiver: &mut mpsc::Receiver<Command>,
     deadline: Option<Instant>,
+    gone: &Arc<AtomicBool>,
     (query, params, access): (&str, &BTreeMap<String, Value>, QueryAccess),
+    name: &str,
     reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
-) -> (QueryTransaction<'db>, Lazy) {
+) -> Lazy {
+    let helper = match brainwire_core::threads::helper() {
+        Ok(helper) => helper,
+        Err(refused) => return Lazy::Output(Err(refused.into())),
+    };
     let lease = transaction.output_memory_lease();
     let page_limit = lease.output_page_bytes();
-    let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let producer_cancel = Arc::clone(&cancellation);
-    std::thread::scope(|scope| {
-        let (pages, produced) = mpsc::sync_channel::<Produced>(2);
-        let producer = scope.spawn(move || {
-            let mut transaction = transaction;
-            let header = pages.clone();
-            let mut page = Vec::new();
-            let mut page_bytes = 0;
-            let mut producer_page_limit = page_limit;
-            let mut failed = None;
-            let mut started = false;
-            let result = transaction.run_lazy_leased_with_access(
-                query,
-                params,
-                access,
-                &mut |fields| {
-                    started = true;
-                    header.send(Produced::Fields(fields.to_vec())).is_ok()
-                },
-                producer_cancel,
-                &mut |row, bytes, reservation| {
-                    producer_page_limit = producer_page_limit.min(reservation.output_page_bytes());
-                    match row.into_iter().map(out_to_pack).collect::<Result<_, _>>() {
-                        Ok(row) => page.push((row, reservation, bytes)),
-                        Err(error) => {
-                            failed = Some(error);
-                            return false;
-                        }
-                    }
-                    page_bytes += bytes;
-                    if page.len() < LAZY_PAGE && page_bytes < producer_page_limit {
-                        return true;
-                    }
-                    let full = Produced::Page(std::mem::take(&mut page));
-                    page_bytes = 0;
-                    pages.send(full).is_ok()
-                },
-            );
-            let outcome = match result {
-                Ok(LazyRun::Streamed) => {
-                    if let Some(error) = failed {
-                        transaction.rollback();
-                        let _ = pages.send(Produced::Failed(error));
-                    } else {
-                        if !page.is_empty() {
-                            let _ = pages.send(Produced::Page(page));
-                        }
-                        let _ = pages.send(Produced::Done);
-                    }
-                    None
-                }
-                Ok(LazyRun::Output(output)) => Some(Ok(output)),
-                Err(error) if started => {
-                    let _ = pages.send(Produced::Failed(execution_error(error)));
-                    None
-                }
-                Err(error) => Some(Err(error)),
-            };
-            (transaction, outcome)
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let stop = StopRun {
+        gone: Arc::clone(gone),
+        cancellation: Arc::clone(&cancellation),
+    };
+    let (pages, produced) = mpsc::sync_channel::<Produced>(2);
+    let (hand_back, served) = mpsc::channel();
+    let lazy = LazyRows {
+        produced,
+        stop,
+        buffer: Default::default(),
+        bytes: 0,
+        page_limit,
+        open: true,
+        failure: None,
+    };
+    // Until it is handed back: if the helper dies the commands are gone, which ends the worker.
+    let serving = Arc::new(std::sync::Mutex::new(Some(Serving {
+        lazy,
+        commands: std::mem::replace(receiver, mpsc::channel().1),
+        lease,
+        hand_back,
+    })));
+    // Whoever takes it answers the client.
+    let take = |serving: &std::sync::Mutex<Option<Serving>>| {
+        serving.lock().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    let (go, told) = mpsc::channel::<()>();
+    let (name, answer, theirs) = (name.to_string(), reply.clone(), Arc::clone(&serving));
+    helper.run(move || {
+        let _ = told.recv_timeout(HEAD_START);
+        let Some(Serving {
+            lazy,
+            commands,
+            lease,
+            hand_back,
+        }) = take(&theirs)
+        else {
+            return;
+        };
+        let (started, interrupted) = serve_lazy(lazy, &commands, deadline, lease, &name, &answer);
+        let _ = hand_back.send(Served {
+            receiver: commands,
+            started,
+            interrupted,
         });
-        let join = |producer: std::thread::ScopedJoinHandle<'_, _>| {
-            producer
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    let mut page = Vec::new();
+    let mut page_bytes = 0;
+    let mut producer_page_limit = page_limit;
+    let mut failed = None;
+    let mut started = None;
+    let mut paged = false;
+    let result = transaction.run_lazy_leased_with_access(
+        query,
+        params,
+        access,
+        &mut |fields| {
+            started = Some(fields.to_vec());
+            pages.send(Produced::Fields(fields.to_vec())).is_ok()
+        },
+        Arc::clone(&cancellation),
+        &mut |row, bytes, reservation| {
+            producer_page_limit = producer_page_limit.min(reservation.output_page_bytes());
+            match row.into_iter().map(out_to_pack).collect::<Result<_, _>>() {
+                Ok(row) => page.push((row, reservation, bytes)),
+                Err(error) => {
+                    failed = Some(error);
+                    return false;
+                }
+            }
+            page_bytes += bytes;
+            if page.len() < LAZY_PAGE && page_bytes < producer_page_limit {
+                return true;
+            }
+            let full = Produced::Page(std::mem::take(&mut page));
+            page_bytes = 0;
+            if !std::mem::replace(&mut paged, true) {
+                let _ = go.send(());
+            }
+            pages.send(full).is_ok()
+        },
+    );
+    // An error behind the columns belongs to the PULL, as it does when it comes later.
+    let whole = !paged && failed.is_none() && (started.is_none() || result.is_ok());
+    if let Some(serving) = whole.then(|| take(&serving)).flatten() {
+        *receiver = serving.commands;
+        return match result {
+            Ok(LazyRun::Streamed) => {
+                let mut leases = Vec::with_capacity(page.len());
+                let rows = (page.into_iter())
+                    .map(|(row, lease, _)| {
+                        leases.push(lease);
+                        row
+                    })
+                    .collect();
+                Lazy::Answered(QueryResult {
+                    memory: Some(OutputMemory::new((serving.lease, leases))),
+                    fields: started.unwrap_or_default(),
+                    rows,
+                    summary: vec![],
+                })
+            }
+            Ok(LazyRun::Output(output)) => Lazy::Output(Ok(output)),
+            Err(error) => Lazy::Output(Err(error)),
         };
-        let Ok(Produced::Fields(fields)) = produced.recv() else {
-            cancellation.store(true, std::sync::atomic::Ordering::Release);
-            drop(produced);
-            let (transaction, outcome) = join(producer);
-            let output = outcome.unwrap_or_else(|| {
-                Ok(RunOutput::Ready(QueryOutput {
-                    fields: vec![],
-                    rows: vec![],
-                }))
-            });
-            return (transaction, Lazy::Output(output));
-        };
-        let mut lazy = LazyRows {
-            produced,
-            buffer: Default::default(),
-            bytes: 0,
-            page_limit,
-            open: true,
-            failure: None,
-        };
-        // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
-        // a parallel scan with no matches must remain cancellable before its first page.
-        let _ = reply.send(Ok((
+    }
+    drop(go);
+    let outcome = match result {
+        Ok(LazyRun::Streamed) => {
+            if let Some(error) = failed {
+                transaction.rollback();
+                let _ = pages.send(Produced::Failed(error));
+            } else {
+                if !page.is_empty() {
+                    let _ = pages.send(Produced::Page(page));
+                }
+                let _ = pages.send(Produced::Done);
+            }
+            None
+        }
+        Ok(LazyRun::Output(output)) => Some(Ok(output)),
+        Err(error) if started.is_some() => {
+            let _ = pages.send(Produced::Failed(execution_error(error)));
+            None
+        }
+        Err(error) => Some(Err(error)),
+    };
+    drop(pages);
+    let Ok(served) = served.recv() else {
+        return Lazy::Output(Err(ExecError::TimedOut));
+    };
+    *receiver = served.receiver;
+    if served.started {
+        return Lazy::Finished(served.interrupted);
+    }
+    if cancellation.load(Ordering::Acquire) {
+        return Lazy::Output(Err(ExecError::TimedOut));
+    }
+    Lazy::Output(outcome.unwrap_or_else(|| {
+        Ok(RunOutput::Ready(QueryOutput {
+            fields: vec![],
+            rows: vec![],
+        }))
+    }))
+}
+
+/// Answers the client from what a lazy RUN finds, until the result ends or a command interrupts
+/// it. Whether the RUN was answered, and that command.
+fn serve_lazy(
+    mut lazy: LazyRows,
+    receiver: &mpsc::Receiver<Command>,
+    deadline: Option<Instant>,
+    lease: impl Send + Sync + 'static,
+    name: &str,
+    reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
+) -> (bool, Option<Command>) {
+    let Some(Produced::Fields(fields)) = lazy.stop.next(&lazy.produced) else {
+        return (false, None);
+    };
+    // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
+    // a parallel scan with no matches must remain cancellable before its first page.
+    let _ = reply.send(Ok((
+        // Only a read answers before it is done.
+        described(
             QueryResult {
                 memory: Some(OutputMemory::new(lease)),
                 fields,
                 rows: vec![],
+                summary: vec![],
             },
-            LAZY_OPEN,
-        )));
-        let interrupted = loop {
-            let command = match deadline {
-                Some(deadline) => receiver
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .ok(),
-                None => receiver.recv().ok(),
-            };
-            let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            match command {
-                Some(Command::Check(check)) if !late => {
-                    let _ = check.send(Ok(()));
-                }
-                Some(Command::Pull(n, discard, pull)) if !late => {
-                    if discard && n == LAZY_OPEN {
-                        let _ = pull.send(Ok((vec![], 0, None, 0)));
-                        break None;
-                    }
-                    lazy.fill(n);
-                    if let Some(error) = lazy.failure.take() {
-                        let _ = pull.send(Err(error));
-                        break None;
-                    }
-                    let (rows, remaining, memory, consumed) = lazy.take(n);
-                    let (rows, memory) = if discard {
-                        (vec![], None)
-                    } else {
-                        (rows, memory)
-                    };
-                    let _ = pull.send(Ok((rows, remaining, memory, consumed)));
-                    if remaining == 0 {
-                        break None;
-                    }
-                }
-                // Cancellation is observed inside scans, even without output.
-                other => break other,
-            }
+            name,
+            "r",
+            NONE,
+        ),
+        LAZY_OPEN,
+    )));
+    let interrupted = loop {
+        let command = match deadline {
+            Some(deadline) => receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => receiver.recv().ok(),
         };
-        cancellation.store(true, std::sync::atomic::Ordering::Release);
-        drop(lazy);
-        let (transaction, _) = join(producer);
-        (transaction, Lazy::Finished(interrupted))
-    })
+        let late = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        match command {
+            Some(Command::Check(check)) if !late => {
+                let _ = check.send(Ok(()));
+            }
+            Some(Command::Pull(n, discard, pull)) if !late => {
+                if discard && n == LAZY_OPEN {
+                    let _ = pull.send(Ok((vec![], 0, None, 0)));
+                    break None;
+                }
+                lazy.fill(n);
+                if let Some(error) = lazy.failure.take() {
+                    let _ = pull.send(Err(error));
+                    break None;
+                }
+                let (rows, remaining, memory, consumed) = lazy.take(n);
+                let (rows, memory) = if discard {
+                    (vec![], None)
+                } else {
+                    (rows, memory)
+                };
+                let _ = pull.send(Ok((rows, remaining, memory, consumed)));
+                if remaining == 0 {
+                    break None;
+                }
+            }
+            // Cancellation is observed inside scans, even without output.
+            other => break other,
+        }
+    };
+    // The RUN sees it inside scans, even without output.
+    lazy.stop.cancellation.store(true, Ordering::Release);
+    (true, interrupted)
 }
 
 /// The instant a transaction must end by: the earlier of the client's and the server's timeout.
@@ -1362,10 +1840,18 @@ fn expired_transaction<T>(
                 let _ = reply.send(Ok(()));
                 return;
             }
-            Command::Begin(_, _, _, _, _, _, reply) | Command::Check(reply) => {
+            Command::Begin(_, _, _, _, _, _, reply)
+            | Command::At(_, reply)
+            | Command::Check(reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Run(_, _, _, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
+            Command::Route(_, reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Pull(_, _, reply) => {
@@ -1391,60 +1877,63 @@ fn type_error(message: impl Into<String>) -> EngineError {
     error("Neo.ClientError.Statement.TypeError", message)
 }
 
-fn params_from_pack(value: &PackValue) -> Result<BTreeMap<String, Value>, EngineError> {
+/// Takes the message instead of copying it: a parameter can be a batch of thousands of rows.
+fn params_from_pack(value: PackValue) -> Result<BTreeMap<String, Value>, EngineError> {
     let PackValue::Map(entries) = value else {
         return Err(type_error("parameters must be a map"));
     };
     entries
-        .iter()
-        .map(|(key, value)| value_from_pack(value, 0).map(|value| (key.clone(), value)))
+        .into_iter()
+        .map(|(key, value)| value_from_pack(value, 0).map(|value| (key, value)))
         .collect()
 }
 
-fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError> {
-    if depth > 64 {
-        return Err(type_error("parameter nesting exceeds 64 levels"));
+fn value_from_pack(value: PackValue, depth: usize) -> Result<Value, EngineError> {
+    if depth > MAX_DEPTH {
+        return Err(type_error("a parameter is nested too deep"));
     }
     Ok(match value {
         PackValue::Null => Value::Null,
-        PackValue::Bool(v) => Value::Bool(*v),
-        PackValue::Int(v) => Value::Int(*v),
-        PackValue::Float(v) if v.is_finite() => Value::Float(*v),
-        PackValue::Float(_) => return Err(type_error("nonfinite parameter float")),
-        PackValue::String(v) => Value::Str(v.clone()),
+        PackValue::Bool(v) => Value::Bool(v),
+        PackValue::Int(v) => Value::Int(v),
+        PackValue::Float(v) => Value::Float(v),
+        PackValue::String(v) => Value::Str(v),
         PackValue::List(items) => Value::List(
             items
-                .iter()
+                .into_iter()
                 .map(|item| value_from_pack(item, depth + 1))
                 .collect::<Result<_, _>>()?,
         ),
         PackValue::Map(entries) => Value::Map(
             entries
-                .iter()
-                .map(|(key, item)| {
-                    value_from_pack(item, depth + 1).map(|value| (key.clone(), value))
-                })
+                .into_iter()
+                .map(|(key, item)| value_from_pack(item, depth + 1).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?,
         ),
-        PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(*tag, fields) {
+        PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(tag, &fields) {
             Some(value) => Value::Temporal(value.map_err(type_error)?),
+            None if matches!(tag, 0x58 | 0x59) => {
+                return Err(type_error(
+                    "points are not supported: pass the coordinates as numbers",
+                ))
+            }
             None => return Err(type_error("unsupported parameter value type")),
         },
-        PackValue::Bytes(_) => return Err(type_error("unsupported parameter value type")),
+        PackValue::Bytes(v) => Value::Bytes(v),
     })
 }
 
 fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
-    if depth > 64 {
-        return Err(type_error("result nesting exceeds 64 levels"));
+    if depth > MAX_DEPTH {
+        return Err(type_error("a result value is nested too deep"));
     }
     Ok(match value {
         Value::Null => PackValue::Null,
         Value::Bool(v) => PackValue::Bool(v),
         Value::Int(v) => PackValue::Int(v),
-        Value::Float(v) if v.is_finite() => PackValue::Float(v),
-        Value::Float(_) => return Err(type_error("nonfinite stored float")),
+        Value::Float(v) => PackValue::Float(v),
         Value::Str(v) => PackValue::String(v),
+        Value::Bytes(v) => PackValue::Bytes(v),
         Value::List(items) => PackValue::List(
             items
                 .into_iter()
@@ -1571,7 +2060,94 @@ fn output_to_bolt(output: QueryOutput) -> Result<QueryResult, EngineError> {
         memory: None,
         fields: output.fields,
         rows,
+        summary: vec![],
     })
+}
+
+const NONE: Changes = Changes {
+    nodes_created: 0,
+    nodes_deleted: 0,
+    relationships_created: 0,
+    relationships_deleted: 0,
+    properties_set: 0,
+    labels_added: 0,
+};
+
+/// `result` with what the summary tells of its RUN: the query type, the database and, for a
+/// write, what it changed under the names Neo4j uses.
+fn described(mut result: QueryResult, db: &str, kind: &str, changes: Changes) -> QueryResult {
+    let text = |text: &str| PackValue::String(text.into());
+    result.summary.push(("type".into(), text(kind)));
+    result.summary.push(("db".into(), text(db)));
+    let mut stats: Vec<_> = [
+        ("nodes-created", changes.nodes_created),
+        ("nodes-deleted", changes.nodes_deleted),
+        ("relationships-created", changes.relationships_created),
+        ("relationships-deleted", changes.relationships_deleted),
+        ("properties-set", changes.properties_set),
+        ("labels-added", changes.labels_added),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| (name.to_owned(), PackValue::Int(count as i64)))
+    .collect();
+    if !stats.is_empty() {
+        stats.push(("contains-updates".into(), PackValue::Bool(true)));
+        result.summary.push(("stats".into(), PackValue::Map(stats)));
+    }
+    result
+}
+
+fn bookmark(db: &str, sequence: u64) -> String {
+    format!("brainwire:{db}:{sequence}")
+}
+
+/// Drivers read a plan recursively (Python stops near 1000 calls); a longer chain of operators
+/// is only in the rows.
+const MAX_PLAN_DEPTH: usize = 100;
+
+/// The rows of EXPLAIN as the operator tree drivers expect. Each row is an operator; `id` and
+/// `parent`, when the rows have them, are its place, and a parent comes before its children.
+fn plan(fields: &[String], rows: &[Vec<PackValue>]) -> Option<(String, PackValue)> {
+    let text = |text: &str| PackValue::String(text.into());
+    let operator = |name: PackValue, args, children| {
+        PackValue::Map(vec![
+            ("operatorType".into(), name),
+            ("args".into(), PackValue::Map(args)),
+            ("identifiers".into(), PackValue::List(vec![])),
+            ("children".into(), PackValue::List(children)),
+        ])
+    };
+    let mut children: BTreeMap<i64, (usize, Vec<PackValue>)> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate().rev() {
+        let (mut id, mut parent) = (at as i64 + 1, 0);
+        let (mut name, mut args) = (text("SQL"), vec![]);
+        for (field, value) in fields.iter().zip(row) {
+            match (field.as_str(), value) {
+                (_, PackValue::Null) => {}
+                ("id", PackValue::Int(n)) => id = *n,
+                ("parent", PackValue::Int(n)) => parent = *n,
+                ("operator", value) => name = value.clone(),
+                (_, value) => args.push((field.clone(), value.clone())),
+            }
+        }
+        let (depth, mut below) = children.remove(&id).unwrap_or_default();
+        below.reverse();
+        if depth >= MAX_PLAN_DEPTH {
+            return None;
+        }
+        let siblings = children.entry(parent).or_default();
+        siblings.0 = siblings.0.max(depth + 1);
+        siblings.1.push(operator(name, args, below));
+    }
+    let (_, mut roots) = children.remove(&0)?;
+    roots.reverse();
+    let root = match roots.len() {
+        1 => roots.remove(0),
+        // A subquery is a tree of its own.
+        _ => operator(text("Query"), vec![], roots),
+    };
+    Some(("plan".into(), root))
 }
 
 fn error_code(error: &ExecError) -> &'static str {
@@ -1580,11 +2156,13 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::Syntax(_) | ExecError::Unsupported(_) => "Neo.ClientError.Statement.SyntaxError",
         ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
         ExecError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
+        ExecError::Statement { code, .. } => code,
         ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
         ExecError::ConstraintViolation(_) => "Neo.ClientError.Schema.ConstraintValidationFailed",
-        ExecError::MemoryLimit { .. }
-        | ExecError::MemoryPoolExhausted { .. }
-        | ExecError::ListTooLarge { .. }
+        ExecError::MemoryLimit { .. } | ExecError::ListTooLarge { .. } => {
+            brainwire_bolt::session::MEMORY_LIMIT
+        }
+        ExecError::MemoryPoolExhausted { .. }
         | ExecError::ProcessMemoryLimit { .. }
         | ExecError::Spill(_) => brainwire_bolt::session::MEMORY_REFUSED,
         ExecError::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
@@ -1595,6 +2173,11 @@ fn error_code(error: &ExecError) -> &'static str {
             GraphError::Store(StoreError::DiskFull { .. })
             | GraphError::Txn(TxnError::Store(StoreError::DiskFull { .. })),
         ) => "Neo.TransientError.General.DiskSpaceExhausted",
+        // Refused before the write: a driver may try another server, the promoted one.
+        ExecError::Graph(
+            GraphError::Store(StoreError::Fenced)
+            | GraphError::Txn(TxnError::Store(StoreError::Fenced)),
+        ) => "Neo.TransientError.General.DatabaseUnavailable",
         ExecError::Graph(_) => "Neo.DatabaseError.General.UnknownError",
         ExecError::External { code, .. } => code,
     }
@@ -1633,7 +2216,7 @@ fn internal_detail(error: &ExecError) -> bool {
     use brainwire_store::{db::StoreError, graph::GraphError, txn::TxnError};
     match error {
         ExecError::Graph(GraphError::Store(e) | GraphError::Txn(TxnError::Store(e))) => {
-            !matches!(e, StoreError::DiskFull { .. })
+            !matches!(e, StoreError::DiskFull { .. } | StoreError::Fenced)
         }
         ExecError::Spill(text) => text.starts_with("spill file:"),
         _ => false,
@@ -1717,8 +2300,7 @@ mod tests {
             AccessContext::Unrestricted,
             None,
             guard,
-        )
-        .unwrap();
+        );
         (dir, databases, engine, pressured)
     }
 
@@ -1890,14 +2472,14 @@ mod tests {
             AccessContext::Unrestricted,
             None,
             guard,
-        )
-        .unwrap();
+        );
         engine.begin(None).unwrap();
         let error = engine
             .run(
                 None,
                 "CREATE (:Customer {entity_id:'never'})",
-                &PackValue::Bytes(vec![1]),
+                // Long enough to be asked about before it is copied for the worker too.
+                &PackValue::Bytes(vec![1; COPIED_FREELY + 1]),
             )
             .err()
             .unwrap();
@@ -1905,6 +2487,117 @@ mod tests {
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
         engine.abort().unwrap();
+    }
+
+    #[test]
+    fn a_small_run_is_refused_under_memory_pressure_before_parameter_conversion() {
+        let (_dir, databases, mut engine, pressured) = pressure_fixture();
+        pressured.store(true, std::sync::atomic::Ordering::SeqCst);
+        for autocommit in [true, false] {
+            if autocommit {
+                engine
+                    .begin_autocommit_with_timeout(None, false, None, None, None)
+                    .unwrap();
+            } else {
+                engine.begin(None).unwrap();
+            }
+            let error = engine
+                .run(
+                    None,
+                    "CREATE (:Customer {entity_id:'never'})",
+                    &PackValue::Bytes(vec![1]),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "Neo.TransientError.General.MemoryPressure");
+            assert!(!engine.all_told());
+            engine.abort().unwrap();
+        }
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
+    }
+
+    /// Begins an autocommit transaction, runs `query` in it and says whether nothing was left
+    /// to wait for.
+    fn run_alone(engine: &mut DbEngine, query: &str) -> (Result<QueryResult, EngineError>, bool) {
+        engine
+            .begin_autocommit_with_timeout(None, false, None, None, None)
+            .unwrap();
+        let result = engine.run(None, query, &PackValue::Map(vec![]));
+        (result, engine.all_told())
+    }
+
+    #[test]
+    fn a_short_read_is_over_when_its_run_answers() {
+        let (_dir, databases, session) = streaming_session(64 << 20);
+        drop(session);
+        seed_customers(&databases, 3, 8);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        // How fast the machine is decides who answers; what is answered may not depend on it.
+        let mut whole = 0;
+        for _ in 0..200 {
+            let (result, told) =
+                run_alone(&mut engine, "MATCH (c:Customer) RETURN c.entity_id AS id");
+            let mut result = result.unwrap();
+            assert_eq!(result.fields, ["id"]);
+            engine.check_transaction().unwrap();
+            if told {
+                whole += 1;
+                assert_eq!(engine.deferred_rows(), 0);
+            } else {
+                result.rows.extend(engine.pull(usize::MAX, false).unwrap());
+                engine.take_pull_memory();
+            }
+            assert_eq!(result.rows.len(), 3);
+            assert!(engine.commit().unwrap().is_some(), "a read has a bookmark");
+        }
+        assert!(whole > 0, "a helper answered every one");
+        // So is one that has to find every row first, and it can be read again and again.
+        for _ in 0..3 {
+            let (result, told) = run_alone(&mut engine, "MATCH (c:Customer) RETURN count(c)");
+            let result = result.unwrap();
+            assert!(told);
+            assert_eq!(result.rows, [[PackValue::Int(3)]]);
+            assert!(engine.commit().unwrap().is_some());
+        }
+        // A write is over at its COMMIT, and a transaction asked for goes on.
+        let (result, told) = run_alone(&mut engine, "CREATE (:Customer {entity_id: 'new'})");
+        result.unwrap();
+        assert!(!told);
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 3);
+        assert!(engine.commit().unwrap().is_some());
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 4);
+        engine.begin(None).unwrap();
+        for _ in 0..2 {
+            engine
+                .run(None, "RETURN 1 AS one", &PackValue::Map(vec![]))
+                .unwrap();
+            assert!(!engine.all_told());
+        }
+        engine.abort().unwrap();
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_begin_that_fails_is_told_by_its_run() {
+        let (_dir, databases, session) = streaming_session(64 << 20);
+        drop(session);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        let explicit = engine.begin(Some("nowhere")).unwrap_err();
+        engine.abort().unwrap();
+        engine
+            .begin_autocommit_with_timeout(Some("nowhere"), false, None, None, None)
+            .unwrap();
+        let refused = engine.run(None, "RETURN 1", &PackValue::Map(vec![]));
+        let refused = refused.err().expect("there is no such database");
+        assert_eq!(
+            (refused.code, refused.message),
+            (explicit.code, explicit.message)
+        );
+        assert!(!engine.all_told());
+        engine.abort().unwrap();
+        let (result, _) = run_alone(&mut engine, "RETURN 1");
+        result.unwrap();
+        engine.commit().unwrap();
     }
 
     #[test]
@@ -1984,7 +2677,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let values = params_from_pack(&input).unwrap();
+        let values = params_from_pack(input).unwrap();
         assert_eq!(values["x"], Value::Int(2));
         assert_eq!(
             values["doc"],
@@ -1996,17 +2689,151 @@ mod tests {
                 Value::Map(BTreeMap::from([("k".into(), Value::Int(-3))])),
             ])
         );
-        assert!(params_from_pack(&PackValue::List(vec![])).is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Bytes(vec![1])
-        )]))
-        .is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Float(f64::NAN)
-        )]))
-        .is_err());
+        assert!(params_from_pack(PackValue::List(vec![])).is_err());
+    }
+
+    #[test]
+    fn every_value_a_driver_sends_comes_back_or_is_refused_for_good() {
+        use PackValue::{Bytes, Float, Int, List};
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let param = |v: &PackValue| PackValue::Map(vec![("v".into(), v.clone())]);
+        let mut run = |query: &str, v: &PackValue| {
+            session.handle(Request::Reset);
+            let run = session.handle(Request::Run {
+                query: query.into(),
+                params: param(v),
+                extra: PackValue::Map(vec![]),
+            });
+            if let Response::Failure { code, message } = &run[0] {
+                return Err((code.clone(), message.clone()));
+            }
+            let rows = pull_n(&mut session, -1).2;
+            Ok(rows
+                .into_iter()
+                .filter_map(|response| match response {
+                    Response::Record(mut row) => Some(row.remove(0)),
+                    Response::Failure { code, message } => panic!("{code}: {message}"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        };
+        // As deep as a message carries: its fields and parameters take two levels.
+        let deep = (0..MAX_DEPTH - 2).fold(Int(1), |v, _| List(vec![v]));
+        for value in [
+            Bytes(vec![]),
+            Bytes(vec![0, 255, 7]),
+            List(vec![Bytes(vec![1]), Int(1)]),
+            Float(f64::INFINITY),
+            Float(f64::NEG_INFINITY),
+            deep.clone(),
+        ] {
+            assert_eq!(
+                run("RETURN $v", &value).unwrap(),
+                std::slice::from_ref(&value)
+            );
+            let grouped = "UNWIND [$v, $v] AS v WITH DISTINCT v WHERE v = $v RETURN v ORDER BY v";
+            assert_eq!(run(grouped, &value).unwrap(), [value]);
+        }
+        let nan = run("RETURN $v", &Float(f64::NAN)).unwrap();
+        assert!(matches!(nan[..], [Float(v)] if v.is_nan()));
+
+        run("CALL db.createIndex('Customer', 'score')", &Int(0)).unwrap();
+        let nan = Float(f64::NAN);
+        run("CREATE (:Customer {entity_id: 'nan', score: $v})", &nan).unwrap();
+        for test in [
+            "c.score = $v",
+            "c.score > $v",
+            "c.score <= $v",
+            "c.score IN [$v]",
+        ] {
+            let query = format!("MATCH (c:Customer) WHERE {test} RETURN c.entity_id");
+            assert_eq!(run(&query, &nan).unwrap(), [], "{test}");
+        }
+
+        let point = PackValue::Struct {
+            tag: 0x58,
+            fields: vec![Int(7203), Float(1.0), Float(2.0)],
+        };
+        let write = "CREATE (:Customer {entity_id: 'x', name: $v})";
+        for (query, value, reason) in [
+            ("RETURN $v", point, "points are not supported"),
+            (write, Bytes(vec![1]), "property name holds bytes"),
+            (
+                write,
+                List(vec![Bytes(vec![1])]),
+                "property name holds bytes",
+            ),
+            (write, deep, "property name is nested too deep"),
+        ] {
+            let (code, message) = run(query, &value).unwrap_err();
+            assert!(code.starts_with("Neo.ClientError.Statement."), "{code}");
+            assert!(message.contains(reason), "{message}");
+        }
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 1);
+    }
+
+    #[test]
+    fn zoned_values_come_back_the_way_a_driver_sent_them() {
+        use PackValue::{Int, String as Text};
+        let (_dir, _databases, mut engine, _) = pressure_fixture();
+        engine.begin(None).unwrap();
+        let strukt = |tag, fields| PackValue::Struct { tag, fields };
+        // 2026-01-09T23:06:40Z, which is 20:06:40 in Sao Paulo; and 10:00 at -03:00.
+        let zoned = strukt(
+            0x69,
+            vec![
+                Int(1_768_000_000),
+                Int(250),
+                Text("America/Sao_Paulo".into()),
+            ],
+        );
+        let time = strukt(0x54, vec![Int(36_000_000_000_000), Int(-10_800)]);
+        let params = PackValue::Map(vec![
+            ("z".into(), zoned.clone()),
+            ("t".into(), time.clone()),
+        ]);
+        let rows = read_rows(
+            &mut engine,
+            "RETURN $z, $t, $z.hour, $z.timezone, $t.offset, $z + duration('PT1H'), time($z), datetime({datetime: $z, timezone: 'Europe/Paris'})",
+            &params,
+        );
+        assert_eq!(rows[0][..2], [zoned.clone(), time]);
+        assert_eq!(rows[0][2], Int(20));
+        assert_eq!(rows[0][3], Text("America/Sao_Paulo".into()));
+        assert_eq!(rows[0][4], Text("-03:00".into()));
+        assert_eq!(
+            rows[0][5],
+            strukt(
+                0x69,
+                vec![
+                    Int(1_768_003_600),
+                    Int(250),
+                    Text("America/Sao_Paulo".into())
+                ]
+            )
+        );
+        assert_eq!(
+            rows[0][6],
+            strukt(0x54, vec![Int(72_400_000_000_250), Int(-10_800)])
+        );
+        // The same instant, on the clock of Paris: 00:06:40 on the 10th.
+        assert_eq!(
+            rows[0][7],
+            strukt(
+                0x69,
+                vec![Int(1_768_000_000), Int(250), Text("Europe/Paris".into())]
+            )
+        );
+        let unknown = PackValue::Map(vec![(
+            "z".into(),
+            strukt(0x69, vec![Int(0), Int(0), Text("Mars/Olympus".into())]),
+        )]);
+        let error = engine.run(None, "RETURN $z", &unknown).err().unwrap();
+        assert!(
+            error.message.contains("unknown time zone"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -2207,9 +3034,51 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_refused_by_the_fence_is_a_retryable_rolled_back_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = directory.path().join("data");
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        let databases = Arc::new(Databases::open_for_standby(&config, Some((60, 1))).unwrap());
+        let mapping: GraphMapping =
+            serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+                .unwrap();
+        databases
+            .get("default")
+            .unwrap()
+            .apply_ontology(&mapping)
+            .unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        databases.resources().refuse_commits();
+        let none = PackValue::Map(vec![]);
+        engine.begin(None).unwrap();
+        let run = engine.run(
+            None,
+            "MERGE (n:Customer {entity_id:'c'}) SET n.v = 1",
+            &none,
+        );
+        let failure = match run {
+            Err(failure) => failure,
+            Ok(_) => engine.commit().expect_err("the fence refuses the commit"),
+        };
+        assert_eq!(
+            failure.code,
+            "Neo.TransientError.General.DatabaseUnavailable"
+        );
+        assert!(failure.message.contains("promoted"), "{}", failure.message);
+        assert!(
+            !failure.message.contains("outcome=unknown"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
     fn a_real_conflicting_commit_reports_rolled_back() {
         let (_directory, databases, mut first) = scoped_engine_fixture();
-        let mut second = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut second = DbEngine::new(Arc::clone(&databases), "default".into());
         first.set_access(AccessContext::Unrestricted).unwrap();
         second.set_access(AccessContext::Unrestricted).unwrap();
         let none = PackValue::Map(vec![]);
@@ -2242,7 +3111,7 @@ mod tests {
     #[test]
     fn node_state_guard_reports_takeover_at_commit_without_disclosing_values() {
         let (_directory, databases, mut old_writer) = scoped_engine_fixture();
-        let mut new_writer = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut new_writer = DbEngine::new(Arc::clone(&databases), "default".into());
         old_writer.set_access(AccessContext::Unrestricted).unwrap();
         new_writer.set_access(AccessContext::Unrestricted).unwrap();
         let none = PackValue::Map(vec![]);
@@ -2305,7 +3174,7 @@ mod tests {
             serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
                 .unwrap();
         db.apply_ontology(&mapping).unwrap();
-        let mut engine = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&dbs), "default".into());
         engine.begin(None).unwrap();
         engine
             .run(
@@ -2319,7 +3188,13 @@ mod tests {
             .run(
                 None,
                 "RETURN $bad",
-                &PackValue::Map(vec![("bad".into(), PackValue::Bytes(vec![1, 2]))])
+                &PackValue::Map(vec![(
+                    "bad".into(),
+                    PackValue::Struct {
+                        tag: 1,
+                        fields: vec![]
+                    }
+                )])
             )
             .is_err());
         assert!(engine.commit().is_err());
@@ -2336,7 +3211,7 @@ mod tests {
         config.memory.memtables = crate::size::ByteSize(16 << 20);
         config.memory.query = crate::size::ByteSize(24_000);
         let databases = Arc::new(Databases::open_all(&config).unwrap());
-        let engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let engine = DbEngine::new(Arc::clone(&databases), "default".into());
         let mut session = Session::new(engine, AuthMode::AllowAll);
         session.handle(Request::Hello {
             extra: PackValue::Map(vec![]),
@@ -2361,7 +3236,7 @@ mod tests {
             held,
             "in-flight output must remain charged after autocommit"
         );
-        let mut other = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut other = DbEngine::new(Arc::clone(&databases), "default".into());
         other.begin(None).unwrap();
         let error = other
             .run(None, "RETURN $text", &params)
@@ -2394,7 +3269,7 @@ mod tests {
         config.memory.memtables = crate::size::ByteSize(16 << 20);
         config.memory.query = crate::size::ByteSize(64 << 10);
         let databases = Arc::new(Databases::open_all(&config).unwrap());
-        let engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let engine = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let mut session = protected_session(engine);
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
         let run = session.handle(Request::Run {
@@ -2436,7 +3311,7 @@ mod tests {
                 config.memory.cache = crate::size::ByteSize(64 << 20);
                 config.memory.memtables = crate::size::ByteSize(16 << 20);
                 let databases = Arc::new(Databases::open_all(&config).unwrap());
-                let engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+                let engine = DbEngine::new(Arc::clone(&databases), "default".into());
                 let mut session = Session::new(engine, AuthMode::AllowAll);
                 session.handle(Request::Hello {
                     extra: PackValue::Map(vec![]),
@@ -2497,7 +3372,8 @@ mod tests {
         let (reply, receiver) = mpsc::channel();
         drop(receiver);
         engine
-            .sender
+            .started()
+            .unwrap()
             .send(Command::Run(
                 None,
                 "RETURN $text".into(),
@@ -2519,8 +3395,8 @@ mod tests {
         config.memory.query = crate::size::ByteSize(24_000);
         let dbs = Arc::new(Databases::open_all(&config).unwrap());
         dbs.create("second").unwrap();
-        let mut a = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
-        let mut b = DbEngine::new(Arc::clone(&dbs), "second".into()).unwrap();
+        let mut a = DbEngine::new(Arc::clone(&dbs), "default".into());
+        let mut b = DbEngine::new(Arc::clone(&dbs), "second".into());
         let params = PackValue::Map(vec![("text".into(), PackValue::String("x".repeat(3000)))]);
         a.begin(None).unwrap();
         a.run(None, "RETURN $text", &params).unwrap();
@@ -2570,8 +3446,100 @@ mod tests {
             .unwrap()
             .apply_ontology(&mapping)
             .unwrap();
-        let engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let engine = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         (directory, databases, engine)
+    }
+
+    /// The flag the transport sets on RESET, GOODBYE or a closed socket ends any kind of RUN,
+    /// and the worker takes the next transaction.
+    #[test]
+    fn a_client_that_gives_up_ends_a_running_query_of_every_kind() {
+        let (_directory, databases, mut engine) = scoped_engine_fixture_with_timeout(600_000);
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        let none = PackValue::Map(vec![]);
+        engine.begin(None).unwrap();
+        engine
+            .run(
+                None,
+                "UNWIND range(1, 300) AS i CREATE (:Customer {entity_id: toString(i)})",
+                &none,
+            )
+            .unwrap();
+        engine.commit().unwrap();
+        let gone = engine.client_gone().unwrap();
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer), (d:Customer) \
+                    WHERE a.entity_id + b.entity_id + c.entity_id + d.entity_id = 'x'";
+        for query in [
+            format!("{slow} RETURN count(*) AS n"),
+            format!("{slow} RETURN a.entity_id AS n"),
+            format!("{slow} RETURN a AS n"),
+            format!("{slow} RETURN count(*) AS n UNION {slow} RETURN 1 AS n"),
+            format!("{slow} SET a.name = 'y'"),
+            "UNWIND range(1, 100000000) AS i WITH i WHERE i < 0 RETURN i".to_string(),
+        ] {
+            engine.begin(None).unwrap();
+            let flag = Arc::clone(&gone);
+            let client = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::Release);
+            });
+            let ran = engine.run(None, &query, &none);
+            let failed = match ran {
+                Err(_) => true,
+                Ok(_) => engine.deferred_rows() > 0 && engine.pull(1000, false).is_err(),
+            };
+            client.join().unwrap();
+            let asked = Instant::now();
+            engine.abort().unwrap();
+            assert!(failed, "{query}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "{query}");
+            gone.store(false, Ordering::Release);
+        }
+        engine.begin(None).unwrap();
+        let output = engine
+            .run(None, "MATCH (n:Customer) RETURN count(n)", &none)
+            .unwrap();
+        let rows = match engine.deferred_rows() {
+            0 => output.rows.clone(),
+            _ => engine.pull(10, false).unwrap(),
+        };
+        assert_eq!(rows, [[PackValue::Int(300)]]);
+        drop((output, engine.take_pull_memory()));
+        engine.commit().unwrap();
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_route_is_granted_and_named_as_a_begin_would_be() {
+        let (_directory, _databases, mut engine) = scoped_engine_fixture();
+        assert_eq!(
+            engine.route(None).err().unwrap().code,
+            "Neo.ClientError.Security.Forbidden"
+        );
+        engine
+            .set_access(AccessContext::Authenticated(
+                brainwire_bolt::auth::Principal {
+                    id: "reader".into(),
+                    graphs: BTreeMap::from([("other".into(), GraphAccess::Read)]),
+                    instance_admin: false,
+                    visibility_delegate: false,
+                    node_visibility: None,
+                },
+            ))
+            .unwrap();
+        assert_eq!(engine.route(Some("other")).unwrap().db, "other");
+        let hidden = engine.route(Some("default")).err().unwrap();
+        let missing = engine.route(Some("nothing")).err().unwrap();
+        assert_eq!(
+            (hidden.code, hidden.message),
+            (missing.code, missing.message)
+        );
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        assert_eq!(engine.route(None).unwrap().db, "default");
+        assert_eq!(
+            engine.route(Some("nothing")).err().unwrap().code,
+            "Neo.ClientError.Database.DatabaseNotFound"
+        );
     }
 
     #[test]
@@ -2593,7 +3561,7 @@ mod tests {
             .unwrap()
             .apply_ontology(&mapping)
             .unwrap();
-        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let empty = PackValue::Map(vec![]);
         let query = "CALL db.checkpoint('online-1') YIELD name, tracked RETURN name";
         let principal = |instance_admin| {
@@ -2874,6 +3842,8 @@ mod tests {
         for query in [
             "MERGE (n:Customer {entity_id:'read-write'})",
             "CALL db.setNodeAcl({label:'Customer',entityId:'read-write',allow:['user']}) YIELD updated RETURN updated",
+            "CREATE DATABASE another",
+            "DROP DATABASE another IF EXISTS",
         ] {
             engine.begin_read_only(None).unwrap();
             assert_eq!(
@@ -3088,6 +4058,14 @@ mod tests {
         let (_directory, databases, engine) = scoped_engine_fixture();
         let mut session = protected_session(engine);
         stage_session_write(&mut session, &databases, explicit);
+        if explicit {
+            // Refused, and the transaction is gone.
+            assert!(matches!(
+                session.handle(Request::Logoff)[0],
+                Response::Failure { .. }
+            ));
+            assert_session_write_discarded(&databases);
+        }
         let result = session.handle(Request::Logoff);
         assert_eq!(result, vec![Response::Success(vec![])]);
         assert_eq!(
@@ -3148,16 +4126,15 @@ mod tests {
             let (_directory, databases, engine) = scoped_engine_fixture();
             let mut session = protected_session(engine);
             stage_session_write(&mut session, &databases, explicit);
+            if explicit {
+                session.handle(Request::Rollback);
+            }
             session.handle(Request::Logoff);
             assert!(matches!(
                 session.handle(Request::Reset)[0],
-                Response::Failure { .. }
+                Response::Success(_)
             ));
-            assert_eq!(session.state(), brainwire_bolt::session::State::Defunct);
             for request in [
-                Request::Logon {
-                    auth: service_credentials("writer"),
-                },
                 Request::Run {
                     query: "RETURN 1".into(),
                     params: PackValue::Map(vec![]),
@@ -3168,7 +4145,14 @@ mod tests {
                 },
                 Request::Commit,
             ] {
-                assert!(session.handle(request).is_empty());
+                assert!(matches!(
+                    session.handle(request)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(
+                    session.state(),
+                    brainwire_bolt::session::State::Authentication
+                );
             }
             assert_session_write_discarded(&databases);
         }
@@ -3216,7 +4200,7 @@ mod tests {
             serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
                 .unwrap();
         db.apply_ontology(&mapping).unwrap();
-        let mut engine = DbEngine::new(dbs, "default".into()).unwrap();
+        let mut engine = DbEngine::new(dbs, "default".into());
         let empty = PackValue::Map(vec![]);
         engine.begin(None).unwrap();
         engine
@@ -3234,7 +4218,7 @@ mod tests {
             .run(None, "RETURN $large", &params)
             .err()
             .expect("guard must reject oversized parameter");
-        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_LIMIT);
         assert!(
             error.message.contains("reason=statement_limit")
                 && error.message.contains("rolled_back=true"),
@@ -3265,7 +4249,7 @@ mod tests {
             serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
                 .unwrap();
         db.apply_ontology(&mapping).unwrap();
-        let mut engine = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&dbs), "default".into());
         let empty = PackValue::Map(vec![]);
         assert_eq!(
             engine.begin(Some("missing")).unwrap_err().code,
@@ -3292,7 +4276,7 @@ mod tests {
         engine
             .run(None, "CREATE (c:Customer {entity_id: 'two'})", &empty)
             .unwrap();
-        assert_eq!(engine.commit().unwrap(), None);
+        assert!(engine.commit().unwrap().is_some());
         assert_eq!(db.stats().unwrap().nodes, 1);
 
         engine.begin(None).unwrap();
@@ -3319,7 +4303,7 @@ mod tests {
         db.apply_ontology(&mapping).unwrap();
         let empty = PackValue::Map(vec![]);
         for reset in [true, false] {
-            let engine = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
+            let engine = DbEngine::new(Arc::clone(&dbs), "default".into());
             let mut session = Session::new(engine, AuthMode::AllowAll);
             session.handle(Request::Hello {
                 extra: empty.clone(),
@@ -3368,8 +4352,8 @@ mod tests {
             serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
                 .unwrap();
         db.apply_ontology(&mapping).unwrap();
-        let mut first = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
-        let mut second = DbEngine::new(Arc::clone(&dbs), "default".into()).unwrap();
+        let mut first = DbEngine::new(Arc::clone(&dbs), "default".into());
+        let mut second = DbEngine::new(Arc::clone(&dbs), "default".into());
         let empty = PackValue::Map(vec![]);
         first.begin(None).unwrap();
         second.begin(None).unwrap();
@@ -3385,6 +4369,54 @@ mod tests {
         second.abort().unwrap();
         assert_eq!(db.stats().unwrap().nodes, 1);
     }
+    /// Many sessions add to one node, each in an explicit transaction of one statement: the
+    /// server puts them in line, and what each one read is what it committed.
+    #[test]
+    fn sessions_that_write_one_node_take_turns() {
+        let (_directory, databases, mut left) = scoped_engine_fixture();
+        left.set_access(AccessContext::Unrestricted).unwrap();
+        let none = PackValue::Map(vec![]);
+        let add = "MERGE (n:Customer {entity_id:'hot'}) SET n.v = coalesce(n.v, 0) + 1 RETURN n.v";
+        // A client that vanishes in the middle leaves nothing behind.
+        left.begin(None).unwrap();
+        left.run(None, add, &none).unwrap();
+        drop(left);
+        let mut seen: Vec<i64> = thread::scope(|scope| {
+            let client = |_| {
+                scope.spawn(|| {
+                    let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
+                    let mut seen = vec![];
+                    while seen.len() < 10 {
+                        engine.begin(None).unwrap();
+                        let output = engine.run(None, add, &none).unwrap();
+                        let [row] = output.rows.as_slice() else {
+                            panic!("one row");
+                        };
+                        let [PackValue::Int(value)] = row.as_slice() else {
+                            panic!("one number");
+                        };
+                        match engine.commit() {
+                            Ok(_) => seen.push(*value),
+                            // Its turn passed: only when the whole machine stood still.
+                            Err(error) => {
+                                assert_eq!(error.code, "Neo.TransientError.Transaction.Outdated")
+                            }
+                        }
+                    }
+                    seen
+                })
+            };
+            let clients: Vec<_> = (0..8).map(client).collect();
+            clients
+                .into_iter()
+                .flat_map(|client| client.join().unwrap())
+                .collect()
+        });
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=80).collect::<Vec<_>>());
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
     fn timeout_extra(ms: i64) -> PackValue {
         PackValue::Map(vec![("tx_timeout".into(), PackValue::Int(ms))])
     }
@@ -3573,7 +4605,7 @@ mod tests {
             .apply_ontology(&mapping)
             .unwrap();
         let mut session = Session::new(
-            DbEngine::new(Arc::clone(&databases), "default".into()).unwrap(),
+            DbEngine::new(Arc::clone(&databases), "default".into()),
             AuthMode::AllowAll,
         );
         session.handle(Request::Hello {
@@ -3587,7 +4619,7 @@ mod tests {
 
     /// `count` customers, each with a `name` of `width` characters, ten per write.
     fn seed_customers(databases: &Arc<Databases>, count: usize, width: usize) {
-        let mut engine = DbEngine::new(Arc::clone(databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(databases), "default".into());
         for start in (0..count).step_by(10) {
             let rows = (start..count.min(start + 10))
                 .map(|i| PackValue::String(format!("c{i}")))
@@ -3671,7 +4703,7 @@ mod tests {
     fn lazy_run_returns_fields_without_waiting_for_an_initial_page() {
         let (_directory, databases, session) = streaming_session(4 << 20);
         drop(session);
-        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into());
         engine.begin(None).unwrap();
         let result = engine
             .run(
@@ -3711,6 +4743,240 @@ mod tests {
         session.handle(Request::Reset);
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
         assert_eq!(session.state(), brainwire_bolt::session::State::Ready);
+    }
+
+    /// The metadata of the result's last SUCCESS.
+    fn summary(session: &mut Session<DbEngine>, query: &str) -> BTreeMap<String, PackValue> {
+        let run = run_query(session, query);
+        assert!(matches!(run[0], Response::Success(_)), "{query}: {run:?}");
+        match pull_n(session, -1).2.pop() {
+            Some(Response::Success(meta)) => meta.into_iter().collect(),
+            last => panic!("{query}: {last:?}"),
+        }
+    }
+
+    #[test]
+    fn the_summary_says_what_a_query_was_and_what_it_changed() {
+        let (_dir, _databases, mut session) = streaming_session(64 << 20);
+        for (query, kind, stats) in [
+            ("RETURN 1", "r", vec![]),
+            (
+                "CREATE (:Customer {entity_id: 'a', name: 'x', gone: null})",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 2),
+                    ("labels-added", 1),
+                ],
+            ),
+            // The server makes the id of this one up.
+            (
+                "CREATE (c:Customer {name: 'y'}) RETURN c.name",
+                "rw",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            ("MERGE (:Customer {entity_id: 'a'})", "w", vec![]),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) SET c.name = 'z' REMOVE c.gone",
+                "w",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) REMOVE c.name RETURN 1",
+                "rw",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) \
+                 MERGE (t:Segment {entity_id: 't'}) MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("relationships-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}), (t:Segment {entity_id: 't'}) \
+                 MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![],
+            ),
+            (
+                "MATCH (n) DETACH DELETE n",
+                "w",
+                vec![("nodes-deleted", 3), ("relationships-deleted", 1)],
+            ),
+            ("MATCH (n) DETACH DELETE n", "w", vec![]),
+        ] {
+            let summary = summary(&mut session, query);
+            assert_eq!(summary["type"], PackValue::String(kind.into()), "{query}");
+            assert_eq!(summary["db"], PackValue::String("default".into()));
+            let expected = (!stats.is_empty()).then(|| {
+                let counts = stats
+                    .iter()
+                    .map(|(name, n)| (name.to_string(), PackValue::Int(*n)));
+                let updates = ("contains-updates".to_owned(), PackValue::Bool(true));
+                PackValue::Map(counts.chain([updates]).collect())
+            });
+            assert_eq!(summary.get("stats"), expected.as_ref(), "{query}");
+        }
+        let index = "CALL db.createIndex('Customer', 'name')";
+        let made = summary(&mut session, index);
+        assert_eq!(made["type"], PackValue::String("s".into()));
+    }
+
+    #[test]
+    fn a_bookmark_names_the_commit_a_write_made_or_a_read_saw() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let wrote = summary(&mut session, "CREATE (:Customer {entity_id: 'a'})");
+        let sequence = databases.get("default").unwrap().commit_sequence().unwrap();
+        let expected = PackValue::String(format!("brainwire:default:{sequence}"));
+        assert_eq!(wrote["bookmark"], expected);
+        assert_eq!(summary(&mut session, "RETURN 1")["bookmark"], expected);
+
+        session.handle(Request::Begin {
+            extra: PackValue::Map(vec![(
+                "bookmarks".into(),
+                PackValue::List(vec![expected.clone()]),
+            )]),
+        });
+        assert!(
+            !summary(&mut session, "CREATE (:Customer {entity_id: 'b'})").contains_key("bookmark")
+        );
+        let commit = session.handle(Request::Commit);
+        let next = PackValue::String(format!("brainwire:default:{}", sequence + 1));
+        assert!(
+            matches!(&commit[0], Response::Success(meta) if meta.contains(&("bookmark".into(), next))),
+            "{commit:?}"
+        );
+    }
+
+    #[test]
+    fn explain_answers_with_a_plan_beside_its_rows() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let field = |plan: &PackValue, name: &str| plan.get(name).cloned().unwrap();
+        let query = "EXPLAIN MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name";
+        let mut plan = summary(&mut session, query)["plan"].clone();
+        let mut operators = 0;
+        loop {
+            operators += 1;
+            assert!(matches!(field(&plan, "operatorType"), PackValue::String(_)));
+            assert!(matches!(field(&plan, "args"), PackValue::Map(args) if !args.is_empty()));
+            assert_eq!(field(&plan, "identifiers"), PackValue::List(vec![]));
+            let PackValue::List(mut children) = field(&plan, "children") else {
+                panic!("{plan:?}")
+            };
+            let Some(child) = children.pop() else { break };
+            plan = child;
+        }
+        run_query(&mut session, query);
+        assert_eq!(pull_n(&mut session, -1).0, operators);
+
+        // Two trees, as with a subquery, come under one operator, in order.
+        let fields = ["id", "parent", "operator"].map(String::from);
+        let row = |id, parent: Option<i64>| {
+            let parent = parent.map_or(PackValue::Null, PackValue::Int);
+            vec![
+                PackValue::Int(id),
+                parent,
+                PackValue::String(format!("o{id}")),
+            ]
+        };
+        let rows = [row(1, None), row(2, Some(1)), row(3, Some(1)), row(4, None)];
+        let (_, root) = super::plan(&fields, &rows).unwrap();
+        fn names(plan: &PackValue) -> String {
+            let (Some(PackValue::String(name)), Some(PackValue::List(children))) =
+                (plan.get("operatorType"), plan.get("children"))
+            else {
+                panic!("{plan:?}")
+            };
+            let children: Vec<_> = children.iter().map(names).collect();
+            format!("{name}({})", children.join(","))
+        }
+        assert_eq!(names(&root), "Query(o1(o2(),o3()),o4())");
+        let long: Vec<_> = (1..=500)
+            .map(|id| row(id, (id > 1).then_some(id - 1)))
+            .collect();
+        assert!(super::plan(&fields, &long).is_none());
+
+        // EXPLAIN of a write writes nothing.
+        let explained = summary(&mut session, "EXPLAIN CREATE (:Customer {entity_id: 'a'})");
+        assert!(explained.contains_key("plan") && !explained.contains_key("stats"));
+        assert_eq!(
+            databases
+                .get("default")
+                .unwrap()
+                .begin()
+                .counts()
+                .unwrap()
+                .map_or(0, |c| c.total_nodes()),
+            0
+        );
+    }
+
+    #[test]
+    fn a_write_between_does_not_change_an_open_read() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        seed_customers(&databases, 30, 8);
+        let none = || PackValue::Map(vec![]);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+            "UNWIND range(1, 30) AS i WITH collect(i) AS all UNWIND all AS i RETURN i",
+        ] {
+            session.handle(Request::Begin { extra: none() });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 5).0, 5);
+            let write = "MATCH (c:Customer) DETACH DELETE c RETURN count(*)";
+            let run = run_query(&mut session, write);
+            assert!(matches!(run[0], Response::Success(_)), "{read}: {run:?}");
+            assert_eq!(pull_n(&mut session, -1).0, 1);
+            let batch = session.handle(Request::Pull {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))]),
+            });
+            assert!(databases.query_pool().usage().reserved_bytes > 0);
+            let rows = batch
+                .into_iter()
+                .filter(|r| matches!(r, Response::Record(_)))
+                .count();
+            assert_eq!(rows, 25, "{read}");
+            assert!(matches!(
+                session.handle(Request::Rollback)[0],
+                Response::Success(_)
+            ));
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
+    }
+
+    #[test]
+    fn an_open_result_that_does_not_fit_fails_the_transaction() {
+        let (_dir, databases, mut session) = streaming_session(1 << 20);
+        seed_customers(&databases, 60, 32 << 10);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+        ] {
+            session.handle(Request::Begin {
+                extra: PackValue::Map(vec![]),
+            });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 1).0, 1);
+            let run = run_query(&mut session, "RETURN 1");
+            assert!(
+                matches!(&run[0], Response::Failure { message, .. }
+                    if message.contains("brainwire.memory")),
+                "{read}: {run:?}"
+            );
+            session.handle(Request::Reset);
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
     }
 
     #[test]
@@ -3845,7 +5111,8 @@ mod tests {
             seen,
             ["n12", "n3", "n6", "n9"].map(|s| PackValue::String(s.into()))
         );
-        engine.commit().unwrap();
+        // A commit number would tell this reader when others write.
+        assert_eq!(engine.commit().unwrap(), None);
     }
 
     #[test]
@@ -3879,6 +5146,7 @@ mod tests {
         drop(send);
         let mut lazy = LazyRows {
             produced,
+            stop: Default::default(),
             buffer: Default::default(),
             bytes: 0,
             page_limit: 300,
@@ -3900,6 +5168,24 @@ mod tests {
         assert!(!lazy.open);
     }
 
+    #[test]
+    fn rows_that_stop_without_an_end_are_not_the_whole_answer() {
+        let (send, produced) = mpsc::channel();
+        send.send(Produced::Page(vec![])).unwrap();
+        drop(send);
+        let mut lazy = LazyRows {
+            produced,
+            stop: Default::default(),
+            buffer: Default::default(),
+            bytes: 0,
+            page_limit: 300,
+            open: true,
+            failure: None,
+        };
+        lazy.fill(10);
+        assert!(lazy.failure.is_some());
+    }
+
     // -- lazy results (docs/design/lazy-executor.md) --
 
     #[test]
@@ -3916,7 +5202,7 @@ mod tests {
         // A no-match parallel RUN returns fields before PULL enumerates its result,
         // so RESET can cancel the producer even though it has emitted no records.
         let empty_query = "MATCH (n:Customer) WHERE n.name = 'missing' RETURN n";
-        let mut direct = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let mut direct = DbEngine::new(Arc::clone(&databases), "default".into());
         direct.begin(None).unwrap();
         let header = direct
             .run(None, empty_query, &PackValue::Map(vec![]))
@@ -3931,6 +5217,28 @@ mod tests {
         direct.abort().unwrap();
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
         drop(direct);
+        // The system starts only so many threads: none; the worker; also the producer; also one
+        // of the scan. Each time that is an error to try again, and nothing stays behind.
+        for threads in 0..4 {
+            let mut short = DbEngine::new(Arc::clone(&databases), "default".into());
+            assert!(short.set_access(AccessContext::Unrestricted).is_ok());
+            assert!(short.abort().is_ok(), "needs no thread");
+            let before = brainwire_core::threads::refused_total();
+            brainwire_core::threads::allow_only(threads);
+            let answer = short.begin(None).and_then(|()| {
+                short.run(None, "MATCH (n:Customer) RETURN n", &PackValue::Map(vec![]))?;
+                short.pull(60_000, false)
+            });
+            brainwire_core::threads::allow_only(usize::MAX);
+            let Err(error) = answer else {
+                panic!("an answer without its threads");
+            };
+            assert_eq!(error.code, brainwire_core::threads::NO_THREADS, "{threads}");
+            assert!(brainwire_core::threads::refused_total() > before);
+            short.abort().unwrap();
+            drop(short);
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+        }
         let header = run_query(&mut session, empty_query);
         assert!(matches!(header[0], Response::Success(_)), "{header:?}");
         session.handle(Request::Reset);
@@ -4002,7 +5310,7 @@ mod tests {
                 address.send(listener.local_addr().unwrap()).unwrap();
                 brainwire_bolt::server::serve_until(
                     listener,
-                    move || DbEngine::new(Arc::clone(&server_databases), "default".into()).unwrap(),
+                    move || DbEngine::new(Arc::clone(&server_databases), "default".into()),
                     brainwire_bolt::server::ConnectionLimits::default(),
                     AuthMode::AllowAll,
                     async {
@@ -4166,7 +5474,7 @@ mod tests {
         let batch = session.handle(Request::Pull {
             extra: PackValue::Map(vec![("n".into(), PackValue::Int(-1))]),
         });
-        assert!(batch.iter().any(|r| matches!(r, Response::Failure { code, .. } if code == brainwire_bolt::session::MEMORY_REFUSED)), "an unconsumed materialized batch must respect the pool");
+        assert!(batch.iter().any(|r| matches!(r, Response::Failure { code, .. } if code == brainwire_bolt::session::MEMORY_LIMIT)), "an unconsumed materialized batch must respect the pool");
         assert!(databases.query_pool().usage().reserved_bytes <= 400_000);
         session.handle(Request::Reset);
         drop(batch);

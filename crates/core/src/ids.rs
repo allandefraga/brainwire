@@ -103,6 +103,67 @@ impl EdgeId {
     }
 }
 
+/// Shows ids without their order: a keyed permutation of the integers, for readers who may not
+/// learn from an id how many nodes or relationships there are, or which came first. The key
+/// stays in the store, so an id is the same for as long as the store lives, and
+/// [`IdKey::open`] takes one back to the stored id.
+///
+/// The low [`IdKey::BITS`] bits are permuted and the rest kept, so an id a JavaScript number
+/// holds exactly stays one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IdKey([u64; 2]);
+
+/// The key is a secret: not in a log or a panic message.
+impl std::fmt::Debug for IdKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdKey(..)")
+    }
+}
+
+impl IdKey {
+    const HALF: u32 = 26;
+    pub const BITS: u32 = 2 * Self::HALF;
+    const ROUNDS: u64 = 6;
+
+    pub fn new(bytes: [u8; 16]) -> Self {
+        let raw = u128::from_be_bytes(bytes);
+        Self([(raw >> 64) as u64, raw as u64])
+    }
+
+    pub fn to_bytes(self) -> [u8; 16] {
+        (u128::from(self.0[0]) << 64 | u128::from(self.0[1])).to_be_bytes()
+    }
+
+    /// One round of the Feistel network: SipHash, a keyed function made for short input.
+    #[allow(deprecated)] // `SipHasher` is stable and has no other keyed form in std.
+    fn round(self, round: u64, half: u64) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = std::hash::SipHasher::new_with_keys(self.0[0], self.0[1]);
+        hash.write_u64(round << Self::HALF | half);
+        hash.finish() & ((1 << Self::HALF) - 1)
+    }
+
+    /// The id shown for a stored one.
+    pub fn seal(self, id: u64) -> u64 {
+        let mask = (1 << Self::HALF) - 1;
+        let (mut left, mut right) = (id >> Self::HALF & mask, id & mask);
+        for round in 0..Self::ROUNDS {
+            (left, right) = (right, left ^ self.round(round, right));
+        }
+        id >> Self::BITS << Self::BITS | left << Self::HALF | right
+    }
+
+    /// The stored id behind a shown one.
+    pub fn open(self, id: u64) -> u64 {
+        let mask = (1 << Self::HALF) - 1;
+        let (mut left, mut right) = (id >> Self::HALF & mask, id & mask);
+        for round in (0..Self::ROUNDS).rev() {
+            (left, right) = (right ^ self.round(round, left), left);
+        }
+        id >> Self::BITS << Self::BITS | left << Self::HALF | right
+    }
+}
+
 pub fn edge_element_id(src: NodeId, ty: EdgeTypeId, dst: NodeId, id: EdgeId) -> String {
     format!("e:{}:{}:{}:{}", src.0, ty.0, dst.0, id.0)
 }
@@ -117,6 +178,32 @@ mod tests {
         assert_eq!(id.partition(), 3);
         assert_eq!(id.type_id(), TypeId(42));
         assert_eq!(id.seq(), 123_456);
+    }
+
+    #[test]
+    fn a_shown_id_says_nothing_of_order_and_goes_back() {
+        let key = IdKey::new(*b"0123456789abcdef");
+        assert_eq!(IdKey::new(key.to_bytes()), key);
+        assert_eq!(format!("{key:?}"), "IdKey(..)");
+        let first = NodeId::new(0, TypeId(1), 0).unwrap().0;
+        let shown: Vec<u64> = (first..first + 20_000).map(|id| key.seal(id)).collect();
+        for (at, &id) in shown.iter().enumerate() {
+            assert_eq!(key.open(id), first + at as u64);
+            assert!(id < 1 << 53, "a JavaScript number holds it");
+        }
+        let distinct: std::collections::HashSet<_> = shown.iter().collect();
+        assert_eq!(distinct.len(), shown.len());
+        // Neighbours are as far apart as any two, and as often above as below.
+        let rising = shown.windows(2).filter(|w| w[0] < w[1]).count();
+        assert!((9_600..10_400).contains(&rising), "{rising}");
+        let near = shown.windows(2).filter(|w| w[0].abs_diff(w[1]) < 1 << 42);
+        assert!(near.count() < 100);
+        // What does not fit is kept, and another key shows other ids.
+        for id in [0, 1 << 52, u64::MAX, first | 511 << 54] {
+            assert_eq!(key.open(key.seal(id)), id);
+            assert_eq!(key.seal(id) >> 52, id >> 52);
+        }
+        assert_ne!(IdKey::new([7; 16]).seal(first), key.seal(first));
     }
 
     #[test]

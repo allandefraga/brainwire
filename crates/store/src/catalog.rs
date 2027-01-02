@@ -20,8 +20,8 @@ use brainwire_core::schema::{
 
 use crate::db::{Database, StoreError};
 use crate::graph::{
-    catalog_error, decode_node, index_field_prefix, index_key, node_id_value, property_value,
-    GraphError, CATALOG_KEY, INDEX_READY_KEY, MAX_ATOMIC_BACKFILL_KEYS,
+    catalog_error, decode_node, index_field_prefix, index_keys, node_id_value, GraphError, Halt,
+    CATALOG_KEY, INDEX_READY_KEY,
 };
 use crate::txn::{Cf, Txn, TxnError};
 
@@ -31,11 +31,21 @@ const BUILD_JOB: &[u8] = b"index-build/";
 const DROP_JOB: &[u8] = b"index-drop/";
 /// Nodes (or index keys, when dropping) handled per background transaction.
 pub const INDEX_BATCH: usize = 1024;
+/// How long a batch waits for its turn; then the next call tries again.
+const STEP_TURN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How `drop_index` names its index.
 pub enum IndexTarget<'a> {
     Name(&'a str),
-    Property { label: &'a str, property: &'a str },
+    Property {
+        label: &'a str,
+        property: &'a str,
+    },
+    /// The vector index on a property, which may have a scalar index too.
+    Vector {
+        label: &'a str,
+        property: &'a str,
+    },
 }
 
 fn rejected(message: impl Into<String>) -> GraphError {
@@ -99,10 +109,10 @@ pub(crate) fn index_name_exists(catalog: &Catalog, name: &str) -> bool {
             .edge_types
             .iter()
             .any(|ty| ty.property_indexes.iter().any(|index| index.name == name))
-        || catalog
-            .node_types
-            .iter()
-            .any(|ty| ty.fulltext.iter().any(|index| index.name == name))
+        || catalog.node_types.iter().any(|ty| {
+            ty.fulltext.iter().any(|index| index.name == name)
+                || ty.vector.iter().any(|index| index.name == name)
+        })
 }
 
 fn find_index(catalog: &Catalog, target: &IndexTarget) -> Option<(TypeId, String)> {
@@ -114,6 +124,7 @@ fn find_index(catalog: &Catalog, target: &IndexTarget) -> Option<(TypeId, String
                 IndexTarget::Property { label, property } => {
                     ty.label == *label && field == property
                 }
+                IndexTarget::Vector { .. } => false,
             })
             .map(|field| (ty.id, field.clone()))
     })
@@ -188,21 +199,6 @@ pub fn create_index(
         };
     }
     let prefix = index_field_prefix(ty.id, property);
-    if txn.get(Cf::Meta, &job_key(DROP_JOB, &prefix))?.is_some() {
-        return Err(rejected(format!(
-            "a dropped index on {label}.{property} is still being removed; retry shortly"
-        )));
-    }
-    // Keys left by an index an older ontology removed offline.
-    let stale = take_keys(MAX_ATOMIC_BACKFILL_KEYS + 1, |visit| {
-        txn.visit_prefix_for_update(Cf::Idx, &prefix, |key, _| visit(key))
-    })?;
-    if stale.len() > MAX_ATOMIC_BACKFILL_KEYS {
-        return Err(GraphError::IndexBackfillTooLarge);
-    }
-    for key in stale {
-        txn.delete(Cf::Idx, key);
-    }
     let ty = catalog
         .node_types
         .iter_mut()
@@ -210,15 +206,27 @@ pub fn create_index(
         .expect("checked above");
     ty.indexed.push(property.into());
     ty.populating.push(property.into());
+    ty.extended_indexes.push(property.into());
     ty.index_names.insert(property.into(), name);
     store_next(txn, &mut catalog)?;
-    txn.put(Cf::Meta, job_key(BUILD_JOB, &prefix), Vec::new());
-    Ok(())
+    queue_build(txn, &prefix)
 }
 
 /// Remove an index from the catalog at once; its keys go in background batches.
 pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result<(), GraphError> {
     let mut catalog = load(txn)?;
+    let vector = catalog.node_types.iter().find_map(|ty| {
+        ty.vector.iter().find(|index| match &target {
+            IndexTarget::Name(name) => index.name == *name,
+            IndexTarget::Property { .. } => false,
+            IndexTarget::Vector { label, property } => {
+                ty.label == *label && index.property == *property
+            }
+        })
+    });
+    if let Some(name) = vector.map(|index| index.name.clone()) {
+        return crate::vector::drop_by_name(txn, &mut catalog, &name);
+    }
     if let IndexTarget::Name(name) = &target {
         if crate::relationship_index::drop(txn, &mut catalog, name)?
             || crate::fulltext::drop_by_name(txn, &mut catalog, name)?
@@ -233,6 +241,9 @@ pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result
         return Err(rejected(match target {
             IndexTarget::Name(name) => format!("no index named {name}"),
             IndexTarget::Property { label, property } => format!("no index on {label}.{property}"),
+            IndexTarget::Vector { label, property } => {
+                format!("no vector index on {label}.{property}")
+            }
         }));
     };
     let ty = catalog
@@ -242,11 +253,10 @@ pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result
         .expect("found above");
     ty.indexed.retain(|f| *f != field);
     ty.populating.retain(|f| *f != field);
+    ty.extended_indexes.retain(|f| *f != field);
     ty.index_names.remove(&field);
     store_next(txn, &mut catalog)?;
-    let prefix = index_field_prefix(type_id, &field);
-    txn.delete(Cf::Meta, job_key(BUILD_JOB, &prefix));
-    txn.put(Cf::Meta, job_key(DROP_JOB, &prefix), Vec::new());
+    queue_drop(txn, &index_field_prefix(type_id, &field));
     Ok(())
 }
 
@@ -260,6 +270,8 @@ pub fn create_label(txn: &mut Txn, label: &str) -> Result<(), GraphError> {
         return Ok(());
     }
     let spec = NodeSpec {
+        synonyms: None,
+        property_descriptions: BTreeMap::new(),
         description: None,
         label: label.into(),
         properties: vec![],
@@ -324,6 +336,8 @@ pub fn create_relationship_type_with_keys(
         label: label.into(),
     };
     let spec = EdgeSpec {
+        synonyms: None,
+        property_descriptions: BTreeMap::new(),
         properties: merge_key_fields.clone().unwrap_or_default(),
         property_types: BTreeMap::new(),
         merge_key_fields,
@@ -363,6 +377,12 @@ pub fn drop_property(txn: &mut Txn, label: &str, property: &str) -> Result<(), G
             index.name
         )));
     }
+    if let Some(index) = ty.vector.iter().find(|index| index.property == property) {
+        return Err(rejected(format!(
+            "drop index {} before dropping {label}.{property}",
+            index.name
+        )));
+    }
     let Some(position) = ty.columns.iter().position(|c| c.name == property) else {
         return Err(rejected(format!(
             "{label} has no declared property {property}"
@@ -393,65 +413,121 @@ fn drop_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError>
     Ok(())
 }
 
+/// One batch of nodes for every pending index of the label of `job` that has got as far as the
+/// one furthest behind: indexes created together share one read of the label, and one created
+/// later catches up with the others first.
 fn build_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError> {
-    let cursor = txn.get_for_update(Cf::Meta, job)?;
-    let prefix = &job[BUILD_JOB.len()..];
-    let mut input = prefix;
+    struct Build {
+        job: Vec<u8>,
+        field: String,
+        start: u64,
+        open: bool,
+    }
+    let mut input = &job[BUILD_JOB.len()..];
     let type_id = TypeId(get_u16(&mut input).map_err(StoreError::from)?);
-    let field = String::from_utf8(get_bytes(&mut input).map_err(StoreError::from)?)
-        .map_err(|_| StoreError::Corrupt("index job field".into()))?;
+    let (lo, hi) = NodeId::type_range(0, type_id)?;
     let mut catalog = load(txn)?;
-    let Some(ty) = catalog
-        .node_types
-        .iter()
-        .find(|ty| ty.id == type_id && ty.populating.contains(&field))
-        .cloned()
-    else {
-        txn.delete(Cf::Meta, job.to_vec());
+    let ty = catalog.node_types.iter().find(|ty| ty.id == type_id);
+    let ty = ty.cloned();
+    let label = [BUILD_JOB, &type_id.0.to_be_bytes()].concat();
+    let mut builds = Vec::new();
+    for job in take_keys(usize::MAX, |visit| {
+        txn.visit_prefix(Cf::Meta, &label, |key, _| visit(key))
+    })? {
+        let mut input = &job[label.len()..];
+        let field = String::from_utf8(get_bytes(&mut input).map_err(StoreError::from)?)
+            .map_err(|_| StoreError::Corrupt("index job field".into()))?;
+        let start = match txn.get_for_update(Cf::Meta, &job)?.as_deref() {
+            Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
+            _ => lo.0,
+        };
+        match &ty {
+            Some(ty) if ty.populating.contains(&field) => builds.push(Build {
+                open: ty.index_extended(&field),
+                job,
+                field,
+                start,
+            }),
+            _ => txn.delete(Cf::Meta, job),
+        }
+    }
+    let (Some(ty), Some(start)) = (ty, builds.iter().map(|b| b.start).min()) else {
         return Ok(());
     };
-    let (lo, hi) = NodeId::type_range(0, type_id)?;
-    let start = match cursor.as_deref() {
-        Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
-        _ => lo.0,
-    };
-    let keys = take_keys(batch, |visit| {
-        txn.visit_range(
-            Cf::Node,
-            &start.to_be_bytes(),
-            &(hi.0 + 1).to_be_bytes(),
-            |key, _| visit(key),
-        )
-    })?;
-    for key in &keys {
-        // Tracked reads: a writer that changes one of these nodes first makes
-        // this batch conflict instead of indexing a value it already replaced.
-        let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
-            continue;
-        };
-        let id = node_id_value(key)?;
-        let (_, row) = decode_node(&bytes)?;
-        if let Some(entry) =
-            property_value(&row, &ty, &field).and_then(|value| index_key(prefix, value, id))
-        {
-            txn.put(Cf::Idx, entry, Vec::new());
-        }
+    // Up to where the next index has got: from there on they go together.
+    let ahead = builds.iter().map(|b| b.start).filter(|s| *s > start).min();
+    let end = ahead.unwrap_or(hi.0 + 1);
+    builds.retain(|b| b.start == start);
+    let (mut nodes, mut entries) = (Vec::new(), Vec::new());
+    let read = txn.visit_range::<Halt<StoreError>>(
+        Cf::Node,
+        &start.to_be_bytes(),
+        &end.to_be_bytes(),
+        |key, bytes| {
+            let id = node_id_value(key)?;
+            let (_, row) = decode_node(bytes)?;
+            for build in &builds {
+                let prefix = &build.job[BUILD_JOB.len()..];
+                entries.extend(index_keys(prefix, &row, &ty, &build.field, id, build.open));
+            }
+            nodes.push(key.to_vec());
+            if nodes.len() == batch {
+                return Err(Halt::Done);
+            }
+            Ok(())
+        },
+    );
+    if let Err(Halt::Error(error)) = read {
+        return Err(error.into());
     }
-    match keys.last() {
-        Some(last) if keys.len() == batch => txn.put(Cf::Meta, job.to_vec(), last.clone()),
-        _ => {
-            let ty = catalog
-                .node_types
-                .iter_mut()
-                .find(|ty| ty.id == type_id)
-                .expect("found above");
-            ty.populating.retain(|f| *f != field);
-            // Same schema, so the version stays; this is the one catalog write.
-            store(txn, &catalog)?;
-            txn.delete(Cf::Meta, job.to_vec());
+    // A writer that changes one of these nodes first makes this batch conflict instead of
+    // indexing a value it already replaced.
+    for key in &nodes {
+        txn.depend(Cf::Node, key);
+    }
+    for entry in entries {
+        txn.put(Cf::Idx, entry, Vec::new());
+    }
+    let at = match nodes.pop() {
+        Some(last) if nodes.len() + 1 == batch => Some(last),
+        _ => ahead.map(|next| (next - 1).to_be_bytes().to_vec()),
+    };
+    if let Some(at) = at {
+        for build in builds {
+            txn.put(Cf::Meta, build.job, at.clone());
         }
+        return Ok(());
+    }
+    let ty = catalog.node_types.iter_mut().find(|ty| ty.id == type_id);
+    let ty = ty.expect("found above");
+    ty.populating
+        .retain(|f| !builds.iter().any(|build| build.field == *f));
+    // Same schema, so the version stays; this is the one catalog write.
+    store(txn, &catalog)?;
+    for build in builds {
+        txn.delete(Cf::Meta, build.job);
     }
     Ok(())
+}
+
+/// Leave the index at `prefix`, declared populating, to the background job. The entries of an
+/// older index of the property go first: every drop runs before any build, and the build
+/// writes again whatever a writer added in between.
+pub(crate) fn queue_build(txn: &mut Txn, prefix: &[u8]) -> Result<(), GraphError> {
+    let old = take_keys(1, |visit| {
+        txn.visit_prefix(Cf::Idx, prefix, |key, _| visit(key))
+    })?;
+    if !old.is_empty() {
+        queue_drop(txn, prefix);
+    }
+    txn.put(Cf::Meta, job_key(BUILD_JOB, prefix), Vec::new());
+    Ok(())
+}
+
+/// Leave the entries at `prefix` to the background job, which removes them.
+pub(crate) fn queue_drop(txn: &mut Txn, prefix: &[u8]) {
+    txn.delete(Cf::Meta, job_key(BUILD_JOB, prefix));
+    txn.put(Cf::Meta, job_key(DROP_JOB, prefix), Vec::new());
 }
 
 /// Forget pending jobs for an index the offline ontology path rebuilt itself.
@@ -463,41 +539,59 @@ pub(crate) fn clear_jobs(txn: &mut Txn, prefix: &[u8]) {
 impl Database {
     /// Run one bounded batch of a pending online index build or drop in its
     /// own transaction. Requested batch size is clamped to 1..=INDEX_BATCH.
+    /// It gives way to statements the server already answered, for a second at most.
     /// Returns false when no job is left. A batch that conflicts with a concurrent
     /// writer is discarded and retried next call. This bounds items, not RSS.
     pub fn index_step(&self, batch: usize) -> Result<bool, GraphError> {
         let batch = batch.clamp(1, INDEX_BATCH);
+        let end = std::time::Instant::now() + STEP_TURN;
         let mut txn = self.begin();
-        let mut job = None;
-        for tag in [
-            DROP_JOB,
-            crate::relationship_index::DROP_JOB,
-            crate::fulltext::DROP_JOB,
-            BUILD_JOB,
-            crate::relationship_index::BUILD_JOB,
-            crate::fulltext::BUILD_JOB,
-        ] {
-            job = take_keys(1, |visit| {
-                txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
-            })?
-            .pop();
-            if job.is_some() {
+        loop {
+            let mut job = None;
+            for tag in [
+                DROP_JOB,
+                crate::relationship_index::DROP_JOB,
+                crate::fulltext::DROP_JOB,
+                crate::vector::DROP_JOB,
+                BUILD_JOB,
+                crate::relationship_index::BUILD_JOB,
+                crate::fulltext::BUILD_JOB,
+                crate::vector::BUILD_JOB,
+            ] {
+                job = take_keys(1, |visit| {
+                    txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
+                })?
+                .pop();
+                if job.is_some() {
+                    break;
+                }
+            }
+            let Some(job) = job else {
+                return Ok(false);
+            };
+            if job.starts_with(DROP_JOB) {
+                drop_batch(&mut txn, &job, batch)?;
+            } else if job.starts_with(BUILD_JOB) {
+                build_batch(&mut txn, &job, batch)?;
+            } else if job.starts_with(crate::fulltext::DROP_JOB) {
+                crate::fulltext::drop_job(&mut txn, &job)?;
+            } else if job.starts_with(crate::fulltext::BUILD_JOB) {
+                crate::fulltext::build_batch(&mut txn, &job)?;
+            } else if job.starts_with(crate::vector::DROP_JOB) {
+                crate::vector::drop_job(&mut txn, &job)?;
+            } else if job.starts_with(crate::vector::BUILD_JOB) {
+                crate::vector::build_batch(&mut txn, &job, batch)?;
+            } else {
+                crate::relationship_index::step(&mut txn, &job, batch)?;
+            }
+            // In the same line as the server's writers: one of them that was answered commits first.
+            if txn.claim() {
                 break;
             }
-        }
-        let Some(job) = job else {
-            return Ok(false);
-        };
-        if job.starts_with(DROP_JOB) {
-            drop_batch(&mut txn, &job, batch)?;
-        } else if job.starts_with(BUILD_JOB) {
-            build_batch(&mut txn, &job, batch)?;
-        } else if job.starts_with(crate::fulltext::DROP_JOB) {
-            crate::fulltext::drop_job(&mut txn, &job)?;
-        } else if job.starts_with(crate::fulltext::BUILD_JOB) {
-            crate::fulltext::build_batch(&mut txn, &job)?;
-        } else {
-            crate::relationship_index::step(&mut txn, &job, batch)?;
+            if std::time::Instant::now() >= end {
+                return Ok(true);
+            }
+            txn = txn.restart(end, &|| false);
         }
         match txn.commit() {
             Ok(_) | Err(TxnError::Conflict) => Ok(true),
@@ -603,6 +697,47 @@ mod tests {
     }
 
     #[test]
+    fn indexes_created_apart_catch_up_and_end_in_one_read_of_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let db = open(dir.path(), &res);
+        db.apply_ontology(&fixture()).unwrap();
+        for i in 0..9 {
+            customer(&db, &format!("c{i}"), "same");
+        }
+        let create = |field| ddl(&db, |txn| create_index(txn, "Customer", field, None, false));
+        let left = || {
+            let catalog = db.catalog().unwrap().unwrap();
+            catalog.node_type("Customer").unwrap().populating.len()
+        };
+        create("name");
+        assert!(db.index_step(2).unwrap());
+        assert!(db.index_step(2).unwrap());
+        // Two more, one of them before and one after `name` in job order.
+        create("a");
+        create("z");
+        // What a dropped node and a new one leave behind changes no index's end.
+        let mut txn = db.begin();
+        let gone = crate::graph::find_by_entity_id(&txn, "c3", None).unwrap()[0];
+        crate::graph::detach_delete(&mut txn, gone).unwrap();
+        txn.commit().unwrap();
+        customer(&db, "c9", "same");
+        let mut steps = 0;
+        while left() > 0 {
+            assert!(left() == 3, "they end together");
+            assert!(db.index_step(2).unwrap());
+            steps += 1;
+            check_invariants(&db).unwrap();
+        }
+        // 3 nodes again for the later two, in steps of 2 and 1; then 6 nodes for all three,
+        // and one step that finds no more.
+        assert_eq!(steps, 2 + 3 + 1);
+        assert!(!db.index_step(2).unwrap());
+        assert_eq!(by_name(&db, "same"), Some(9));
+        check_invariants(&db).unwrap();
+    }
+
+    #[test]
     fn oversized_requested_index_batch_preserves_bounded_progress() {
         let dir = tempfile::tempdir().unwrap();
         let res = Resources::new(StoreConfig::for_tests());
@@ -681,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_index_keys_are_removed_in_batches_and_recreation_waits() {
+    fn dropped_index_keys_are_removed_in_batches_and_before_a_new_build() {
         let dir = tempfile::tempdir().unwrap();
         let res = Resources::new(StoreConfig::for_tests());
         let db = open(dir.path(), &res);
@@ -700,20 +835,23 @@ mod tests {
             drop_index(txn, IndexTarget::Name("index_Customer_name"), false)
         });
         assert_eq!(by_name(&db, "n1"), None);
-        let mut txn = db.begin();
-        assert!(create_index(&mut txn, "Customer", "name", None, false).is_err());
-        drop(txn);
         assert!(db.index_step(2).unwrap());
         assert_eq!(count(&db), 3);
-        db.build_pending_indexes().unwrap();
-        assert_eq!(count(&db), 0);
-        check_invariants(&db).unwrap();
+        // Declared again meanwhile: the rest of the old entries go, then all are written.
         ddl(&db, |txn| {
             create_index(txn, "Customer", "name", None, false)
         });
+        assert!(db.index_step(2).unwrap());
+        assert_eq!(count(&db), 1);
         db.build_pending_indexes().unwrap();
         assert_eq!(by_name(&db, "n1"), Some(1));
+        assert_eq!(count(&db), 5);
         check_invariants(&db).unwrap();
+        ddl(&db, |txn| {
+            drop_index(txn, IndexTarget::Name("index_Customer_name"), false)
+        });
+        db.build_pending_indexes().unwrap();
+        assert_eq!(count(&db), 0);
     }
 
     #[test]

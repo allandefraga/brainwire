@@ -39,6 +39,7 @@ impl QueryEngine for Engine {
         self.event("run")?;
         Ok(QueryResult {
             memory: None,
+            summary: vec![],
             fields: vec!["x".into()],
             rows: vec![vec![PackValue::Int(1)]; 3],
         })

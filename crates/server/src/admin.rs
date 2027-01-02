@@ -36,10 +36,16 @@ fn read_ontology(path: &Path) -> Result<GraphMapping, String> {
 }
 
 pub fn list(config: Option<&Path>) -> Result<(), String> {
-    for name in open_registry(config)?.names() {
+    let registry = open_registry(config)?;
+    for name in registry.names() {
         println!("{name}");
     }
-    Ok(())
+    let damaged: Vec<_> = registry.damaged().iter().cloned().collect();
+    if damaged.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("damaged, not listed: {}", damaged.join(", ")))
+    }
 }
 
 fn file_kind(name: &str) -> &'static str {
@@ -526,7 +532,7 @@ pub fn create(name: &str, ontology: Option<&Path>, config: Option<&Path>) -> Res
         println!("database {name} ready");
         return Ok(());
     }
-    let registry = open_registry(config)?;
+    let registry = Databases::open_default(&load_config(config)?)?;
     let db = registry.create(name)?;
     if let Some(mapping) = mapping {
         db.apply_ontology(&mapping)
@@ -536,14 +542,117 @@ pub fn create(name: &str, ontology: Option<&Path>, config: Option<&Path>) -> Res
     Ok(())
 }
 
-pub fn apply_ontology(name: &str, file: &Path, config: Option<&Path>) -> Result<(), String> {
+/// What applying an ontology changes, one line each; empty when nothing does.
+fn catalog_changes(old: Option<&Catalog>, new: &Catalog) -> Vec<String> {
+    let mut out = Vec::new();
+    // The entries of `new` missing from `old`, then those of `old` missing from `new`.
+    let mut compare = |of: String, old: Vec<String>, new: Vec<String>| {
+        for (sign, from, other) in [("+", &new, &old), ("-", &old, &new)] {
+            for item in from.iter().filter(|item| !other.contains(item)) {
+                out.push(format!("{sign} {of}{item}"));
+            }
+        }
+    };
+    let names = |columns: &[Column]| -> Vec<String> {
+        let name = |c: &Column| format!("property {}", c.name);
+        let text = |c: &Column| {
+            let text = c.description.as_ref()?;
+            Some(format!("description of {} {text:?}", c.name))
+        };
+        let texts = columns.iter().filter_map(text);
+        columns.iter().map(name).chain(texts).collect()
+    };
+    let label = |id| {
+        let ty = new.node_types.iter().find(|ty| ty.id == id);
+        ty.map_or("?", |ty| ty.label.as_str())
+    };
+    let described = |text: &Option<String>| -> Vec<String> {
+        text.iter().map(|t| format!("description {t:?}")).collect()
+    };
+    for ty in &new.node_types {
+        let before = old.and_then(|old| old.node_type(&ty.label));
+        if before.is_none() {
+            compare(String::new(), vec![], vec![format!("label {}", ty.label)]);
+        }
+        let entries = |ty: &brainwire_core::schema::NodeType| {
+            let mut all = names(&ty.columns);
+            all.extend(ty.indexed.iter().map(|field| format!("index on {field}")));
+            all.extend(ty.fulltext.iter().map(|index| {
+                format!(
+                    "full-text index {} on {}",
+                    index.name,
+                    index.fields.join(", ")
+                )
+            }));
+            all.extend(described(&ty.description));
+            all.extend(ty.synonyms.iter().map(|name| format!("synonym {name:?}")));
+            all
+        };
+        let before = before.map(entries).unwrap_or_default();
+        compare(format!("{}: ", ty.label), before, entries(ty));
+    }
+    for ty in &new.edge_types {
+        let before = old.and_then(|old| old.edge_type(&ty.name));
+        if before.is_none() {
+            let line = format!("relationship type {}", ty.name);
+            compare(String::new(), vec![], vec![line]);
+        }
+        let entries = |ty: &brainwire_core::schema::EdgeType| {
+            let ends = |(from, to): &(_, _)| format!("({})-->({})", label(*from), label(*to));
+            let mut all: Vec<String> = ty.signatures.iter().map(ends).collect();
+            all.extend(names(&ty.columns));
+            all.extend(described(&ty.description));
+            all.extend(ty.synonyms.iter().map(|name| format!("synonym {name:?}")));
+            all
+        };
+        let before = before.map(entries).unwrap_or_default();
+        compare(format!("{}: ", ty.name), before, entries(ty));
+    }
+    for stream in &new.streams {
+        let old = old.and_then(|old| {
+            let same = |s: &&brainwire_core::schema::Stream| {
+                s.owner == stream.owner && s.event_type == stream.event_type
+            };
+            old.streams.iter().find(same)
+        });
+        let of = format!("events {} of {}", stream.event_type, label(stream.owner));
+        if old.is_none() {
+            compare(String::new(), vec![], vec![of.clone()]);
+        }
+        let before = old.map(|s| names(&s.columns)).unwrap_or_default();
+        compare(format!("{of}: "), before, names(&stream.columns));
+    }
+    out
+}
+
+pub fn apply_ontology(
+    name: &str,
+    file: &Path,
+    dry_run: bool,
+    config: Option<&Path>,
+) -> Result<(), String> {
     let mapping = read_ontology(file)?;
     let registry = open_registry(config)?;
     let db = registry
         .get(name)
         .ok_or_else(|| format!("database {name:?} does not exist"))?;
+    if dry_run {
+        let old = db.catalog().map_err(|e| e.to_string())?;
+        let new = db
+            .plan_ontology(&mapping)
+            .map_err(|e| format!("cannot apply ontology: {e}"))?;
+        let changes = catalog_changes(old.as_ref(), &new);
+        for change in &changes {
+            println!("{change}");
+        }
+        println!("{} change(s) to {name}; nothing was written", changes.len());
+        return Ok(());
+    }
     db.apply_ontology(&mapping)
         .map_err(|e| format!("cannot apply ontology: {e}"))?;
+    // An index too large for that transaction; stopped here, the next server goes on with it.
+    db.build_pending_indexes()
+        .map_err(|e| format!("cannot build an index: {e}"))?;
     println!("ontology applied to {name}");
     Ok(())
 }
@@ -598,14 +707,15 @@ pub fn check(name: &str, json: bool, config: Option<&Path>) -> Result<(), String
         "skipped_not_ready"
     };
     let fulltext = brainwire_store::fulltext::audit(&db)?;
+    let (vector_indexes, vectors) = brainwire_store::vector::audit(&db)?;
     if json {
         println!(
             "{}",
-            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status, "fulltext_indexes": fulltext.indexes, "fulltext_documents": fulltext.documents})
+            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status, "fulltext_indexes": fulltext.indexes, "fulltext_documents": fulltext.documents, "vector_indexes": vector_indexes, "vectors": vectors})
         );
     } else {
         println!(
-            "database={name} consistency=ok scalar_indexes={index_status} fulltext_indexes={} fulltext_documents={}",
+            "database={name} consistency=ok scalar_indexes={index_status} fulltext_indexes={} fulltext_documents={} vector_indexes={vector_indexes} vectors={vectors}",
             fulltext.indexes, fulltext.documents
         );
     }
@@ -659,6 +769,15 @@ fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
     }
 }
 
+/// The configuration for a command that writes definitions. Those of a standby are its
+/// primary's: it would take away what is written here.
+#[cfg(feature = "virtual-duckdb-engine")]
+fn load_to_define(config: Option<&Path>) -> Result<crate::config::Config, String> {
+    let config = load_config(config)?;
+    crate::standby::refuse_standby_directory(&config.server.data_dir)?;
+    Ok(config)
+}
+
 /// `brainwire vgraph create`: validates the mapping against its source, then stores it.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_create(
@@ -667,7 +786,7 @@ pub fn vgraph_create(
     ddl: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     let data_dir = &config.server.data_dir;
     if name == config.server.default_database {
         return Err(format!("{name:?} is already the name of a stored graph"));
@@ -692,6 +811,46 @@ pub fn vgraph_create(
     if let Some(report) = report {
         println!("{}", report_json(&report));
     }
+    Ok(())
+}
+
+/// `brainwire vgraph draft`: a proposed mapping on stdout, the reasons on stderr. Creates nothing.
+#[cfg(feature = "virtual-duckdb-engine")]
+pub fn vgraph_draft(
+    source: &str,
+    data_path: Option<String>,
+    config: Option<&Path>,
+) -> Result<(), String> {
+    use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec};
+    let config = load_config(config)?;
+    let spec = if let Some(catalog) = source.strip_prefix("ducklake:") {
+        SourceSpec::DuckLake {
+            catalog: catalog.into(),
+            data_path,
+            snapshot: SnapshotSpec::Latest,
+            s3: None,
+        }
+    } else if source.ends_with(".json") {
+        let text =
+            std::fs::read_to_string(source).map_err(|e| format!("cannot read {source}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("{source} is not a source object: {e}"))?
+    } else {
+        SourceSpec::DuckDb {
+            path: source.into(),
+        }
+    };
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let spec = spec.resolve_paths(&cwd).map_err(|e| e.to_string())?;
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let draft = brainwire_virtual::draft::draft(&spec, &options).map_err(|e| e.to_string())?;
+    for note in &draft.notes {
+        eprintln!("{note}");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&draft.mapping).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 
@@ -1037,7 +1196,7 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
 /// `brainwire vgraph drop`: removes the definition; the source data is untouched.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
     println!(
         "virtual graph {name} dropped{}",
@@ -1089,7 +1248,7 @@ pub fn vgraph_materialize(
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::hybrid::{self, HybridDefinition};
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     let text = std::fs::read_to_string(definition)
         .map_err(|e| format!("{}: {e}", definition.display()))?;
     let def = HybridDefinition::from_json(&text).map_err(|e| e.to_string())?;
@@ -1292,7 +1451,7 @@ pub(crate) fn hgraph_report(
 /// `brainwire hgraph detach`: removes the attachment; both graphs are untouched.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_detach(name: &str, config: Option<&Path>) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     if !brainwire_virtual::hybrid::remove(&config.server.data_dir, name)
         .map_err(|e| e.to_string())?
     {
@@ -1317,6 +1476,10 @@ pub fn hgraph_detach(_: &str, _: Option<&Path>) -> Result<(), String> {
 
 #[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb-engine"))]
+pub fn vgraph_draft(_: &str, _: Option<String>, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
 #[cfg(not(feature = "virtual-duckdb-engine"))]

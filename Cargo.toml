@@ -4,7 +4,7 @@ members = ["crates/core", "crates/store", "crates/bolt", "crates/server", "crate
 
 [workspace.package]
 edition = "2021"
-version = "0.45.0"
+version = "0.46.0"
 license = "Apache-2.0"
 publish = false
 
@@ -24,8 +24,13 @@ subtle = "2.6"
 openraft = { version = "=0.9.25", features = ["serde", "storage-v2"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# One unit per crate and thin LTO: with the default sixteen, how the compiler happened to split
+# the executor made one query twice as slow after an unrelated change.
+[profile.release]
+codegen-units = 1
+lto = "thin"
 
 # DuckDB 2.0's DuckLake extension (a release build) trips DuckDB's debug-only
 # "outstanding allocations" assertion when a database closes. The bundled build defines DEBUG

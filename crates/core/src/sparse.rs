@@ -4,13 +4,515 @@
 //! intentionally small and rebuildable, so analytics can use matrix math
 //! without turning a mostly-empty graph into a dense allocation.
 
+/// Bytes [`Rows`] holds per row, beside its items.
+pub const ROW_BYTES: usize = std::mem::size_of::<Span>();
+/// Items of the largest block [`Rows`] adds at once, unless one row is longer.
+const BLOCK: usize = 1 << 20;
+const FIRST_BLOCK: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    block: u32,
+    start: u32,
+    len: u32,
+}
+
+/// One list of items per row, appended in row order: [`ROW_BYTES`] per row, and the items in
+/// blocks, so that a list of unknown length grows without being copied or doubled. At most a
+/// quarter of the room, and one block, is unused.
+///
+/// `control` gets the bytes of every allocation before it is made, and 0 at checkpoints.
+#[derive(Debug, Clone)]
+pub struct Rows<T> {
+    spans: Vec<Span>,
+    blocks: Vec<Vec<T>>,
+    /// Where the open row starts in the last block.
+    open: usize,
+    /// Items the blocks have room for, and items of the finished rows.
+    room: usize,
+    items: usize,
+}
+
+/// An entry of a row: where it leads and how much it weighs.
+pub trait Entry: Copy {
+    fn column(&self) -> usize;
+    fn weight(&self) -> f64;
+}
+/// A bare column weighs 1.
+impl Entry for u32 {
+    fn column(&self) -> usize {
+        *self as usize
+    }
+    fn weight(&self) -> f64 {
+        1.0
+    }
+}
+impl Entry for (u32, f32) {
+    fn column(&self) -> usize {
+        self.0 as usize
+    }
+    fn weight(&self) -> f64 {
+        f64::from(self.1)
+    }
+}
+/// A column and a double in 12 bytes, where a pair of them would take 16.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weighted {
+    column: u32,
+    bits: [u32; 2],
+}
+impl Weighted {
+    pub fn new(column: u32, weight: f64) -> Self {
+        let bits = weight.to_bits();
+        Self {
+            column,
+            bits: [(bits >> 32) as u32, bits as u32],
+        }
+    }
+}
+impl Entry for Weighted {
+    fn column(&self) -> usize {
+        self.column as usize
+    }
+    fn weight(&self) -> f64 {
+        f64::from_bits(u64::from(self.bits[0]) << 32 | u64::from(self.bits[1]))
+    }
+}
+
+impl<T: PartialEq> PartialEq for Rows<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && (0..self.len()).all(|row| self.row(row) == other.row(row))
+    }
+}
+
+impl<T> Default for Rows<T> {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            blocks: Vec::new(),
+            open: 0,
+            room: 0,
+            items: 0,
+        }
+    }
+}
+
+impl<T> Rows<T> {
+    /// Finished rows.
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+    /// Items of every finished row.
+    pub fn items(&self) -> usize {
+        self.items
+    }
+    pub fn row(&self, row: usize) -> &[T] {
+        let Span { block, start, len } = self.spans[row];
+        if len == 0 {
+            return &[];
+        }
+        &self.blocks[block as usize][start as usize..][..len as usize]
+    }
+    /// Bytes held, without what the allocator adds.
+    pub fn allocated_bytes(&self) -> usize {
+        self.spans.capacity() * ROW_BYTES + self.room * std::mem::size_of::<T>()
+    }
+}
+
+fn reserved<T, E: From<SparseMatrixError>>(count: usize) -> Result<Vec<T>, E> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(count)
+        .map_err(|_| SparseMatrixError::Capacity)?;
+    Ok(items)
+}
+
+impl<T: Copy> Rows<T> {
+    /// Room for `rows` rows.
+    pub fn with_rows<E: From<SparseMatrixError>>(
+        rows: usize,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        if rows > u32::MAX as usize {
+            return Err(SparseMatrixError::Capacity.into());
+        }
+        control(rows * ROW_BYTES)?;
+        Ok(Self {
+            spans: reserved(rows)?,
+            ..Self::default()
+        })
+    }
+    /// Adds an item to the open row.
+    #[inline]
+    pub fn push<E: From<SparseMatrixError>>(
+        &mut self,
+        item: T,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.blocks.last().is_none_or(|b| b.len() == b.capacity()) {
+            self.grow(control)?;
+        }
+        self.blocks.last_mut().expect("a block").push(item);
+        Ok(())
+    }
+    /// A new block, to which the open row moves: a row is always in one piece.
+    fn grow<E: From<SparseMatrixError>>(
+        &mut self,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let open = self.blocks.last().map_or(0, |b| b.len() - self.open);
+        let room = (self.room / 4).clamp(FIRST_BLOCK, BLOCK).max(2 * open);
+        if open >= u32::MAX as usize / 2 || self.blocks.len() == u32::MAX as usize {
+            return Err(SparseMatrixError::Capacity.into());
+        }
+        control(room * std::mem::size_of::<T>())?;
+        let mut block = reserved::<T, E>(room)?;
+        if let Some(last) = self.blocks.last_mut() {
+            block.extend_from_slice(&last[self.open..]);
+            last.truncate(self.open);
+            if last.is_empty() {
+                self.room -= last.capacity();
+                self.blocks.pop();
+            }
+        }
+        self.room += block.capacity();
+        self.blocks.push(block);
+        self.open = 0;
+        Ok(())
+    }
+    /// The items of the open row.
+    pub fn open_row(&mut self) -> &mut [T] {
+        let open = self.open;
+        self.blocks.last_mut().map_or(&mut [], |b| &mut b[open..])
+    }
+    /// Ends the open row, of which the first `keep` items stay.
+    pub fn end_row(&mut self, keep: usize) {
+        let block = self.blocks.len().saturating_sub(1) as u32;
+        if let Some(last) = self.blocks.last_mut() {
+            last.truncate(self.open + keep);
+        }
+        self.spans.push(Span {
+            block,
+            start: self.open as u32,
+            len: keep as u32,
+        });
+        self.open += keep;
+        self.items += keep;
+    }
+}
+
+impl<T: Entry> Rows<T> {
+    /// For each of `columns` columns the rows that lead to it, ascending, in one exact block.
+    pub fn transposed<E: From<SparseMatrixError>>(
+        &self,
+        columns: usize,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Rows<u32>, E> {
+        if self.items > u32::MAX as usize {
+            return Err(SparseMatrixError::Capacity.into());
+        }
+        let mut found = Rows::with_rows(columns, control)?;
+        found.spans.resize(
+            columns,
+            Span {
+                block: 0,
+                start: 0,
+                len: 0,
+            },
+        );
+        for row in 0..self.len() {
+            control(0)?;
+            for item in self.row(row) {
+                found.spans[item.column()].len += 1;
+            }
+        }
+        let mut start = 0;
+        for span in &mut found.spans {
+            span.start = start;
+            start += std::mem::take(&mut span.len);
+        }
+        control(self.items * std::mem::size_of::<u32>())?;
+        let mut block = reserved::<u32, E>(self.items)?;
+        block.resize(self.items, 0);
+        for row in 0..self.len() {
+            control(0)?;
+            for item in self.row(row) {
+                let span = &mut found.spans[item.column()];
+                block[(span.start + span.len) as usize] = row as u32;
+                span.len += 1;
+            }
+        }
+        found.room = block.capacity();
+        found.items = block.len();
+        found.open = block.len();
+        found.blocks.push(block);
+        Ok(found)
+    }
+
+    /// Weak connectivity ignores direction and weights. Union by size and path compression use
+    /// 3*N usize slots of requested backing storage, including results; allocator overhead is
+    /// excluded. Checks before allocation and after at most 1024 node/edge/root steps.
+    pub fn weak_components_with_check(
+        &self,
+        should_stop: impl FnMut() -> bool,
+    ) -> Result<ComponentsResult, SparseMatrixError> {
+        let mut check = ComponentCheck {
+            should_stop,
+            remaining: 0,
+        };
+        let mut parents = check.buffer(self.len())?;
+        for node in 0..self.len() {
+            check.step()?;
+            parents.push(node);
+        }
+        let mut sizes = check.filled(self.len(), 1usize)?;
+        for row in 0..self.len() {
+            check.step()?;
+            for item in self.row(row) {
+                check.step()?;
+                let mut a = component_root(&mut parents, row, &mut check)?;
+                let mut b = component_root(&mut parents, item.column(), &mut check)?;
+                if a != b {
+                    if sizes[a] < sizes[b] {
+                        std::mem::swap(&mut a, &mut b);
+                    }
+                    parents[b] = a;
+                    sizes[a] += sizes[b];
+                }
+            }
+        }
+        let mut minima = check.filled(self.len(), usize::MAX)?;
+        for node in 0..self.len() {
+            check.step()?;
+            let root = component_root(&mut parents, node, &mut check)?;
+            parents[node] = root;
+            minima[root] = minima[root].min(node);
+        }
+        for size in &mut sizes {
+            check.step()?;
+            *size = 0;
+        }
+        for parent in &mut parents {
+            check.step()?;
+            *parent = minima[*parent];
+            sizes[*parent] += 1;
+        }
+        check.check()?;
+        Ok(ComponentsResult {
+            components: parents,
+            sizes,
+        })
+    }
+
+    /// See [`SparseMatrix::pagerank_until`]. Every column must be a row and no weight negative.
+    pub fn pagerank_with_check(
+        &self,
+        max_iterations: usize,
+        damping: f64,
+        tolerance: f64,
+        should_stop: impl FnMut() -> bool,
+    ) -> Result<PageRankResult, SparseMatrixError> {
+        let mut check = ComponentCheck {
+            should_stop,
+            remaining: 0,
+        };
+        if !(0.0..=1.0).contains(&damping) || !damping.is_finite() {
+            return Err(SparseMatrixError::InvalidDamping);
+        }
+        if max_iterations == 0 || max_iterations > 1000 {
+            return Err(SparseMatrixError::InvalidIterations);
+        }
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(SparseMatrixError::InvalidTolerance);
+        }
+        if self.is_empty() {
+            return Ok(PageRankResult {
+                scores: vec![],
+                iterations: 0,
+                converged: true,
+                residual: 0.0,
+            });
+        }
+        let n = self.len() as f64;
+        let mut rank = vec![1.0 / n; self.len()];
+        let mut next = vec![0.0; self.len()];
+        let totals: Vec<f64> = (0..self.len())
+            .map(|row| self.row(row).iter().map(Entry::weight).sum())
+            .collect();
+        let mut residual = 0.0;
+        for iteration in 1..=max_iterations {
+            let dangling: f64 = totals
+                .iter()
+                .zip(&rank)
+                .filter(|(total, _)| **total == 0.0)
+                .map(|(_, rank)| rank)
+                .sum();
+            let base = (1.0 - damping) / n + damping * dangling / n;
+            next.fill(base);
+            check.check()?;
+            for (row, source_rank) in rank.iter().copied().enumerate() {
+                check.step()?;
+                let total = totals[row];
+                if total == 0.0 {
+                    continue;
+                }
+                for item in self.row(row) {
+                    next[item.column()] += damping * source_rank * (item.weight() / total);
+                }
+            }
+            residual = rank.iter().zip(&next).map(|(a, b)| (a - b).abs()).sum();
+            std::mem::swap(&mut rank, &mut next);
+            if tolerance > 0.0 && residual <= tolerance {
+                return Ok(PageRankResult {
+                    scores: rank,
+                    iterations: iteration,
+                    converged: true,
+                    residual,
+                });
+            }
+        }
+        Ok(PageRankResult {
+            scores: rank,
+            iterations: max_iterations,
+            converged: false,
+            residual,
+        })
+    }
+
+    /// Dijkstra's algorithm: the least sum of weights from `source` to every row, infinite where
+    /// it does not lead. No weight may be negative.
+    pub fn distances<E: From<SparseMatrixError>>(
+        &self,
+        source: usize,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Vec<f64>, E> {
+        control(self.len() * std::mem::size_of::<f64>())?;
+        let mut best: Vec<f64> = reserved(self.len())?;
+        best.resize(self.len(), f64::INFINITY);
+        best[source] = 0.0;
+        // Weights are never negative, so their bits sort as they do.
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.push(std::cmp::Reverse((0u64, source as u32)));
+        while let Some(std::cmp::Reverse((bits, row))) = heap.pop() {
+            control(0)?;
+            let so_far = f64::from_bits(bits);
+            if so_far > best[row as usize] {
+                continue;
+            }
+            for item in self.row(row as usize) {
+                let total = so_far + item.weight();
+                if total < best[item.column()] {
+                    best[item.column()] = total;
+                    if heap.len() == heap.capacity() {
+                        let more = heap.len().max(FIRST_BLOCK);
+                        control(more * std::mem::size_of::<(u64, u32)>())?;
+                        heap.try_reserve_exact(more)
+                            .map_err(|_| SparseMatrixError::Capacity)?;
+                    }
+                    heap.push(std::cmp::Reverse((total.to_bits(), item.column() as u32)));
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+/// Entries in row order, by column within a row, each coordinate once: 8 bytes per entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SparseMatrix {
-    rows: usize,
     cols: usize,
-    row_offsets: Vec<usize>,
-    column_indices: Vec<usize>,
-    values: Vec<f32>,
+    entries: Rows<(u32, f32)>,
+}
+
+/// Builds a [`SparseMatrix`] row by row, without a second copy of its entries.
+pub struct SparseMatrixBuilder {
+    rows: usize,
+    matrix: SparseMatrix,
+    /// The longest row whose sorting was charged.
+    sorted: usize,
+}
+
+impl SparseMatrixBuilder {
+    pub fn new<E: From<SparseMatrixError>>(
+        rows: usize,
+        cols: usize,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        if cols > u32::MAX as usize {
+            return Err(SparseMatrixError::Capacity.into());
+        }
+        Ok(Self {
+            rows,
+            matrix: SparseMatrix {
+                cols,
+                entries: Rows::with_rows(rows, control)?,
+            },
+            sorted: 0,
+        })
+    }
+    /// Adds to `(row, col)`. Rows come in ascending order, the columns of one in any.
+    pub fn add<E: From<SparseMatrixError>>(
+        &mut self,
+        row: usize,
+        col: usize,
+        value: f32,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if row >= self.rows || col >= self.matrix.cols || row < self.matrix.entries.len() {
+            return Err(SparseMatrixError::IndexOutOfBounds { row, col }.into());
+        }
+        if !value.is_finite() {
+            return Err(SparseMatrixError::NonFiniteValue.into());
+        }
+        self.end_rows(row, control)?;
+        self.matrix.entries.push((col as u32, value), control)
+    }
+    /// Ends the open rows below `row`: duplicates are summed in the order they came.
+    fn end_rows<E: From<SparseMatrixError>>(
+        &mut self,
+        row: usize,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        while self.matrix.entries.len() < row {
+            let open = self.matrix.entries.open_row();
+            if !open.is_sorted_by_key(|e| e.0) {
+                // The room a stable sort takes.
+                if open.len() > self.sorted {
+                    control((open.len() - self.sorted) * std::mem::size_of::<(u32, f32)>())?;
+                    self.sorted = open.len();
+                }
+                open.sort_by_key(|e| e.0);
+            }
+            let (mut kept, mut next) = (0, 0);
+            while next < open.len() {
+                let (col, mut sum) = open[next];
+                next += 1;
+                while next < open.len() && open[next].0 == col {
+                    sum += open[next].1;
+                    if !sum.is_finite() {
+                        return Err(SparseMatrixError::NonFiniteValue.into());
+                    }
+                    next += 1;
+                }
+                if sum != 0.0 {
+                    open[kept] = (col, sum);
+                    kept += 1;
+                }
+            }
+            self.matrix.entries.end_row(kept);
+        }
+        Ok(())
+    }
+    pub fn finish<E: From<SparseMatrixError>>(
+        mut self,
+        control: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<SparseMatrix, E> {
+        self.end_rows(self.rows, control)?;
+        Ok(self.matrix)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,66 +591,27 @@ impl SparseMatrix {
         cols: usize,
         entries: impl IntoIterator<Item = (usize, usize, f32)>,
     ) -> Result<Self, SparseMatrixError> {
-        let offset_count = rows.checked_add(1).ok_or(SparseMatrixError::Capacity)?;
-        if offset_count > isize::MAX as usize / std::mem::size_of::<usize>() {
-            return Err(SparseMatrixError::Capacity);
-        }
+        let control = &mut |_| Ok::<_, SparseMatrixError>(());
+        let mut matrix = SparseMatrixBuilder::new(rows, cols, control)?;
         let mut entries: Vec<_> = entries.into_iter().collect();
-        for &(row, col, value) in &entries {
-            if row >= rows || col >= cols {
-                return Err(SparseMatrixError::IndexOutOfBounds { row, col });
-            }
-            if !value.is_finite() {
-                return Err(SparseMatrixError::NonFiniteValue);
-            }
-        }
-        entries.sort_by_key(|&(row, col, _)| (row, col));
-        let mut compact: Vec<(usize, usize, f32)> = Vec::with_capacity(entries.len());
+        entries.sort_by_key(|&(row, _, _)| row);
         for (row, col, value) in entries {
-            match compact.last_mut() {
-                Some((last_row, last_col, last_value)) if *last_row == row && *last_col == col => {
-                    *last_value += value;
-                    if !last_value.is_finite() {
-                        return Err(SparseMatrixError::NonFiniteValue);
-                    }
-                }
-                _ => compact.push((row, col, value)),
-            }
+            matrix.add(row, col, value, control)?;
         }
-        compact.retain(|&(_, _, value)| value != 0.0);
-        let mut row_offsets = Vec::new();
-        row_offsets
-            .try_reserve_exact(offset_count)
-            .map_err(|_| SparseMatrixError::Capacity)?;
-        row_offsets.resize(offset_count, 0);
-        for &(row, _, _) in &compact {
-            row_offsets[row + 1] += 1;
-        }
-        for row in 1..=rows {
-            row_offsets[row] += row_offsets[row - 1];
-        }
-        Ok(Self {
-            rows,
-            cols,
-            row_offsets,
-            column_indices: compact.iter().map(|&(_, col, _)| col).collect(),
-            values: compact.iter().map(|&(_, _, value)| value).collect(),
-        })
+        matrix.finish(control)
     }
 
     pub fn shape(&self) -> (usize, usize) {
-        (self.rows, self.cols)
+        (self.entries.len(), self.cols)
     }
     pub fn non_zero_count(&self) -> usize {
-        self.values.len()
+        self.entries.items()
     }
 
-    /// Bytes held by CSR vector capacities; excludes allocator metadata and
+    /// Bytes held by the rows and their entries; excludes allocator metadata and
     /// temporary construction/algorithm buffers. Not process RSS.
     pub fn allocated_bytes(&self) -> usize {
-        (self.row_offsets.capacity() + self.column_indices.capacity())
-            * std::mem::size_of::<usize>()
-            + self.values.capacity() * std::mem::size_of::<f32>()
+        self.entries.allocated_bytes()
     }
 
     /// Directed, unweighted shortest hop depths over nonzero CSR entries.
@@ -169,7 +632,7 @@ impl SparseMatrix {
         target: usize,
         max_depth: usize,
     ) -> Result<Option<Vec<usize>>, SparseMatrixError> {
-        if target >= self.rows {
+        if target >= self.entries.len() {
             return Err(SparseMatrixError::IndexOutOfBounds {
                 row: target,
                 col: target,
@@ -179,7 +642,7 @@ impl SparseMatrix {
         if source == target {
             return Ok(Some(vec![source]));
         }
-        let mut parents = vec![None; self.rows];
+        let mut parents = vec![None; self.entries.len()];
         let depths = self.breadth_first_with(source, max_depth, |parent, node| {
             parents[node] = Some(parent);
             node == target
@@ -204,7 +667,7 @@ impl SparseMatrix {
         mut discover: impl FnMut(usize, usize) -> bool,
     ) -> Result<Vec<Option<usize>>, SparseMatrixError> {
         self.validate_bfs_source(source)?;
-        let mut depths = vec![None; self.rows];
+        let mut depths = vec![None; self.entries.len()];
         let mut queue = std::collections::VecDeque::from([source]);
         depths[source] = Some(0);
         while let Some(row) = queue.pop_front() {
@@ -212,8 +675,8 @@ impl SparseMatrix {
             if depth >= max_depth {
                 continue;
             }
-            for index in self.row_offsets[row]..self.row_offsets[row + 1] {
-                let target = self.column_indices[index];
+            for &(target, _) in self.entries.row(row) {
+                let target = target as usize;
                 if depths[target].is_none() {
                     depths[target] = Some(depth + 1);
                     if discover(row, target) {
@@ -227,13 +690,8 @@ impl SparseMatrix {
     }
 
     fn validate_bfs_source(&self, source: usize) -> Result<(), SparseMatrixError> {
-        if self.rows != self.cols {
-            return Err(SparseMatrixError::NotSquare {
-                rows: self.rows,
-                cols: self.cols,
-            });
-        }
-        if source >= self.rows {
+        self.validate_square()?;
+        if source >= self.entries.len() {
             return Err(SparseMatrixError::IndexOutOfBounds {
                 row: source,
                 col: source,
@@ -249,62 +707,17 @@ impl SparseMatrix {
         self.weak_components_with_check(|| false)
     }
 
-    /// Checks before allocation and after at most 1024 node/edge/root steps.
+    /// See [`Rows::weak_components_with_check`].
     pub fn weak_components_with_check(
         &self,
         should_stop: impl FnMut() -> bool,
     ) -> Result<ComponentsResult, SparseMatrixError> {
-        self.validate_component_shape()?;
-        let mut check = ComponentCheck {
-            should_stop,
-            remaining: 0,
-        };
-        let mut parents = check.buffer(self.rows)?;
-        for node in 0..self.rows {
-            check.step()?;
-            parents.push(node);
-        }
-        let mut sizes = check.filled(self.rows, 1usize)?;
-        for row in 0..self.rows {
-            check.step()?;
-            for edge in self.row_offsets[row]..self.row_offsets[row + 1] {
-                check.step()?;
-                let mut a = component_root(&mut parents, row, &mut check)?;
-                let mut b = component_root(&mut parents, self.column_indices[edge], &mut check)?;
-                if a != b {
-                    if sizes[a] < sizes[b] {
-                        std::mem::swap(&mut a, &mut b);
-                    }
-                    parents[b] = a;
-                    sizes[a] += sizes[b];
-                }
-            }
-        }
-        let mut minima = check.filled(self.rows, usize::MAX)?;
-        for node in 0..self.rows {
-            check.step()?;
-            let root = component_root(&mut parents, node, &mut check)?;
-            parents[node] = root;
-            minima[root] = minima[root].min(node);
-        }
-        for size in &mut sizes {
-            check.step()?;
-            *size = 0;
-        }
-        for parent in &mut parents {
-            check.step()?;
-            *parent = minima[*parent];
-            sizes[*parent] += 1;
-        }
-        check.check()?;
-        Ok(ComponentsResult {
-            components: parents,
-            sizes,
-        })
+        self.validate_square()?;
+        self.entries.weak_components_with_check(should_stop)
     }
 
     /// Iterative Kosaraju traversal over nonzero directed topology, including isolates.
-    /// Requested algorithm storage is at most 48*N + 8*NNZ + 8 bytes on 64-bit
+    /// Requested algorithm storage is at most 60*N + 4*NNZ bytes on 64-bit
     /// platforms, excluding the input CSR, allocator metadata and result clones.
     pub fn strong_components(&self) -> Result<ComponentsResult, SparseMatrixError> {
         self.strong_components_with_check(|| false)
@@ -315,29 +728,30 @@ impl SparseMatrix {
         &self,
         should_stop: impl FnMut() -> bool,
     ) -> Result<ComponentsResult, SparseMatrixError> {
-        self.validate_component_shape()?;
+        self.validate_square()?;
+        let rows = self.entries.len();
         let mut check = ComponentCheck {
             should_stop,
             remaining: 0,
         };
-        let mut visited = check.filled(self.rows, false)?;
-        let mut order = check.buffer(self.rows)?;
-        let mut frames = check.buffer::<(usize, usize)>(self.rows)?;
-        for start in 0..self.rows {
+        let mut visited = check.filled(rows, false)?;
+        let mut order = check.buffer(rows)?;
+        let mut frames = check.buffer::<(usize, usize)>(rows)?;
+        for start in 0..rows {
             check.step()?;
             if visited[start] {
                 continue;
             }
             visited[start] = true;
-            frames.push((start, self.row_offsets[start]));
+            frames.push((start, 0));
             while let Some(&(node, edge)) = frames.last() {
                 check.step()?;
-                if edge < self.row_offsets[node + 1] {
+                if let Some(&(target, _)) = self.entries.row(node).get(edge) {
                     frames.last_mut().expect("nonempty frames").1 += 1;
-                    let target = self.column_indices[edge];
+                    let target = target as usize;
                     if !visited[target] {
                         visited[target] = true;
-                        frames.push((target, self.row_offsets[target]));
+                        frames.push((target, 0));
                     }
                 } else {
                     frames.pop();
@@ -347,39 +761,11 @@ impl SparseMatrix {
         }
         drop(visited);
         drop(frames);
-        let offset_count = self
-            .rows
-            .checked_add(1)
-            .ok_or(SparseMatrixError::Capacity)?;
-        let mut offsets = check.filled(offset_count, 0usize)?;
-        for &target in &self.column_indices {
-            check.step()?;
-            offsets[target + 1] += 1;
-        }
-        for node in 1..offset_count {
-            check.step()?;
-            offsets[node] += offsets[node - 1];
-        }
-        let mut next = check.buffer(self.rows)?;
-        for &offset in &offsets[..self.rows] {
-            check.step()?;
-            next.push(offset);
-        }
-        let mut targets = check.filled(self.column_indices.len(), 0usize)?;
-        for row in 0..self.rows {
-            check.step()?;
-            for edge in self.row_offsets[row]..self.row_offsets[row + 1] {
-                check.step()?;
-                let target = self.column_indices[edge];
-                targets[next[target]] = row;
-                next[target] += 1;
-            }
-        }
-        drop(next);
-        let mut components = check.filled(self.rows, usize::MAX)?;
-        let mut sizes = check.filled(self.rows, 0usize)?;
-        let mut minima = check.filled(self.rows, usize::MAX)?;
-        let mut stack = check.buffer(self.rows)?;
+        let sources = self.entries.transposed(rows, &mut |_| check.step())?;
+        let mut components = check.filled(rows, usize::MAX)?;
+        let mut sizes = check.filled(rows, 0usize)?;
+        let mut minima = check.filled(rows, usize::MAX)?;
+        let mut stack = check.buffer(rows)?;
         for &start in order.iter().rev() {
             check.step()?;
             if components[start] != usize::MAX {
@@ -391,8 +777,9 @@ impl SparseMatrix {
                 check.step()?;
                 minima[start] = minima[start].min(node);
                 sizes[start] += 1;
-                for &target in &targets[offsets[node]..offsets[node + 1]] {
+                for &target in sources.row(node) {
                     check.step()?;
+                    let target = target as usize;
                     if components[target] == usize::MAX {
                         components[target] = start;
                         stack.push(target);
@@ -404,7 +791,7 @@ impl SparseMatrix {
             check.step()?;
             *component = minima[*component];
         }
-        for root in 0..self.rows {
+        for root in 0..rows {
             check.step()?;
             if sizes[root] != 0 && minima[root] != root {
                 sizes[minima[root]] = sizes[root];
@@ -415,12 +802,10 @@ impl SparseMatrix {
         Ok(ComponentsResult { components, sizes })
     }
 
-    fn validate_component_shape(&self) -> Result<(), SparseMatrixError> {
-        if self.rows != self.cols {
-            return Err(SparseMatrixError::NotSquare {
-                rows: self.rows,
-                cols: self.cols,
-            });
+    fn validate_square(&self) -> Result<(), SparseMatrixError> {
+        let (rows, cols) = self.shape();
+        if rows != cols {
+            return Err(SparseMatrixError::NotSquare { rows, cols });
         }
         Ok(())
     }
@@ -437,12 +822,11 @@ impl SparseMatrix {
         if vector.iter().any(|value| !value.is_finite()) {
             return Err(SparseMatrixError::NonFiniteValue);
         }
-        let mut output = vec![0.0; self.rows];
+        let mut output = vec![0.0; self.entries.len()];
         for (row, slot) in output.iter_mut().enumerate() {
             let mut sum = 0.0_f64;
-            for index in self.row_offsets[row]..self.row_offsets[row + 1] {
-                sum +=
-                    f64::from(self.values[index]) * f64::from(vector[self.column_indices[index]]);
+            for &(col, value) in self.entries.row(row) {
+                sum += f64::from(value) * f64::from(vector[col as usize]);
             }
             *slot = sum as f32;
             if !slot.is_finite() {
@@ -484,90 +868,12 @@ impl SparseMatrix {
         tolerance: f64,
         should_stop: impl FnMut() -> bool,
     ) -> Result<PageRankResult, SparseMatrixError> {
-        let mut check = ComponentCheck {
-            should_stop,
-            remaining: 0,
-        };
-        if self.rows != self.cols {
-            return Err(SparseMatrixError::NotSquare {
-                rows: self.rows,
-                cols: self.cols,
-            });
-        }
-        if !(0.0..=1.0).contains(&damping) || !damping.is_finite() {
-            return Err(SparseMatrixError::InvalidDamping);
-        }
-        if max_iterations == 0 || max_iterations > 1000 {
-            return Err(SparseMatrixError::InvalidIterations);
-        }
-        if !tolerance.is_finite() || tolerance < 0.0 {
-            return Err(SparseMatrixError::InvalidTolerance);
-        }
-        if self.values.iter().any(|value| *value < 0.0) {
+        self.validate_square()?;
+        if (0..self.entries.len()).any(|row| self.entries.row(row).iter().any(|e| e.1 < 0.0)) {
             return Err(SparseMatrixError::NegativeWeight);
         }
-        if self.rows == 0 {
-            return Ok(PageRankResult {
-                scores: vec![],
-                iterations: 0,
-                converged: true,
-                residual: 0.0,
-            });
-        }
-        let n = self.rows as f64;
-        let mut rank = vec![1.0 / n; self.rows];
-        let mut next = vec![0.0; self.rows];
-        let totals: Vec<f64> = self
-            .row_offsets
-            .windows(2)
-            .map(|range| {
-                self.values[range[0]..range[1]]
-                    .iter()
-                    .map(|v| f64::from(*v))
-                    .sum()
-            })
-            .collect();
-        let mut residual = 0.0;
-        for iteration in 1..=max_iterations {
-            let dangling: f64 = totals
-                .iter()
-                .zip(&rank)
-                .filter(|(total, _)| **total == 0.0)
-                .map(|(_, rank)| rank)
-                .sum();
-            let base = (1.0 - damping) / n + damping * dangling / n;
-            next.fill(base);
-            check.check()?;
-            for (row, source_rank) in rank.iter().copied().enumerate() {
-                check.step()?;
-                let start = self.row_offsets[row];
-                let end = self.row_offsets[row + 1];
-                let total = totals[row];
-                if total == 0.0 {
-                    continue;
-                }
-                for index in start..end {
-                    let target = self.column_indices[index];
-                    next[target] += damping * source_rank * (f64::from(self.values[index]) / total);
-                }
-            }
-            residual = rank.iter().zip(&next).map(|(a, b)| (a - b).abs()).sum();
-            std::mem::swap(&mut rank, &mut next);
-            if tolerance > 0.0 && residual <= tolerance {
-                return Ok(PageRankResult {
-                    scores: rank,
-                    iterations: iteration,
-                    converged: true,
-                    residual,
-                });
-            }
-        }
-        Ok(PageRankResult {
-            scores: rank,
-            iterations: max_iterations,
-            converged: false,
-            residual,
-        })
+        self.entries
+            .pagerank_with_check(max_iterations, damping, tolerance, should_stop)
     }
 }
 

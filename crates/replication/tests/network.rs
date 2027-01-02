@@ -1,21 +1,39 @@
 use brainwire_replication::network::{
     request, serve, NetworkFactory, RpcRequest, RpcResponse, TlsFiles, TransportSettings,
-    MAX_BODY_BYTES,
+    MAX_BODY_BYTES, REFUSED,
 };
 use brainwire_replication::{Application, BasicNode, Command, Raft, Reply, Storage};
-use std::{
-    collections::BTreeMap, path::Path, process::Command as Process, sync::Arc, time::Duration,
-};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
+mod certs;
+use certs::{certificates, files};
+
 struct App;
 impl Application for App {
     fn apply(&self, _: &Command) -> Result<Reply, String> {
         Ok(Reply::Applied { revision: 1 })
+    }
+    fn accepts(&self, command: &Command) -> Result<(), String> {
+        match command {
+            Command::Write { graph, .. } if graph == "unknown" => Err("no such graph".into()),
+            _ => Ok(()),
+        }
+    }
+    fn checkpoint(&self, to: &std::path::Path) -> Result<(), String> {
+        // Longer than an election timeout, as the copy of a large graph is.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::create_dir(to)
+            .and_then(|()| std::fs::write(to.join("state"), "graphs"))
+            .map_err(|e| e.to_string())
+    }
+    fn install(&self, _: &std::path::Path) -> Result<(), String> {
+        Ok(())
     }
 }
 struct Fixture {
@@ -23,6 +41,7 @@ struct Fixture {
     peers: BTreeMap<u64, BasicNode>,
     settings: Vec<Arc<TransportSettings>>,
     rafts: Vec<Raft>,
+    stores: Vec<Storage>,
     tasks: Vec<JoinHandle<Result<(), brainwire_replication::network::TransportError>>>,
 }
 impl Fixture {
@@ -55,6 +74,7 @@ impl Fixture {
         }
         let mut settings = Vec::new();
         let mut rafts = Vec::new();
+        let mut stores = Vec::new();
         let mut tasks = Vec::new();
         for (index, listener) in listeners.into_iter().enumerate() {
             let id = index as u64 + 1;
@@ -68,8 +88,9 @@ impl Fixture {
                 )
                 .unwrap(),
             );
-            let store =
-                Storage::open(dir.path().join(format!("db{id}")), 32 << 20, Arc::new(App)).unwrap();
+            let path = dir.path().join(format!("{id}/db"));
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            let store = Storage::open(path, 32 << 20, Arc::new(App)).unwrap();
             let raft_config = openraft::Config {
                 snapshot_policy: openraft::SnapshotPolicy::Never,
                 ..Default::default()
@@ -89,8 +110,9 @@ impl Fixture {
                 listener,
                 config.clone(),
                 raft.clone(),
-                store,
+                store.clone(),
             )));
+            stores.push(store);
             settings.push(config);
             rafts.push(raft);
         }
@@ -99,7 +121,40 @@ impl Fixture {
             peers,
             settings,
             rafts,
+            stores,
             tasks,
+        }
+    }
+    /// Commits `count` writes and returns the leader.
+    async fn write(&self, name: &str, count: usize) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut done = 0;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "no stable leader");
+            let leader = self.rafts[0].metrics().borrow().current_leader;
+            let Some(leader) = leader else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            while done < count {
+                let command = Command::Write {
+                    request_id: format!("{name}-{done}"),
+                    graph: "g".into(),
+                    expected_revision: 0,
+                    batch: vec![1],
+                };
+                if self.rafts[leader as usize - 1]
+                    .client_write(command)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                done += 1;
+            }
+            if done == count {
+                return leader;
+            }
         }
     }
     async fn shutdown(mut self) {
@@ -153,92 +208,6 @@ impl Drop for Fixture {
                 });
             }
         }
-    }
-}
-fn files(path: &Path, stem: &str) -> TlsFiles {
-    TlsFiles {
-        cert: path.join(format!("{stem}.crt")),
-        key: path.join(format!("{stem}.key")),
-        ca: path.join("ca.crt"),
-    }
-}
-fn openssl(path: &Path, args: &[&str]) {
-    let result = Process::new("openssl")
-        .current_dir(path)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "openssl failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-fn certificates(path: &Path) {
-    std::fs::write(path.join("ca.cnf"), "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=synthetic-private-ca\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n").unwrap();
-    openssl(
-        path,
-        &[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.crt",
-            "-config",
-            "ca.cnf",
-            "-extensions",
-            "v3_ca",
-        ],
-    );
-    for (stem, san) in [
-        ("leaf", "IP:127.0.0.1,DNS:localhost"),
-        ("wrong", "DNS:wrong.example"),
-    ] {
-        std::fs::write(path.join(format!("{stem}.cnf")), format!("[leaf]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\nsubjectAltName={san}\n")).unwrap();
-        openssl(
-            path,
-            &[
-                "req",
-                "-new",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                "/CN=synthetic-peer",
-                "-keyout",
-                &format!("{stem}.key"),
-                "-out",
-                &format!("{stem}.csr"),
-            ],
-        );
-        openssl(
-            path,
-            &[
-                "x509",
-                "-req",
-                "-days",
-                "1",
-                "-in",
-                &format!("{stem}.csr"),
-                "-CA",
-                "ca.crt",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-out",
-                &format!("{stem}.crt"),
-                "-extfile",
-                &format!("{stem}.cnf"),
-                "-extensions",
-                "leaf",
-            ],
-        );
     }
 }
 async fn closed(mut stream: TcpStream) {
@@ -348,6 +317,25 @@ async fn real_three_peer_quorum_proposal_lookup_and_status() {
             fixture.diagnostics()
         );
     }
+    // A follower may not have what the command needs yet: only the leader judges it.
+    let judged = |id| {
+        let command = Command::Write {
+            request_id: "test-2".into(),
+            graph: "unknown".into(),
+            expected_revision: 0,
+            batch: vec![1],
+        };
+        request(&fixture.settings[0], id, RpcRequest::Propose { command })
+    };
+    let (sent_on, refused) = (judged(follower).await, judged(leader).await);
+    assert!(
+        matches!(sent_on, Ok(RpcResponse::Rejected { leader: Some(id), .. }) if id == leader),
+        "{sent_on:?}"
+    );
+    assert!(
+        matches!(refused, Ok(RpcResponse::Rejected { ref code, leader: None }) if *code == format!("{REFUSED}no such graph")),
+        "{refused:?}"
+    );
     // Without quorum, even an absent ID must never become an authoritative None.
     for id in 1..=3 {
         if id != leader {
@@ -569,7 +557,7 @@ async fn mutual_tls_and_claimed_sender_hostname_required() {
     assert!(request(&plaintext, 2, RpcRequest::Status).await.is_err());
     // A trusted client certificate is mandatory, even with the valid shared token.
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut std::io::BufReader::new(
+    for cert in CertificateDer::pem_reader_iter(&mut std::io::BufReader::new(
         std::fs::File::open(fixture.dir.path().join("ca.crt")).unwrap(),
     )) {
         roots.add(cert.unwrap()).unwrap();
@@ -597,16 +585,12 @@ async fn mutual_tls_and_claimed_sender_hostname_required() {
     .unwrap();
     assert!(matches!(attempt, Ok(0) | Err(_)));
     // Outgoing TLS also checks the configured destination hostname.
-    let wrong_chain = rustls_pemfile::certs(&mut std::io::BufReader::new(
+    let wrong_chain = CertificateDer::pem_reader_iter(&mut std::io::BufReader::new(
         std::fs::File::open(fixture.dir.path().join("wrong.crt")).unwrap(),
     ))
     .collect::<Result<Vec<_>, _>>()
     .unwrap();
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-        std::fs::File::open(fixture.dir.path().join("wrong.key")).unwrap(),
-    ))
-    .unwrap()
-    .unwrap();
+    let key = PrivateKeyDer::from_pem_file(fixture.dir.path().join("wrong.key")).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -708,4 +692,160 @@ fn token_permissions_allow_private_owner_and_read_only_secret_groups() {
     assert!(TransportSettings::load(1, "test".into(), peers.clone(), &projected, None).is_ok());
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(TransportSettings::load(1, "test".into(), peers, &projected, None).is_err());
+}
+
+/// A voter that was away while the log was cut gets the state of the leader, and one that lost
+/// its disk gets it only once nothing answers under its identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_behind_the_log_and_a_lost_one_copy_the_leader() {
+    for tls in [false, true] {
+        copies_the_leader(tls).await;
+    }
+}
+async fn copies_the_leader(tls: bool) {
+    use brainwire_replication::snapshot::{fetch, FetchError};
+    use brainwire_replication::storage::{CONSENSUS, GRAPHS};
+    let fixture = Fixture::new(tls).await;
+    let (leader, other, away) = one_left_behind(&fixture).await;
+    let at = away as usize - 1;
+
+    let settings = fixture.settings[at].clone();
+    let address = &fixture.peers[&away].addr;
+    let serving = |listener| {
+        tokio::spawn(serve(
+            listener,
+            fixture.settings[at].clone(),
+            fixture.rafts[at].clone(),
+            fixture.stores[at].clone(),
+        ))
+    };
+    let task = serving(TcpListener::bind(address).await.unwrap());
+    fixture.rafts[at]
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(44), "the snapshot and what follows")
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    assert!(fixture.stores[at].lookup("meanwhile-0").unwrap().is_some());
+
+    let into = fixture.dir.path().join("copy");
+    let refused = fetch(&settings, leader, true, &into).await;
+    assert!(
+        matches!(&refused, Err(FetchError::Refused { code, .. }) if code == "voter_still_running"),
+        "{refused:?}"
+    );
+    task.abort();
+    let _ = task.await;
+    let refused = fetch(&settings, other, true, &into).await;
+    assert!(
+        matches!(refused, Err(FetchError::Refused { leader: Some(id), .. }) if id == leader),
+        "{refused:?}"
+    );
+    fetch(&settings, leader, true, &into).await.unwrap();
+    assert!(
+        into.join(GRAPHS).join("state").is_file() && into.join(CONSENSUS).join("CURRENT").is_file()
+    );
+    // Without the other voter nobody confirms the leader, which may be an old one.
+    fixture.tasks[other as usize - 1].abort();
+    let refused = fetch(&settings, leader, true, &into).await;
+    assert!(
+        matches!(&refused, Err(FetchError::Refused { code, .. }) if code == "not_a_confirmed_leader"),
+        "{refused:?}"
+    );
+    fixture.shutdown().await;
+}
+
+/// Three voters, of which the last one is away and needs entries that the others removed.
+async fn one_left_behind(fixture: &Fixture) -> (u64, u64, u64) {
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let leader = fixture.write("before", 5).await;
+    let away = (1..=3).find(|id| *id != leader).unwrap();
+    let other = 6 - leader - away;
+    let at = away as usize - 1;
+    fixture.rafts[at].runtime_config().elect(false);
+    fixture.tasks[at].abort();
+    fixture.write("meanwhile", 40).await;
+    for id in [leader, other] {
+        let raft = &fixture.rafts[id as usize - 1];
+        raft.trigger().snapshot().await.unwrap();
+        let covered = |metrics: &openraft::RaftMetrics<_, _>| metrics.snapshot.is_some();
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(covered, "the snapshot")
+            .await
+            .unwrap();
+        raft.trigger().purge_log(30).await.unwrap();
+        let purged =
+            |metrics: &openraft::RaftMetrics<_, _>| metrics.purged.is_some_and(|id| id.index == 30);
+        raft.wait(Some(Duration::from_secs(5)))
+            .metrics(purged, "the cut")
+            .await
+            .unwrap();
+    }
+    let known = fixture.stores[at].last_applied().unwrap().unwrap().index;
+    assert!(known < 30);
+    (leader, other, away)
+}
+
+/// Its own elections, which nobody grants while its log is behind, must not end the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_copies_a_leader_that_nobody_writes_to() {
+    let fixture = Fixture::new(false).await;
+    let (_, _, away) = one_left_behind(&fixture).await;
+    let at = away as usize - 1;
+    fixture.rafts[at].runtime_config().elect(true);
+    let task = tokio::spawn(serve(
+        TcpListener::bind(&fixture.peers[&away].addr).await.unwrap(),
+        fixture.settings[at].clone(),
+        fixture.rafts[at].clone(),
+        fixture.stores[at].clone(),
+    ));
+    fixture.rafts[at]
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(44), "the snapshot")
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    task.abort();
+    fixture.shutdown().await;
+}
+
+/// Also when only the two of them are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_voter_a_leader_names_takes_over() {
+    let fixture = Fixture::new(false).await;
+    let members = fixture.peers.clone();
+    request(&fixture.settings[0], 1, RpcRequest::Initialize { members })
+        .await
+        .unwrap();
+    let old = fixture.write("first", 3).await;
+    let next = (1..=3).rev().find(|id| *id != old).unwrap();
+    let third = 6 - old - next;
+    let refused = request(
+        &fixture.settings[third as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(refused, Ok(RpcResponse::Rejected { .. })));
+    fixture.tasks[third as usize - 1].abort();
+    fixture.rafts[third as usize - 1].shutdown().await.unwrap();
+    let raft = &fixture.rafts[old as usize - 1];
+    raft.runtime_config().heartbeat(false);
+    let asked = request(
+        &fixture.settings[old as usize - 1],
+        next,
+        RpcRequest::TakeOver,
+    )
+    .await;
+    assert!(matches!(asked, Ok(RpcResponse::Accepted)), "{asked:?}");
+    let began = std::time::Instant::now();
+    raft.wait(Some(Duration::from_secs(4)))
+        .metrics(
+            |metrics| metrics.current_leader == Some(next),
+            "the next leader",
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", fixture.diagnostics()));
+    println!("took over in {:?}", began.elapsed());
 }

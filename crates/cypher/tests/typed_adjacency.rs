@@ -170,3 +170,74 @@ fn projection_limit_stops_before_a_later_invalid_neighbor() {
     );
     assert!(execute(&db, &format!("{OUT} RETURN p.entity_id"), &BTreeMap::new()).is_err());
 }
+
+/// A hop whose end the row names goes straight to it past a long list (`visit_edges_to`):
+/// the same rows as reading the whole list and comparing each end.
+#[test]
+fn a_named_end_is_found_as_reading_every_relationship_finds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mapping: GraphMapping = serde_json::from_str(r#"{"version":"1","nodes":[{"label":"Page","properties":["score"]}],"edges":[{"type":"WANTED","from":{"label":"Page"},"to":{"label":"Page"},"properties":["w"]},{"type":"EVENT","from":{"label":"Page"},"to":{"label":"Page"},"properties":["kind"],"merge_key_fields":["kind"]}]}"#).unwrap();
+    db.apply_ontology(&mapping).unwrap();
+    run(
+        &db,
+        "UNWIND range(0, 299) AS i MERGE (:Page {entity_id: 'p' + toString(i), score: i})",
+    );
+    // p0 is a hub of both types and directions, with a loop; the others have a few.
+    run(&db, "UNWIND range(0, 249) AS i MATCH (a:Page {entity_id:'p0'}), (b:Page {entity_id:'p' + toString(i)}) MERGE (a)-[r:WANTED]->(b) SET r.w = i");
+    run(&db, "UNWIND range(100, 299) AS i MATCH (a:Page {entity_id:'p0'}), (b:Page {entity_id:'p' + toString(i)}) MERGE (b)-[r:WANTED]->(a) SET r.w = -i");
+    for kind in ["open", "shut"] {
+        run(&db, &format!("UNWIND range(50, 199) AS i MATCH (a:Page {{entity_id:'p0'}}), (b:Page {{entity_id:'p' + toString(i)}}) MERGE (a)-[:EVENT {{kind:'{kind}'}}]->(b)"));
+    }
+    run(&db, "UNWIND range(1, 40) AS i MATCH (a:Page {entity_id:'p7'}), (b:Page {entity_id:'p' + toString(i)}) MERGE (a)-[r:WANTED]->(b) SET r.w = 1000 + i");
+
+    let ends = "UNWIND ['p0','p7'] AS f UNWIND ['p0','p1','p7','p99','p150','p249','p250','p299','none'] AS t ";
+    let compare = |ask: &mut dyn FnMut(&str) -> Vec<Vec<Out>>| {
+        for hop in [
+            "-[r:WANTED]->",
+            "<-[r:WANTED]-",
+            "-[r:WANTED]-",
+            "-[r:EVENT]->",
+            "-[r:EVENT {kind:'shut'}]->",
+            "-[r:EVENT|WANTED]->",
+            "-[r]->",
+            "-[r]-",
+        ] {
+            let back = "RETURN f, t, type(r), r.w, r.kind, startNode(r).entity_id ORDER BY f, t, type(r), r.w, r.kind";
+            let all = ask(&format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page) WHERE b.entity_id + '' = t {back}"));
+            assert!(!all.is_empty(), "{hop}");
+            for named in [
+                format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page {{entity_id: t}}) {back}"),
+                format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page) WHERE b.entity_id = t {back}"),
+                format!("{ends} MATCH (a:Page {{entity_id: f}}), (b:Page {{entity_id: t}}) MATCH (a){hop}(b) {back}"),
+            ] {
+                assert_eq!(ask(&named), all, "{named}");
+            }
+            let hop = hop.replace("[r", "[");
+            let pairs = ask(&format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page) WHERE b.entity_id + '' = t RETURN DISTINCT f, t ORDER BY f, t"));
+            for kept in [
+                format!("{ends} MATCH (a:Page {{entity_id: f}}), (b:Page {{entity_id: t}}) WHERE (a){hop}(b) RETURN f, t ORDER BY f, t"),
+                format!("{ends} MATCH (a:Page {{entity_id: f}}), (b:Page {{entity_id: t}}) WHERE EXISTS {{ MATCH (a){hop}(b) }} RETURN f, t ORDER BY f, t"),
+            ] {
+                assert_eq!(ask(&kept), pairs, "{kept}");
+            }
+            let counts = ask(&format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page) WHERE b.entity_id + '' = t RETURN f, t, count(*) AS n ORDER BY f, t"));
+            let named = format!("{ends} MATCH (a:Page {{entity_id: f}}){hop}(b:Page {{entity_id: t}}) RETURN f, t, count(*) AS n ORDER BY f, t");
+            assert_eq!(ask(&named), counts, "{named}");
+        }
+    };
+    compare(&mut |query| run(&db, query));
+    // The same with the hub's list changed in the transaction that reads it.
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    for query in [
+        "MATCH (a:Page {entity_id:'p0'})-[r:WANTED]->(b:Page {entity_id:'p99'}) DELETE r",
+        "MATCH (a:Page {entity_id:'p0'}), (b:Page {entity_id:'p299'}) MERGE (a)-[r:WANTED]->(b) SET r.w = 5",
+        "MATCH (a:Page {entity_id:'p0'})-[r:EVENT {kind:'open'}]->(b:Page {entity_id:'p150'}) DELETE r",
+    ] {
+        tx.run(query, &BTreeMap::new()).unwrap();
+    }
+    compare(&mut |query| tx.run(query, &BTreeMap::new()).unwrap().rows);
+    tx.commit().unwrap();
+    compare(&mut |query| run(&db, query));
+    check_invariants(&db).unwrap();
+}

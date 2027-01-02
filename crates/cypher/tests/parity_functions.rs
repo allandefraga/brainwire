@@ -464,3 +464,45 @@ mod governed {
         assert!(execute(&db, "CREATE (n:Item|Tag)", &BTreeMap::new()).is_err());
     }
 }
+
+/// Found by comparing random queries with Neo4j.
+#[test]
+fn conversions_and_deviations_agree_with_neo4j() {
+    let (_d, db) = database();
+    for (query, expected) in [
+        ("UNWIND [] AS x RETURN stdev(x)", null()),
+        ("UNWIND [] AS x RETURN stdevp(x)", null()),
+        ("UNWIND [null] AS x RETURN stdev(x)", null()),
+        ("UNWIND [3] AS x RETURN stdev(x)", f(0.0)),
+        (
+            "UNWIND [2, 4, 4, 4, 5, 5, 7, 9] AS x RETURN stdevp(x)",
+            f(2.0),
+        ),
+        (
+            "UNWIND range(1, 50) AS k WITH 0.1 AS x RETURN stdev(x)",
+            f(0.0),
+        ),
+        (
+            "UNWIND range(1, 5) AS k WITH 1e15 + 0.5 AS x RETURN stdevp(x)",
+            f(0.0),
+        ),
+        ("RETURN size(trim('\u{a0}\t x \n\u{a0}'))", i(7)),
+        ("RETURN trim('\u{2003}x\u{1f}\u{2028}')", s("x")),
+        (
+            "RETURN size(ltrim('\u{202f}x')) + size(rtrim('x\u{2007}')) + size(btrim('\u{85}'))",
+            i(5),
+        ),
+        ("RETURN toFloat('nan')", null()),
+        ("RETURN toFloat('inf')", null()),
+        ("RETURN toFloat('-infinity')", null()),
+        ("RETURN toFloat('-Infinity')", f(f64::NEG_INFINITY)),
+        (
+            "RETURN isNaN(toFloat('NaN'))",
+            Out::Value(Value::Bool(true)),
+        ),
+        ("RETURN toFloat(' -1.5e2 ')", f(-150.0)),
+        ("RETURN toFloat('')", null()),
+    ] {
+        assert_eq!(one(&db, query)[0], expected, "{query}");
+    }
+}

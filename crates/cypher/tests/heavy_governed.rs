@@ -371,9 +371,14 @@ fn a_governed_query_stops_at_its_deadline() {
             .with_read_visibility(alice.clone())
             .unwrap()
     };
-    let started = Instant::now();
-    tx().run(query, &BTreeMap::new()).unwrap();
-    let whole = started.elapsed();
+    let whole = || {
+        let started = Instant::now();
+        tx().run(query, &BTreeMap::new()).unwrap();
+        started.elapsed()
+    };
+    // The first run fills the caches, and what follows is several times faster.
+    whole();
+    let whole = whole().min(whole());
     for part in [20, 8, 3] {
         let started = Instant::now();
         let result = tx()

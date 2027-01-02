@@ -152,6 +152,11 @@ struct Renderer {
     max_bind: usize,
 }
 
+/// Renders an expression without binds, over the columns of one table.
+pub(crate) fn render_expr(e: &SqlExpr) -> String {
+    Renderer { max_bind: 0 }.expr(e)
+}
+
 /// Renders `query`; `binds` only fixes how many `$n` placeholders may appear.
 pub(crate) fn render(query: &SqlQuery, binds: &[Value]) -> String {
     let mut r = Renderer { max_bind: 0 };

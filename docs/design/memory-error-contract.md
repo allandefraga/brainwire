@@ -3,15 +3,17 @@
 Status: implemented in the working tree; standalone request lookup is available
 only through the experimental opt-in mode described below.
 
-## One memory refusal
+## Two memory refusals
 
-Every memory refusal uses one code, `Neo.TransientError.General.MemoryPressure`,
-whatever refused: the per-statement allocation guard, the shared query pool, the
-process ceiling, the cgroup admission or the shared Bolt input pool. It
-replaces `MemoryLimitExceeded`, `QueryMemoryPoolExhausted` and
-`IngressMemoryPoolExhausted`. Guarantee: **nothing of the transaction was
+A refusal another try may not meet (the shared query pool, the process ceiling, the
+cgroup admission, the shared Bolt input pool, the spill space) uses
+`Neo.TransientError.General.MemoryPressure`. A statement that needs more than
+`memory.query` by itself uses `Neo.ClientError.Statement.MemoryLimitExceeded` (since
+0.46): it fails the same way every time, and drivers repeated the transient code for as
+long as 30 seconds before they reported it. Both carry the same hint, and `reason` tells
+them apart for a client that reads only that. Guarantee: **nothing of the transaction was
 applied** (an explicit transaction is rolled back with the failed statement),
-so the caller may retry it. The message ends with a machine-readable hint:
+so the caller may retry it, smaller when the statement itself was too large. The message ends with a machine-readable hint:
 
 ```
 ... [brainwire.memory reason=<reason> requested_bytes=<n> available_bytes=<m> rolled_back=true]
@@ -24,8 +26,14 @@ so the caller may retry it. The message ends with a machine-readable hint:
 | `process_limit` | process headroom is insufficient or its sample expired during execution | back off; investigate server memory and monitoring |
 | `process_monitor` | a new RUN cannot get a recent process RSS sample | retry later; investigate process memory monitoring |
 | `cgroup` | container working set at 95% | back off; the whole server is busy |
-| `ingress` | a message over 16 KiB did not fit the shared Bolt input pool or the process headroom after the wait, or is larger than the pool | retry later; send a smaller message if it is large |
+| `ingress` | a message over 16 KiB did not fit the shared Bolt input pool or the process headroom after the wait | retry later |
+| `ingress`, client error | the message is larger than the whole input pool (`memory.ingress`) | send smaller messages |
+| `message_limit`, client error | the message is over `server.max_decoded_message` once decoded; `available_bytes` is that limit | send smaller messages |
 | `spill` | the spill space cap or the disk is full | raise `server.query_spill_mib`, free the disk, or ask for less |
+
+A message whose size alone is the reason is refused every time. Those two rows use
+`Neo.ClientError.Statement.MemoryLimitExceeded`, which drivers do not retry, and the
+server answers at once instead of waiting.
 
 The server first waits for memory, up to `server.admission_wait_ms` (default
 900,000; 0 turns waiting off) and never past the client's transaction timeout, which
@@ -43,7 +51,7 @@ batch reads `requested_bytes` and `available_bytes`.
 state. When it outgrows `memory.query` it goes to disk, within
 `server.query_spill_mib`, and a result on disk is streamed to the client. One
 value must still fit in memory: a `collect()` list that does not fails with
-`MemoryPressure`, `reason=statement_limit` and a message that names the limit.
+`MemoryLimitExceeded`, `reason=statement_limit` and a message that names the limit.
 Without a spill directory (embedded use, `server.query_spill_mib = 0`) the query
 fails with `reason=statement_limit` as soon as the state does not fit. In every
 case the whole explicit transaction is rolled back.
@@ -63,7 +71,8 @@ workloads.
 
 ## Session after a refusal
 
-An input refusal on a logged-on connection no longer closes it. The reader
+An input refusal on a logged-on connection no longer closes it, nor does a
+message over `server.max_decoded_message`. The reader
 skips the rest of the refused message without copying it, the session fails
 like any statement (its transaction is rolled back) and answers the pipelined
 PULL with IGNORED. One small recovery message (<= 1 KiB, e.g. RESET) is

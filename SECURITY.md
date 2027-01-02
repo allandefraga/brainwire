@@ -19,7 +19,7 @@ no guaranteed response or patch timeline.
 - For shared access, configure [authentication and grants](docs/bolt-auth.md),
   use [protected containers](docs/protected-containers.md) and follow the
   [encrypted transport guide](docs/protected-transport.md). Enable native Bolt TLS with a matching private key and certificate chain.
-  Clients must verify the server name. Restart the server after certificate rotation.
+  Clients must verify the server name. A renewed certificate is read without a restart.
 - Give applications only their required graph and operation permissions. Keep
   administrator credentials separate from application and health credentials.
 - Keep secret files private, redact logs before sharing and use synthetic data
@@ -27,6 +27,13 @@ no guaranteed response or patch timeline.
 - Verify [backup and restoration](docs/checkpoints.md), resource limits and the
   [production readiness gates](docs/production-readiness-roadmap.md) for your
   workload. Experimental quorum does not establish production multi-host HA.
+
+## What the build checks
+
+- Every change is checked against the [RustSec advisories](https://rustsec.org): a dependency
+  with a known vulnerability fails the build. Exceptions need a reason in `.cargo/audit.toml`.
+- The actions of the build are pinned to exact commits, and dependencies to `Cargo.lock`.
+- Release images are [signed and list their components](docs/container.md#check-the-image-before-you-run-it).
 
 ## Scope and known limits
 

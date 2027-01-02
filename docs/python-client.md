@@ -3,7 +3,7 @@
 Install the helper from this checkout using the [Python package guide](python-package.md).
 `GraphClient` uses the Python Bolt driver to send Cypher to one named Brainwire
 graph. `connect` owns the connection; the application chooses credentials.
-For a runnable synthetic demo, use the [README example](../README.md#connect-a-python-application-optional).
+For a runnable synthetic demo, use the [README example](../README.md#connect-a-python-application).
 
 ## Choose the operation
 
@@ -79,6 +79,12 @@ with connect("bolt://127.0.0.1:17687", "tickets", auth=auth_from_env(),
     )
     print(rows)
 ```
+
+Property values are `None`, booleans, integers, finite floats, strings, dates, times,
+durations, and lists and maps of these. Dates come from `datetime` or from `neo4j.time`
+(nanoseconds, months) and are read back as `neo4j.time` values. For a datetime with a named
+zone use `pytz.timezone(name).localize(...)`, which the driver is made for. The context
+helpers return JSON, where a date is ISO 8601 text.
 
 `run_cypher(query, parameters={})` runs one statement against this client's
 named graph and returns a materialized list of record dictionaries. Parameters are
@@ -169,8 +175,9 @@ for format, backup, restore and quota restrictions.
 
 ## Typed server failures and standalone status
 
-The helper translates two exact server codes into `MemoryPressureError` and
-`CommitOutcomeUnknownError`, both subclasses of `BrainwireError`/`RuntimeError`.
+The helper translates the server's two memory codes (`MemoryPressure`, worth another
+try, and `MemoryLimitExceeded`, where only a smaller statement can pass) into
+`MemoryPressureError`, and an unknown commit outcome into `CommitOutcomeUnknownError`, both subclasses of `BrainwireError`/`RuntimeError`.
 The original driver error remains in `original_error` and `__cause__`; `code`
 and `message` retain the server values. Other driver and callback exceptions
 are propagated unchanged. Transport disconnects do not become a typed server
@@ -393,8 +400,8 @@ materializing an entire table as one Python list, but it is not zero-copy
 Rust/Bolt ingestion. The SDK does not require PyArrow; supplied objects need
 the standard `to_batches()`, `to_pylist()`, or `read_next_batch()` methods.
 RecordBatchReader sources are consumed but not closed; the caller owns them.
-Lists are allowed property values; vector similarity indexes are not provided by
-this helper. The ontology remains authoritative for accepted property types.
+Lists are allowed property values, embeddings included; the helper creates no
+index, so create a [vector index](vectors.md) with Cypher. The ontology remains authoritative for accepted property types.
 
 The helpers preserve input order for repeated identities, including mixed
 property shapes. Each bounded batch commits atomically; a later invalid row or

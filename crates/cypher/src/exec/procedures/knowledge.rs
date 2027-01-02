@@ -176,7 +176,7 @@ pub(super) fn run(
         let _scope = ctx.budget.scope();
         ctx.budget.check_deadline()?;
         // Hidden candidates are never counted: the limit would tell how many exist (M4).
-        if !graph::visible(ctx, id)? {
+        if !graph::visible(ctx, id)? || graph::node_property_hidden(ctx, id, "term")? {
             return Ok(());
         }
         scanned += 1;

@@ -259,6 +259,22 @@ fn a_sort_that_is_stopped_or_times_out_leaves_no_files() {
     no_files_left();
 }
 
+/// Groups of several megabytes go to disk in pieces.
+#[test]
+fn spilled_groups_of_megabytes_match_in_memory() {
+    let (_serial, _directory, db) = store();
+    let rows = "UNWIND range(0, 199) AS a UNWIND range(1, 500) AS b WITH a * 500 + b AS i WITH i, toString(i) + '-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789' AS s";
+    for returns in [
+        "WITH i % 3 AS k, collect(s) AS l, count(DISTINCT i % 20000) AS d RETURN k, size(l) AS n, l[0] AS first, l[30000] AS later, d",
+        "RETURN i % 4 AS k, collect(DISTINCT s)[20000..20003] AS c, min(s) AS lo, avg(i) AS a",
+        "RETURN i % 4 AS k, count(DISTINCT s) AS n, max(DISTINCT s) AS hi, sum(i) AS t",
+        "WITH i, s ORDER BY i % 7 RETURN i % 2 AS k, stDev(i) AS sd, percentileDisc(i, 0.9) AS p, collect(s)[7] AS c",
+    ] {
+        same_as_in_memory(&db, 4 * SMALL, &format!("{rows} {returns}"));
+    }
+    no_files_left();
+}
+
 fn no_files_left() {
     let left: Vec<_> = std::fs::read_dir(spill_dir())
         .unwrap()
@@ -376,5 +392,53 @@ fn a_spilling_query_stays_bounded_by_its_deadline_and_leaves_no_files() {
     )
     .unwrap_err();
     assert!(matches!(error, ExecError::ListTooLarge { .. }), "{error}");
+    no_files_left();
+}
+
+#[test]
+fn where_a_sum_of_floats_spills_does_not_show_the_hidden_nodes() {
+    // Enough of them for the label to be shared out.
+    let answers = [0, 60000].map(|hidden| {
+        let (_serial, _directory, db) = store();
+        db.apply_ontology(
+            &serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let run = |query: &str| execute(&db, query, &BTreeMap::new()).unwrap();
+        run("UNWIND range(1, 3000) AS i CREATE (:Customer {entity_id: 'c' + i, segment: i % 11})");
+        let entries: Vec<String> = (1..=3000)
+            .map(|i| format!("{{label:'Customer',entityId:'c{i}',allow:['ana'],deny:[]}}"))
+            .collect();
+        for entries in entries.chunks(500) {
+            run(&format!(
+                "CALL db.setNodeAcls([{}]) YIELD updated RETURN updated",
+                entries.join(",")
+            ));
+        }
+        if hidden > 0 {
+            run(&format!(
+                "UNWIND range(1, {hidden}) AS i CREATE (:Customer {{entity_id: 'h' + i, segment: 1}})"
+            ));
+        }
+        ["sum", "avg"].map(|adds| {
+            let query = format!(
+                "MATCH (c:Customer) UNWIND range(1, 250) AS i WITH c, \
+                 {adds}(1.0 / (i + c.segment)) AS s, count(DISTINCT i) AS n \
+                 RETURN c.entity_id AS id, s, n ORDER BY id"
+            );
+            let before = spill_files_created();
+            let mut rows = vec![];
+            streamed(&db, SMALL, None, Some("ana"), &query, |row| {
+                rows.push(format!("{row:?}"));
+                true
+            })
+            .unwrap();
+            assert!(spill_files_created() > before);
+            assert_eq!(rows.len(), 3000);
+            rows
+        })
+    });
+    assert_eq!(answers[0], answers[1]);
     no_files_left();
 }

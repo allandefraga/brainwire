@@ -66,6 +66,16 @@ class ErrorContractTests(unittest.TestCase):
         self.assertEqual((error.reason, error.requested_bytes, error.available_bytes,
                           error.rolled_back), ('process_monitor', 0, 0, True))
 
+    def test_a_statement_too_large_is_a_memory_error_with_its_reason(self):
+        hint = ('query allocation exceeded [brainwire.memory reason=statement_limit '
+                'requested_bytes=9 available_bytes=8 rolled_back=true]')
+        failure = ServerFailure('Neo.ClientError.Statement.MemoryLimitExceeded', hint)
+        with self.assertRaises(brainwire.MemoryPressureError) as caught:
+            GraphClient(Driver(failure), 'demo').run_cypher('RETURN 1')
+        error = caught.exception
+        self.assertEqual((error.reason, error.requested_bytes, error.available_bytes,
+                          error.rolled_back), ('statement_limit', 9, 8, True))
+
     def test_memory_error_preserves_verified_hint_and_cause(self):
         failure = ServerFailure(MEMORY_CODE, 'pool full' + HINT)
         driver = Driver(failure)

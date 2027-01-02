@@ -243,13 +243,29 @@ fn int(out: &Out) -> i64 {
 
 #[test]
 fn pages_by_node_id_match_a_full_sort_with_acl_filters_and_deletes() {
+    // A restricted reader is shown ids that are not in storage order: its pages come from a
+    // sort, and only the other caller's read the range.
+    pages_by_node_id(restricted, false);
+    pages_by_node_id(
+        |database, query, params| {
+            let mut all = QueryTransaction::begin(database).unwrap();
+            all.run(query, params).unwrap().rows
+        },
+        true,
+    );
+}
+
+fn pages_by_node_id(
+    ask: impl Fn(&Database, &str, &BTreeMap<String, Value>) -> Vec<Vec<Out>>,
+    range: bool,
+) {
     let (_directory, database) = setup();
     for (filter, order) in [
         ("id(n) > $after", "id(n)"),
         ("$after < id(n) AND n.entity_id ENDS WITH '4'", "i"),
         ("id(n) >= $after + 1", "i"),
     ] {
-        let all = restricted(
+        let all = ask(
             &database,
             &format!(
                 "MATCH (n:Doc) WHERE {filter} RETURN id(n) AS i, n.entity_id AS e ORDER BY {order}"
@@ -261,16 +277,16 @@ fn pages_by_node_id_match_a_full_sort_with_acl_filters_and_deletes() {
         );
         let plan = format!(
             "{:?}",
-            restricted(
+            ask(
                 &database,
                 &format!("EXPLAIN {query}"),
                 &BTreeMap::from([("after".into(), Value::Int(-1))])
             )
         );
-        assert!(plan.contains("IdRange"), "{plan}");
+        assert_eq!(plan.contains("IdRange"), range, "{plan}");
         let (mut after, mut seen) = (-1, vec![]);
         loop {
-            let rows = restricted(
+            let rows = ask(
                 &database,
                 &query,
                 &BTreeMap::from([("after".into(), Value::Int(after))]),
@@ -284,31 +300,35 @@ fn pages_by_node_id_match_a_full_sort_with_acl_filters_and_deletes() {
     }
     // The last row of a page, the next one and an earlier one are deleted before the next page.
     let page = |after: i64| {
-        restricted(
+        ask(
             &database,
-            "MATCH (n:Doc) WHERE id(n) > $after RETURN id(n) AS i ORDER BY i LIMIT 70",
+            "MATCH (n:Doc) WHERE id(n) > $after RETURN id(n) AS i, n.entity_id AS e ORDER BY i LIMIT 70",
             &BTreeMap::from([("after".into(), Value::Int(after))]),
         )
-        .iter()
-        .map(|row| int(&row[0]))
+        .into_iter()
+        .map(|mut row| (int(&row[0]), row.remove(1)))
         .collect::<Vec<_>>()
     };
+    let entity = |row: &(i64, Out)| match &row.1 {
+        Out::Value(id) => id.clone(),
+        other => panic!("unexpected entity id: {other:?}"),
+    };
     let first = page(-1);
-    let second = page(first[69]);
+    let second = page(first[69].0);
     execute(
         &database,
-        "UNWIND $ids AS i MATCH (n) WHERE id(n) = i DETACH DELETE n",
+        "UNWIND $ids AS e MATCH (n:Doc {entity_id: e}) DETACH DELETE n",
         &BTreeMap::from([(
             "ids".into(),
-            Value::List([first[3], first[69], second[0]].map(Value::Int).to_vec()),
+            Value::List([&first[3], &first[69], &second[0]].map(entity).to_vec()),
         )]),
     )
     .unwrap();
-    assert_eq!(page(first[69])[..69], second[1..]);
+    assert_eq!(page(first[69].0)[..69], second[1..]);
     // Past the label, and bounds that are not numbers: what the filter says.
     assert!(page(i64::MAX).is_empty());
     for bound in [Value::Null, Value::Str("a".into())] {
-        assert!(restricted(
+        assert!(ask(
             &database,
             "MATCH (n:Doc) WHERE id(n) > $after RETURN id(n) AS i ORDER BY i LIMIT 5",
             &BTreeMap::from([("after".into(), bound)]),

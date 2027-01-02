@@ -8,8 +8,9 @@ import stat
 from urllib.parse import urlsplit
 
 from .connection import connect
-from .context import ContextClient, ContextLimitError
+from .context import ContextClient, ContextLimitError, _check_json_size
 from .client import MemoryPressureError
+from .metrics import MetricError, Metrics
 
 
 def _error(code, retryable=False):
@@ -21,6 +22,11 @@ def _read(operation, *args, **kwargs):
         return {"ok": True, "context": operation(*args, **kwargs)}
     except ContextLimitError:
         return _error("context_limit")
+    except MetricError as error:
+        # Written here from the catalog's names and the caller's words, never from data.
+        result = _error("invalid_request")
+        result["error"]["message"] = str(error)[:1000]
+        return result
     except (ValueError, TypeError):
         return _error("invalid_request")
     except MemoryPressureError:
@@ -39,7 +45,32 @@ def _read(operation, *args, **kwargs):
         return _error("read_failed")
 
 
-def create_server(graph):
+# The caller wrote the query, and needs to know what is wrong with it.
+_QUERY_ERRORS = {"SyntaxError", "SemanticError", "NotSupported", "ParameterMissing",
+                 "ArgumentError", "TypeError", "ProcedureNotFound", "IndexNotFound"}
+
+
+def _query(operation, *args, **kwargs):
+    """As `_read`, with the server's words when the query itself is wrong."""
+    seen = []
+
+    def watched():
+        try:
+            return operation(*args, **kwargs)
+        except Exception as error:
+            seen.append(error)
+            raise
+
+    result = _read(watched)
+    code = getattr(seen[0], "code", None) if seen else None
+    if isinstance(code, str) and code.startswith("Neo.ClientError.") \
+            and code.rsplit(".", 1)[-1] in _QUERY_ERRORS:
+        result = _error("invalid_query")
+        result["error"]["message"] = str(getattr(seen[0], "message", ""))[:1000]
+    return result
+
+
+def create_server(graph, cypher=False, metrics=None):
     """Build tools; the caller owns the connected graph and its credentials."""
     try:
         from mcp.server import MCPServer
@@ -55,6 +86,26 @@ def create_server(graph):
     annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                   idempotent_hint=True, open_world_hint=True)
     context = ContextClient(graph)
+
+    @server.tool(annotations=annotations)
+    def brainwire_schema(label: str | None = None, max_bytes: int = 65536) -> dict:
+        """Start here: the labels, properties, descriptions, synonyms, relationships and search
+        indexes you can read. Pass a label for that type alone and the properties found in its records."""
+        return _read(context.schema, label=label, max_bytes=max_bytes)
+
+    @server.tool(annotations=annotations)
+    def brainwire_search(index: str, text: str, limit: int = 20, max_bytes: int = 65536) -> dict:
+        """Find records by words, best match first, in a full-text index named by brainwire_schema."""
+        return _query(context.search, index, text, limit=limit, max_bytes=max_bytes)
+
+    if cypher:
+        @server.tool(annotations=annotations)
+        def brainwire_cypher(query: str, parameters: dict | None = None, limit: int = 20,
+                             max_bytes: int = 65536) -> dict:
+            """Run one read-only Cypher query over the types in brainwire_schema. Each node has one
+            label and the key entity_id. Return properties, not whole paths, and pass values as
+            $parameters. An invalid_query error says what to correct."""
+            return _query(context.query, query, parameters, limit=limit, max_bytes=max_bytes)
 
     @server.tool(annotations=annotations)
     def brainwire_nodes(label: str, entity_ids: list[str], properties: list[str] = (),
@@ -86,6 +137,31 @@ def create_server(graph):
         """Read visible records with citations from explicit source fields: id/title/url/hash/recorded_at."""
         return _read(context.evidence, label, entity_ids, source_fields=source_fields,
                      properties=properties, limit=limit, max_bytes=max_bytes)
+
+    if metrics:
+        layer = metrics
+
+        def bounded(value, max_bytes=1 << 20):
+            _check_json_size(value, max_bytes, "metrics exceed max_bytes")
+            return value
+
+        @server.tool(annotations=annotations)
+        def brainwire_metrics() -> dict:
+            """List the named metrics: what each means and the dimensions that split or filter it.
+            Prefer them to counting records yourself."""
+            return _read(lambda: bounded({"metrics": metrics.describe()}))
+
+        @server.tool(annotations=annotations)
+        def brainwire_metric_query(metrics: list[str], group_by: list[str] = (), filters: list[dict] = (),
+                                   time_range: dict | None = None, order_by: str | None = None,
+                                   limit: int = 50, max_bytes: int = 65536) -> dict:
+            """Answer with metrics from brainwire_metrics. group_by takes dimensions; a time one needs a
+            grain, as in "time:month" (day, week, month, quarter, year). filters: {dimension, op, value},
+            op one of = != < <= > >= in is_null. time_range: {from, to}, to is not included. order_by:
+            "-revenue" for largest first. Use total, not the sum of the groups."""
+            return _read(lambda: bounded(layer.query(
+                graph, metrics, group_by=group_by, filters=filters, time_range=time_range,
+                order_by=order_by, limit=limit), max_bytes))
 
     return server
 
@@ -150,6 +226,9 @@ def main(argv=None):
     parser.add_argument("--uri", default="bolt://127.0.0.1:7687")
     parser.add_argument("--database", required=True)
     parser.add_argument("--auth-file", default=os.environ.get("BRAINWIRE_BOLT_AUTH_FILE"))
+    parser.add_argument("--allow-cypher", action="store_true",
+                        help="add a tool that runs read-only Cypher written by the agent")
+    parser.add_argument("--metrics", help="JSON file of named metrics; adds the tools that list and query them")
     parser.add_argument("--tls-ca", help="PEM CA file for a verified bolt:// connection")
     args = parser.parse_args(argv)
     try:
@@ -161,12 +240,15 @@ def main(argv=None):
             raise ValueError("set --auth-file or BRAINWIRE_BOLT_AUTH_FILE")
         uri, options = _transport(args.uri, args.tls_ca)
         auth = _auth(args.auth_file)
+        metrics = Metrics.read(args.metrics) if args.metrics else None
         with connect(uri, args.database, auth=auth, connection_timeout=5,
                      connection_acquisition_timeout=5, max_connection_pool_size=4,
                      max_transaction_retry_time=0, **options) as graph:
-            create_server(graph).run(transport="stdio")
+            create_server(graph, args.allow_cypher, metrics).run(transport="stdio")
     except KeyboardInterrupt:
         return 0
+    except MetricError as error:
+        parser.exit(1, f"{error}\n")
     except Exception:
         parser.exit(1, "Brainwire MCP could not start or the session failed; check operator configuration.\n")
     return 0

@@ -60,6 +60,7 @@ impl QueryEngine for Adapter<'_> {
             .collect();
         Ok(QueryResult {
             memory: None,
+            summary: vec![],
             fields: output.fields,
             rows,
         })

@@ -80,6 +80,18 @@ pub(crate) fn check(store: &Path) -> Result<(), StoreError> {
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|x| x == "log"))
         .collect();
+    // Every open leaves a log behind, even an empty one. Only a creation cut short has none: it
+    // still has the first MANIFEST, which the end of the first open replaces.
+    let created = || std::fs::read(store.join("CURRENT")).is_ok_and(|x| x != b"MANIFEST-000001\n");
+    if logs.is_empty() && created() {
+        return Err(StoreError::Corrupt(format!(
+            "no write-ahead log (*.log) in {}: something deleted it, and the latest commits may \
+             have been only there. Nothing was changed. Restore a checkpoint, or create the empty \
+             file {} to start without them",
+            store.display(),
+            store.join("000000.log").display()
+        )));
+    }
     for path in logs {
         let mut log = std::fs::File::open(&path).map_err(error)?;
         if let Some(at) = damage_before_commits(&mut log).map_err(error)? {
@@ -155,6 +167,35 @@ mod tests {
             let left = commits(&Database::open(dir.path(), &res).unwrap());
             assert!((8..=10).contains(&left), "{left}");
         }
+    }
+
+    #[test]
+    fn a_store_without_any_log_is_refused_with_the_way_out() {
+        let res = Resources::new(StoreConfig::for_tests());
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = store(dir.path(), &res);
+        std::fs::remove_file(log).unwrap();
+        let Err(error) = Database::open(dir.path(), &res) else {
+            panic!("the commits of the deleted log are gone")
+        };
+        let error = error.to_string();
+        let way_out = error.split("empty file ").nth(1).expect(&error);
+        std::fs::write(way_out.split(" to start").next().unwrap(), "").unwrap();
+        assert_eq!(commits(&Database::open(dir.path(), &res).unwrap()), 0);
+        // A creation cut short after CURRENT and before its log opens.
+        let new = tempfile::tempdir().unwrap();
+        drop(Database::open(new.path(), &res).unwrap());
+        for file in std::fs::read_dir(new.path()).unwrap() {
+            let file = file.unwrap().path();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            if name.starts_with("MANIFEST") {
+                std::fs::rename(&file, new.path().join("MANIFEST-000001")).unwrap();
+            } else if name.ends_with(".log") {
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+        std::fs::write(new.path().join("CURRENT"), "MANIFEST-000001\n").unwrap();
+        assert_eq!(commits(&Database::open(new.path(), &res).unwrap()), 0);
     }
 
     /// Without the log in the middle, the later ones hold relationships and index entries of

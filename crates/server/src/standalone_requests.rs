@@ -79,22 +79,9 @@ pub(super) fn ledger_error(failure: LedgerError) -> EngineError {
 /// Only an isolated procedure call is accepted. Never classify request text by
 /// substring: comments, literals and other branches must not select this path.
 pub(super) fn status_query(
-    query: &str,
+    parsed: &brainwire_cypher::ast::Query,
     params: &BTreeMap<String, Value>,
-    memory_limit: usize,
 ) -> Result<Option<String>, EngineError> {
-    if query.len() > memory_limit {
-        return Err(super::execution_error(
-            brainwire_cypher::ExecError::MemoryLimit {
-                limit: memory_limit,
-                attempted: query.len(),
-            },
-        ));
-    }
-    let parsed = match brainwire_cypher::parse(query) {
-        Ok(query) => query,
-        Err(_) => return Ok(None),
-    };
     let has_status = parsed
         .clauses
         .iter()
@@ -174,6 +161,7 @@ pub(super) fn status(
         .ok_or_else(|| ledger_error(LedgerError::Disabled))?;
     Ok(QueryResult {
         memory: None,
+        summary: vec![],
         fields: ["status", "requestId", "incarnation", "sequence"]
             .into_iter()
             .map(str::to_owned)
@@ -199,15 +187,21 @@ pub(super) fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn status_query(
+        query: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Option<String>, EngineError> {
+        super::status_query(&brainwire_cypher::parse(query).unwrap(), params)
+    }
     #[test]
     fn status_is_ast_only_and_rejects_composition_before_other_effects() {
         let params = BTreeMap::from([("seed".into(), Value::Str("event-1".into()))]);
         assert_eq!(
-            status_query("CALL db.requestStatus($seed)", &params, usize::MAX).unwrap(),
+            status_query("CALL db.requestStatus($seed)", &params).unwrap(),
             Some("event-1".into())
         );
         assert_eq!(
-            status_query("RETURN 'CALL db.requestStatus($seed)'", &params, usize::MAX).unwrap(),
+            status_query("RETURN 'CALL db.requestStatus($seed)'", &params).unwrap(),
             None
         );
         for query in [
@@ -216,7 +210,7 @@ mod tests {
             "RETURN 1 UNION CALL db.requestStatus($seed)",
             "CALL db.requestStatus($seed) YIELD status RETURN status",
         ] {
-            assert!(status_query(query, &params, usize::MAX).is_err(), "{query}");
+            assert!(status_query(query, &params).is_err(), "{query}");
         }
     }
     #[test]
@@ -228,18 +222,10 @@ mod tests {
             "é".to_owned(),
         ] {
             let params = BTreeMap::from([("seed".into(), Value::Str(seed))]);
-            let error = status_query("CALL db.requestStatus($seed)", &params, usize::MAX)
+            let error = status_query("CALL db.requestStatus($seed)", &params)
                 .expect_err("invalid seed must be rejected before it is cloned");
             assert_eq!(error.code, "Neo.ClientError.Request.Invalid");
         }
-    }
-
-    #[test]
-    fn status_parser_refuses_source_before_building_an_ast() {
-        let failure =
-            status_query(&"invalid source ".repeat(1000), &BTreeMap::new(), 1024).unwrap_err();
-        assert_eq!(failure.code, "Neo.TransientError.General.MemoryPressure");
-        assert!(failure.message.contains("reason=statement_limit"));
     }
 
     #[test]
@@ -302,7 +288,7 @@ mod integration_tests {
         })
     }
     fn engine(databases: &Arc<Databases>, access: AccessContext) -> DbEngine {
-        let mut engine = DbEngine::new_protected(Arc::clone(databases), "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(databases), "default".into());
         engine.set_access(access).unwrap();
         engine
     }
@@ -378,6 +364,14 @@ mod integration_tests {
         );
     }
 
+    /// Whether a transaction of one RUN is, which tells it when that is asked for.
+    fn refused(engine: &mut DbEngine, read_only: bool, request: Option<&str>) -> bool {
+        engine
+            .begin_autocommit_with_timeout(None, read_only, request, None, None)
+            .and_then(|()| engine.run(None, "RETURN 1", &PackValue::Map(vec![])))
+            .is_err()
+    }
+
     #[test]
     fn missing_auth_grant_visibility_and_non_explicit_identity_are_denied() {
         let (_root, _config, databases) = fixture();
@@ -398,9 +392,7 @@ mod integration_tests {
             _ => unreachable!(),
         };
         let mut e = engine(&databases, no_grant.clone());
-        assert!(e
-            .begin_autocommit_with_timeout(None, true, None, None, None)
-            .is_err());
+        assert!(refused(&mut e, true, None));
         e.abort().unwrap();
         for delegated in [false, true] {
             if let AccessContext::Authenticated(p) = &mut no_grant {
@@ -450,9 +442,7 @@ mod integration_tests {
             }
         }
         let mut e = engine(&databases, principal("writer", GraphAccess::Write));
-        assert!(e
-            .begin_autocommit_with_timeout(None, false, Some("seed"), None, None)
-            .is_err());
+        assert!(refused(&mut e, false, Some("seed")));
         e.abort().unwrap();
         assert!(e.begin_with_request_id(None, true, Some("seed")).is_err());
         e.abort().unwrap();
@@ -543,7 +533,7 @@ mod integration_tests {
     fn bolt_protocol_distinguishes_status_autocommit_from_explicit_begin() {
         let (_root, _config, databases) = fixture();
         let policy = brainwire_bolt::auth::AuthPolicy::from_json(br#"{"principals":[{"id":"writer","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"write"},"instance_admin":false}]}"#).unwrap();
-        let e = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
+        let e = DbEngine::new_protected(Arc::clone(&databases), "default".into());
         let mut s = Session::new(e, AuthMode::Required(Arc::new(policy)));
         let empty = PackValue::Map(vec![]);
         s.handle(Request::Hello {
@@ -600,7 +590,7 @@ mod integration_tests {
         .unwrap();
         let source = "RETURN '".to_owned() + &"x".repeat(100_000) + "'";
         let failure = e.run(None, &source, &PackValue::Map(vec![])).err().unwrap();
-        assert_eq!(failure.code, "Neo.TransientError.General.MemoryPressure");
+        assert_eq!(failure.code, brainwire_bolt::session::MEMORY_LIMIT);
         e.abort().unwrap();
         assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
         assert_eq!(
@@ -814,7 +804,7 @@ mod wire_tests {
             let address=listener.local_addr().unwrap();
             let policy=brainwire_bolt::auth::AuthPolicy::from_json(br#"{"principals":[{"id":"writer","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"write"},"instance_admin":false},{"id":"other","token_sha256":"a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e","graphs":{"default":"read"},"instance_admin":false}]}"#).unwrap();
             let (stop,stopped)=tokio::sync::oneshot::channel();
-            let server=tokio::spawn(brainwire_bolt::server::serve_until(listener,move || DbEngine::new_protected(Arc::clone(&owned),"default".into()).unwrap(),brainwire_bolt::server::ConnectionLimits::default(),AuthMode::Required(Arc::new(policy)),async move {let _=stopped.await;},Duration::from_secs(1)));
+            let server=tokio::spawn(brainwire_bolt::server::serve_until(listener,move || DbEngine::new_protected(Arc::clone(&owned),"default".into()),brainwire_bolt::server::ConnectionLimits::default(),AuthMode::Required(Arc::new(policy)),async move {let _=stopped.await;},Duration::from_secs(1)));
             let result=tokio::task::spawn_blocking(move || action(address)).await;
             let _=stop.send(());
             server.await.unwrap().unwrap();

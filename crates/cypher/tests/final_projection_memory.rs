@@ -220,3 +220,31 @@ fn repeated_slots_and_union_have_independent_expected_values() {
         ]
     );
 }
+
+/// A long range() in UNWIND is counted out, not kept as a list.
+#[test]
+fn unwinding_a_long_range_takes_no_memory() {
+    let (_dir, db) = setup();
+    let run = |query: &str| {
+        let limits = ExecutionLimits {
+            memory_bytes: 131_072,
+            timeout: None,
+        };
+        execute_with_limits(&db, query, &BTreeMap::new(), limits)
+    };
+    let last = |query: &str| match run(query).unwrap().rows.pop().unwrap().remove(0) {
+        Out::Value(Value::Int(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    let sum = "UNWIND range(1, 100000) AS i RETURN sum(i)";
+    assert_eq!(last(sum), 5_000_050_000);
+    let whole = "UNWIND range(-9223372036854775808, 9223372036854775807) AS i RETURN i LIMIT 3";
+    assert_eq!(last(whole), i64::MIN + 2);
+    let down = "UNWIND range(9223372036854775807, 0, -4611686018427387904) AS i RETURN i";
+    assert_eq!(last(down), 4_611_686_018_427_387_903);
+    assert!(run("UNWIND range(3, 1) AS i RETURN i")
+        .unwrap()
+        .rows
+        .is_empty());
+    assert!(run("RETURN size(range(1, 100000))").is_err());
+}

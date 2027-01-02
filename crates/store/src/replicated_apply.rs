@@ -6,16 +6,19 @@
 //! server's graph registry. Apply-only stores must not perform independent writes.
 //! Bounds constrain canonical entry bytes, not aggregate process memory.
 
+use brainwire_core::schema::GraphMapping;
 use sha2::{Digest, Sha256};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
-use crate::graph::CATALOG_KEY;
+use crate::graph::{GraphError, CATALOG_KEY};
 use crate::txn::{Cf, Txn, TxnError};
 
 const MAGIC: &[u8] = b"BWAP";
 const LEDGER_PREFIX: &[u8] = b"replicated-apply/";
 const LEDGER_KEY: &[u8] = b"replicated-apply/v1";
 const VERSION: u8 = 1;
+/// Version 1 with rows that hold a date, a time or a duration.
+const TEMPORAL_VERSION: u8 = 2;
 const FAMILIES: [Cf; 11] = [
     Cf::Meta,
     Cf::Node,
@@ -86,6 +89,11 @@ pub enum ApplyError {
     Older { applied: u64, received: u64 },
     #[error("divergent duplicate at index {0}")]
     Divergent(u64),
+    /// Of an ontology, by its content: every replica says the same.
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    NotRecorded(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -120,7 +128,7 @@ type PreparedMutations<'a> = Vec<(&'a Mutation, Cf)>;
 
 impl Batch {
     fn prepare(&self, limits: ApplyLimits) -> Result<(PreparedMutations<'_>, usize), ApplyError> {
-        if self.version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&self.version) {
             return Err(ApplyError::UnsupportedVersion(self.version));
         }
         if self.index == 0 || self.index == u64::MAX {
@@ -173,6 +181,11 @@ impl Batch {
                     "full-text indexes require standalone storage",
                 ));
             }
+            if crate::vector::is_vector_meta(cf, &mutation.key) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
+                ));
+            }
             let overhead =
                 1 + mutation.cf.len() + 4 + 1 + mutation.value.as_ref().map_or(0, |v| 4 + v.len());
             size = size
@@ -211,6 +224,11 @@ impl Batch {
             if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
                 return Err(ApplyError::Invalid(
                     "full-text indexes require standalone storage",
+                ));
+            }
+            if catalog.node_types.iter().any(|ty| !ty.vector.is_empty()) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
                 ));
             }
         }
@@ -287,7 +305,7 @@ impl Batch {
             return Err(ApplyError::Invalid("encoding magic"));
         }
         let version = take(&mut input, 1)?[0];
-        if version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&version) {
             return Err(ApplyError::UnsupportedVersion(version));
         }
         let index = u64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap());
@@ -361,6 +379,15 @@ fn ledger(bytes: &[u8]) -> Result<AppliedState, ApplyError> {
     })
 }
 
+fn put_ledger(transaction: &mut Txn<'_>, state: AppliedState) {
+    let mut marker = Vec::with_capacity(45);
+    marker.extend_from_slice(b"BWAL");
+    marker.push(VERSION);
+    marker.extend_from_slice(&state.index.to_be_bytes());
+    marker.extend_from_slice(&state.digest);
+    transaction.put(Cf::Meta, LEDGER_KEY.to_vec(), marker);
+}
+
 pub fn applied_state(database: &Database) -> Result<Option<AppliedState>, ApplyError> {
     database
         .begin()
@@ -394,6 +421,11 @@ pub fn apply(
     if database.has_relationship_index_format() {
         return Err(ApplyError::Invalid(
             "relationship indexes require standalone storage",
+        ));
+    }
+    if database.has_vector_index_format() {
+        return Err(ApplyError::Invalid(
+            "vector indexes require standalone storage",
         ));
     }
     let (entries, _) = batch.prepare(limits)?;
@@ -440,12 +472,7 @@ pub fn apply(
             None => transaction.delete(cf, mutation.key.clone()),
         }
     }
-    let mut marker = Vec::with_capacity(45);
-    marker.extend_from_slice(b"BWAL");
-    marker.push(VERSION);
-    marker.extend_from_slice(&state.index.to_be_bytes());
-    marker.extend_from_slice(&state.digest);
-    transaction.put(Cf::Meta, LEDGER_KEY.to_vec(), marker);
+    put_ledger(&mut transaction, state);
     let sequence = transaction.commit()?;
     database.clear_id_cache_after_apply();
     Ok(ApplyReceipt {
@@ -453,6 +480,59 @@ pub fn apply(
         already_applied: false,
         commit_sequence: Some(sequence),
     })
+}
+
+fn stage_ontology(
+    database: &Database,
+    transaction: &mut Txn<'_>,
+    mapping: &GraphMapping,
+) -> Result<(), ApplyError> {
+    database
+        .stage_ontology(transaction, mapping, false)
+        .map(|_| ())
+        .map_err(|error| match error {
+            GraphError::Store(StoreError::Catalog(why)) => ApplyError::Refused(why),
+            GraphError::Store(error) => error.into(),
+            GraphError::Txn(error) => error.into(),
+            GraphError::IndexBackfillTooLarge => ApplyError::Refused(format!(
+                "a new index of more than {} entries is built in the background, which a cluster \
+                 graph cannot do yet",
+                crate::graph::MAX_ATOMIC_BACKFILL_KEYS
+            )),
+            error => ApplyError::Refused(error.to_string()),
+        })
+}
+
+/// Whether [`apply_ontology`] would take `mapping` now. Nothing is written.
+pub fn check_ontology(database: &Database, mapping: &GraphMapping) -> Result<(), ApplyError> {
+    stage_ontology(database, &mut database.begin(), mapping)
+}
+
+/// Changes the ontology as [`Database::apply_replica_ontology`] does, as the next revision and in
+/// one commit with it. `digest` names the command: a repeated one is not applied again. `record`
+/// is told the bytes of the next catalog before anything is written.
+pub fn apply_ontology(
+    database: &Database,
+    mapping: &GraphMapping,
+    digest: [u8; 32],
+    record: impl FnOnce(&[u8]) -> Result<(), String>,
+) -> Result<AppliedState, ApplyError> {
+    let mut transaction = database.begin();
+    let current = applied_state_in(&mut transaction)?;
+    if let Some(applied) = current.filter(|state| state.digest == digest) {
+        return Ok(applied);
+    }
+    stage_ontology(database, &mut transaction, mapping)?;
+    let catalog = transaction.get(Cf::Meta, CATALOG_KEY)?.unwrap_or_default();
+    record(&catalog).map_err(ApplyError::NotRecorded)?;
+    let state = AppliedState {
+        index: current.map_or(1, |state| state.index + 1),
+        digest,
+    };
+    put_ledger(&mut transaction, state);
+    transaction.commit()?;
+    database.clear_id_cache_after_apply();
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -498,6 +578,40 @@ mod tests {
         assert!(applied_state(&db).unwrap().is_none());
     }
     #[test]
+    fn an_index_too_large_for_one_commit_is_refused_and_nothing_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open(root.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        let mapping = |indexed: &str| -> GraphMapping {
+            serde_json::from_str(&format!(
+                r#"{{"version":"1","nodes":[{{"label":"Page","properties":["title"],"indexed_fields":[{indexed}]}}]}}"#
+            ))
+            .unwrap()
+        };
+        let catalog = db.apply_replica_ontology(&mapping("")).unwrap();
+        let mut txn = db.begin();
+        for i in 0..=crate::graph::MAX_ATOMIC_BACKFILL_KEYS {
+            let title = std::collections::BTreeMap::from([(
+                "title".to_owned(),
+                brainwire_core::value::Value::Int(i as i64),
+            )]);
+            crate::graph::merge_node(&mut txn, &catalog, "Page", &i.to_string(), &title).unwrap();
+        }
+        txn.commit().unwrap();
+        let wider = mapping("\"title\"");
+        let recorded = |_: &[u8]| panic!("recorded a change that is refused");
+        for refused in [
+            check_ontology(&db, &wider),
+            apply_ontology(&db, &wider, [1; 32], recorded).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&refused, Err(ApplyError::Refused(why)) if why.contains("100000 entries")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(applied_state(&db).unwrap(), None);
+        assert_eq!(db.catalog().unwrap(), Some(catalog));
+    }
+    #[test]
     fn actual_failed_commit_does_not_persist_data_or_ledger() {
         let directory = tempfile::tempdir().unwrap();
         let resources = Resources::new(StoreConfig::for_tests());
@@ -506,7 +620,7 @@ mod tests {
             .iter()
             .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()));
         let raw = rocksdb::DB::open_cf_descriptors_read_only(
-            &rocksdb::Options::default(),
+            &Database::read_only_options(),
             directory.path(),
             families,
             false,

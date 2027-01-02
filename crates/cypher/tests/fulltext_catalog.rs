@@ -155,7 +155,7 @@ fn ddl_refusals_are_stable() {
         (
             "CREATE FULLTEXT INDEX x FOR (t:Ticket) ON EACH [t.title] \
              OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}}",
-            "unknown full-text analyzer english; available: standard-folding, standard-no-stop-words",
+            "unknown full-text analyzer english; available: standard-folding, standard-no-stop-words, standard-emoji",
         ),
         (
             "CREATE FULLTEXT INDEX by_body FOR (t:Ticket) ON EACH [t.title]",

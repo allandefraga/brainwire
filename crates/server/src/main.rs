@@ -1,11 +1,17 @@
 //! Brainwire configuration, synthetic observatory and embedded Cypher CLI.
 
+#[macro_use(eprintln)]
+extern crate brainwire_core;
+
+mod acl_verify;
 mod admin;
 mod auth_setup;
+mod availability;
 mod bulk_session;
 mod client_auth;
 mod cluster;
 mod config;
+mod credentials;
 mod cypher;
 mod databases;
 mod disk_reserve;
@@ -14,6 +20,7 @@ mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]
 mod materialize;
 mod memory_pressure;
+mod metrics;
 mod probe;
 mod process_memory;
 mod remote;
@@ -22,11 +29,14 @@ mod remote_indexes;
 mod remote_memory;
 mod serve;
 mod size;
+mod standby;
+mod status;
 mod temporal_pack;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use availability::Mode;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -54,23 +64,51 @@ enum Commands {
         /// Total deadline for connection and probe exchange in milliseconds.
         #[arg(long, default_value_t = 2000)]
         timeout_ms: u64,
+        /// Say, as a proxy does, that this connection is its own. Needed when the server takes
+        /// this machine for a proxy (`server.proxy_protocol_from`).
+        #[arg(long)]
+        proxy_protocol: bool,
     },
     /// Serve named durable databases over Bolt/Cypher.
     Serve {
-        /// Static three-voter cluster configuration; omitted keeps standalone serving.
-        #[arg(long)]
-        cluster_config: Option<PathBuf>,
+        #[command(flatten)]
+        files: ModeFiles,
         /// Config file; otherwise uses ./brainwire.toml. Environment overrides it.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Allow unauthenticated non-loopback serving on isolated development networks only.
         #[arg(long)]
         allow_unauthenticated_remote: bool,
+        /// Do not start when the data directory has no default graph, instead of creating an
+        /// empty one: for a server that already holds data.
+        #[arg(long, conflicts_with = "cluster_config")]
+        refuse_empty: bool,
+    },
+    /// What this server is, whether it is healthy, who leads, how far behind the others are, and
+    /// what to do when something is wrong. Fails unless all is well.
+    Status {
+        /// Config file of the server; otherwise uses ./brainwire.toml. Environment overrides it.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[command(flatten)]
+        files: ModeFiles,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look at an experimental standby, or make it the primary.
+    Standby {
+        #[command(subcommand)]
+        command: StandbyCommands,
     },
     /// Administer an authenticated private consensus endpoint.
     Cluster {
+        /// Its configuration as a file; otherwise the BRAINWIRE_AVAILABILITY_* and
+        /// BRAINWIRE_QUORUM_* variables, or the config file.
         #[arg(long)]
-        cluster_config: PathBuf,
+        cluster_config: Option<PathBuf>,
+        /// Config file of the server; otherwise uses ./brainwire.toml. Environment overrides it.
+        #[arg(long, global = true)]
+        config: Option<PathBuf>,
         #[command(subcommand)]
         command: ClusterCommands,
     },
@@ -167,11 +205,35 @@ enum Commands {
         #[command(subcommand)]
         command: HgraphCommands,
     },
+    /// Test what a restricted login reads (stop the server first).
+    Acl {
+        #[command(subcommand)]
+        command: AclCommands,
+    },
     /// Inspect or create the config file.
     Config {
         #[command(subcommand)]
         command: ConfigCommands,
     },
+}
+
+/// The older way to set `availability.mode`: a file of its own for each mode.
+#[derive(clap::Args)]
+struct ModeFiles {
+    /// Be one of three voters, configured by this file and not by variables.
+    #[arg(long)]
+    cluster_config: Option<PathBuf>,
+    /// Experimental: keep a copy of every graph on a second server, or be that server, configured
+    /// by this file and not by variables.
+    #[arg(long, conflicts_with = "cluster_config")]
+    standby_config: Option<PathBuf>,
+}
+
+impl ModeFiles {
+    fn chosen(&self) -> Option<(Mode, &Path)> {
+        let cluster = self.cluster_config.as_deref().map(|p| (Mode::Quorum, p));
+        cluster.or(self.standby_config.as_deref().map(|p| (Mode::Standby, p)))
+    }
 }
 
 #[derive(Subcommand)]
@@ -180,8 +242,38 @@ enum AuthCommands {
     Init {
         #[arg(long)]
         directory: PathBuf,
+        /// The graph to grant, or `prefix*` for every graph whose name begins so, also those
+        /// made later. With a prefix the health login reads the graph `default` alone.
         #[arg(long, default_value = "default")]
         graph: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StandbyCommands {
+    /// What the server on this data directory last said of the link and of each copy. Fails when
+    /// it is not running or not connected.
+    Status {
+        /// Config file of that server; otherwise uses ./brainwire.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make this standby the primary; its server must be stopped. Refuses while the old primary
+    /// answers, or when a copy cannot be served as it is.
+    Promote {
+        /// Config file of that server; otherwise uses ./brainwire.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Its standby configuration as a file, of either role; otherwise the
+        /// BRAINWIRE_AVAILABILITY_* and BRAINWIRE_STANDBY_* variables, or the config file.
+        #[arg(long)]
+        standby_config: Option<PathBuf>,
+        /// Promote in spite of the problems found. The old primary has to be off: what it wrote
+        /// after the last copied position is lost.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -198,14 +290,16 @@ enum ClusterCommands {
     Status,
     /// Provision one new voter once, before cluster initialization; never reuse lost IDs.
     Provision {
+        /// Data directory of a stopped standalone server: the voter starts with its graphs.
+        /// Give every voter the same one, then `init` with the schema file this names.
         #[arg(long)]
-        config: PathBuf,
+        from: Option<PathBuf>,
     },
+    /// Rebuild this voter, which lost its disk, from the leader. Its data directory is empty,
+    /// it does not run, and both other voters do.
+    Replace,
     /// Audit committed graphs offline after stopping every replica.
-    Audit {
-        #[arg(long)]
-        config: PathBuf,
-    },
+    Audit,
     /// Initialize the configured three voters, then commit initial graph schemas.
     Init {
         #[arg(long)]
@@ -215,6 +309,15 @@ enum ClusterCommands {
     },
     /// Commit one new named graph and its initial ontology.
     Create {
+        #[arg(long)]
+        graph: String,
+        #[arg(long)]
+        ontology: PathBuf,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Apply an ontology to a graph on all voters, as `db apply-ontology` does on a standalone server.
+    Ontology {
         #[arg(long)]
         graph: String,
         #[arg(long)]
@@ -240,6 +343,18 @@ enum VgraphCommands {
         /// SQL/PGQ `CREATE PROPERTY GRAPH` file; --mapping is then its companion.
         #[arg(long)]
         ddl: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Print a proposed mapping for a source, with the reason for each key and relationship.
+    /// Nothing is created: review it and give it to `vgraph create`.
+    Draft {
+        /// A DuckDB file, a DuckLake catalog (`ducklake:<catalog>`), or a JSON file that holds a
+        /// mapping's `source` object.
+        source: String,
+        /// The DuckLake's data directory, when the catalog does not record it.
+        #[arg(long)]
+        data_path: Option<String>,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -319,6 +434,32 @@ enum HgraphCommands {
     /// Remove the attachment; both graphs are untouched.
     Detach {
         name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AclCommands {
+    /// Ask queries as a login, and again on a copy of the graph without what that login may not
+    /// see: the answers have to be the same. A test, not a proof.
+    #[command(
+        long_about = "Ask queries as a login of server.auth_file, and again on a copy of the graph from which everything hidden from that login was deleted: the answers have to be the same. A test of the queries asked, not a proof for the others. The graph is only read; the copies are made in the data directory with hard links and removed at the end. Values are never printed.\n\nExit code: 0 every answer that can be compared is the same and at least one query depends on hidden data; 1 the test could not run; 3 an answer differs; 4 no query depends on hidden data, so nothing was tested."
+    )]
+    Verify {
+        name: String,
+        /// The login to test: the `id` of a principal in the policy file.
+        #[arg(long = "as", value_name = "LOGIN")]
+        login: String,
+        /// For a login with visibility_delegate: a JSON file with the visibility of one caller,
+        /// as the application sends it in brainwire_visibility.
+        #[arg(long, value_name = "FILE")]
+        visibility: Option<PathBuf>,
+        /// Cypher queries that only read, separated by `;`. Without it, some made from the schema.
+        #[arg(long, value_name = "FILE")]
+        queries: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -434,6 +575,9 @@ enum DbCommands {
     ApplyOntology {
         name: String,
         file: PathBuf,
+        /// Check the ontology and list what it would change, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -446,12 +590,58 @@ enum DbCommands {
 /// Address space only; a thread occupies what it touches.
 const THREAD_STACK_BYTES: &str = "67108864";
 
+/// Asks for every open file the system lets this process have. Each graph keeps about 17 open and
+/// a large one many more, and services often start with 1,024 allowed.
+fn raise_open_files() -> u64 {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.unwrap_or(1 << 20);
+    // macOS says "unlimited" and then refuses more than its own maximum.
+    for current in [wanted, 65_536, 10_240] {
+        let raised = Rlimit {
+            current: Some(current),
+            maximum: limit.maximum,
+        };
+        if limit.current.is_none_or(|now| now >= current)
+            || setrlimit(Resource::Nofile, raised).is_ok()
+        {
+            break;
+        }
+    }
+    getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
+}
+
+fn run_standby(command: StandbyCommands) -> Result<(), String> {
+    match command {
+        StandbyCommands::Status { config, json } => {
+            let loaded = config::load_here(config.as_deref(), None)?;
+            standby::print_status(&loaded.config.server.data_dir, json)
+        }
+        StandbyCommands::Promote {
+            config,
+            standby_config,
+            force,
+        } => {
+            let file = standby_config.as_deref().map(|path| (Mode::Standby, path));
+            let config = config::load_here(config.as_deref(), file)?.config;
+            standby::promote(&config, &standby::StandbyConfig::ready(&config)?, force)
+        }
+    }
+}
+
 fn main() {
     // Before the first thread starts: the standard library reads it once.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES);
     }
+    let open_files = raise_open_files();
     let cli = Cli::parse();
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect();
+    for warning in config::unknown_settings(names.iter().map(String::as_str)) {
+        eprintln!("warning: {warning}");
+    }
 
     let result = match cli.command {
         Commands::Auth {
@@ -461,20 +651,35 @@ fn main() {
             address,
             mode,
             timeout_ms,
-        } => probe::run(&address, mode, timeout_ms),
+            proxy_protocol,
+        } => probe::run(&address, mode, timeout_ms, proxy_protocol),
         Commands::Serve {
             config,
-            cluster_config,
+            files,
             allow_unauthenticated_remote,
-        } => serve::run(
-            config.as_deref(),
-            cluster_config.as_deref(),
-            allow_unauthenticated_remote,
-        ),
+            refuse_empty,
+        } => {
+            if open_files < 65_536 {
+                eprintln!("warning: this process may keep {open_files} files open, enough for about {} graphs; raise the limit (ulimit -n, LimitNOFILE, --ulimit nofile)", open_files / 20);
+            }
+            serve::run(
+                config.as_deref(),
+                files.chosen(),
+                allow_unauthenticated_remote,
+                refuse_empty,
+            )
+        }
+        Commands::Standby { command } => run_standby(command),
+        Commands::Status {
+            config,
+            files,
+            json,
+        } => status::run(config.as_deref(), files.chosen(), json),
         Commands::Cluster {
             cluster_config,
+            config,
             command,
-        } => run_cluster(&cluster_config, command),
+        } => run_cluster(cluster_config.as_deref(), config.as_deref(), command),
         Commands::Cypher {
             database,
             query,
@@ -619,6 +824,11 @@ fn main() {
                 ddl,
                 config,
             } => admin::vgraph_create(&name, &mapping, ddl.as_deref(), config.as_deref()),
+            VgraphCommands::Draft {
+                source,
+                data_path,
+                config,
+            } => admin::vgraph_draft(&source, data_path, config.as_deref()),
             VgraphCommands::List { json, config } => admin::vgraph_list(json, config.as_deref()),
             VgraphCommands::Show { name, config } => admin::vgraph_show(&name, config.as_deref()),
             VgraphCommands::Status { name, json, config } => {
@@ -681,9 +891,34 @@ fn main() {
                 ontology,
                 config,
             } => admin::create(&name, ontology.as_deref(), config.as_deref()),
-            DbCommands::ApplyOntology { name, file, config } => {
-                admin::apply_ontology(&name, &file, config.as_deref())
-            }
+            DbCommands::ApplyOntology {
+                name,
+                file,
+                dry_run,
+                config,
+            } => admin::apply_ontology(&name, &file, dry_run, config.as_deref()),
+        },
+        Commands::Acl {
+            command:
+                AclCommands::Verify {
+                    name,
+                    login,
+                    visibility,
+                    queries,
+                    json,
+                    config,
+                },
+        } => match acl_verify::run(
+            &name,
+            &login,
+            visibility.as_deref(),
+            queries.as_deref(),
+            json,
+            config.as_deref(),
+        ) {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(message) => Err(message),
         },
         Commands::Config { command } => match command {
             ConfigCommands::Init { path, force } => run_config_init(&path, force),
@@ -731,33 +966,26 @@ fn run_config_show(explicit_path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
+fn run_cluster(
+    file: Option<&Path>,
+    server_config: Option<&Path>,
+    command: ClusterCommands,
+) -> Result<(), String> {
     use brainwire_replication::{
         network::{RpcRequest, RpcResponse},
         Command,
     };
-    let config = cluster::ClusterConfig::load(path)?;
-    if let ClusterCommands::Provision {
-        config: server_config,
-    } = &command
-    {
-        return cluster::provision(&config, server_config);
-    }
-    if let ClusterCommands::Audit {
-        config: server_config,
-    } = &command
-    {
-        return cluster::audit(&config, server_config);
-    }
-    if let ClusterCommands::Probe { kind } = &command {
-        return cluster::probe(&config, kind);
-    }
-    if matches!(command, ClusterCommands::Inspect) {
-        return cluster::inspect(&config);
-    }
+    let file = file.map(|path| (Mode::Quorum, path));
+    let server = config::load_here(server_config, file)?.config;
+    let config = cluster::ClusterConfig::of(&server)?;
     let response = match command {
-        ClusterCommands::Inspect | ClusterCommands::Probe { .. } => unreachable!(),
-        ClusterCommands::Audit { .. } | ClusterCommands::Provision { .. } => unreachable!(),
+        ClusterCommands::Provision { from } => {
+            return cluster::provision(&config, &server, from.as_deref())
+        }
+        ClusterCommands::Replace => return cluster::replace(&config, &server),
+        ClusterCommands::Audit => return cluster::audit(&config, &server),
+        ClusterCommands::Probe { kind } => return cluster::probe(&config, &kind),
+        ClusterCommands::Inspect => return cluster::inspect(&config),
         ClusterCommands::Status => cluster::control(&config, RpcRequest::Status)?,
         ClusterCommands::Request { id } => {
             cluster::control(&config, RpcRequest::Lookup { request_id: id })?
@@ -815,6 +1043,18 @@ fn run_cluster(path: &Path, command: ClusterCommands) -> Result<(), String> {
                 },
             )?
         }
+        ClusterCommands::Ontology {
+            graph,
+            ontology,
+            request_id,
+        } => cluster::propose_control(
+            &config,
+            Command::ChangeOntology {
+                request_id: request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                graph,
+                schema: cluster::bounded_read(&ontology, 1 << 20)?,
+            },
+        )?,
     };
     if matches!(
         response,

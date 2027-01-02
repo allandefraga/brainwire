@@ -4,11 +4,11 @@ use brainwire_replication::{
 use openraft::storage::{RaftLogStorage, RaftLogStorageExt, RaftStateMachine};
 use openraft::testing::{StoreBuilder, Suite};
 use openraft::{
-    Entry, EntryPayload, LogId, Membership, RaftLogReader, RaftSnapshotBuilder, StorageError,
-    StoredMembership, Vote,
+    Entry, EntryPayload, LogId, Membership, RaftLogReader, StorageError, StoredMembership, Vote,
 };
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -35,6 +35,16 @@ impl Application for App {
             return Err("injected failure after graph durable effect".into());
         }
         Ok(reply)
+    }
+    fn checkpoint(&self, to: &Path) -> Result<(), String> {
+        std::fs::create_dir(to).unwrap();
+        let ledger = serde_json::to_vec(&*self.ledger.lock().unwrap()).unwrap();
+        std::fs::write(to.join("ledger"), ledger).map_err(|e| e.to_string())
+    }
+    fn install(&self, from: &Path) -> Result<(), String> {
+        let ledger = std::fs::read(from.join("ledger")).map_err(|e| e.to_string())?;
+        *self.ledger.lock().unwrap() = serde_json::from_slice(&ledger).unwrap();
+        Ok(())
     }
 }
 fn entry(index: u64, command: Command) -> Entry<TypeConfig> {
@@ -452,28 +462,21 @@ async fn crash_window_replay_uses_application_ledger_and_fatal_runtime_stops() {
     assert!(store.lookup("replay").unwrap().is_some());
 }
 #[tokio::test]
-async fn cap_holes_and_unsupported_snapshots_fail_without_mutation() {
+async fn holes_fail_without_mutation() {
     let dir = TempDir::new().unwrap();
     let e = entry(0, command("one"));
     let size = serde_json::to_vec(&e).unwrap().len() as u64;
     let store = Storage::open(dir.path(), size, Arc::new(App::default())).unwrap();
     let mut logs = store.log_store();
-    let mut sm = store.state_machine();
     logs.blocking_append([e.clone()]).await.unwrap();
-    assert!(logs
-        .blocking_append([entry(1, command("two"))])
-        .await
-        .is_err());
     assert_eq!(store.log_bytes().unwrap(), size);
     assert!(logs
         .blocking_append([entry(2, command("hole"))])
         .await
         .is_err());
     assert_eq!(logs.try_get_log_entries(..).await.unwrap(), vec![e.clone()]);
-    assert!(logs.purge(e.log_id).await.is_err());
-    assert!(sm.build_snapshot().await.is_err());
-    assert!(sm.begin_receiving_snapshot().await.is_err());
-    assert!(sm.get_current_snapshot().await.unwrap().is_none());
+    let snapshot = store.state_machine().get_current_snapshot().await;
+    assert!(snapshot.unwrap().is_none());
     logs.truncate(e.log_id).await.unwrap();
     assert_eq!(store.log_bytes().unwrap(), 0);
     assert!(logs.try_get_log_entries(..).await.unwrap().is_empty());
@@ -489,7 +492,7 @@ impl StoreBuilder<TypeConfig, LogStore, StateMachine, TempDir> for Builder {
 type Official = Suite<TypeConfig, LogStore, StateMachine, Builder, TempDir>;
 #[tokio::test]
 async fn official_supported_storage_conformance_cases() {
-    // The full suite requires purging and snapshots, deliberately unsupported here.
+    // The others use logs with holes, or snapshots that carry their data in memory.
     let (_g, l, s) = Builder.build().await.unwrap();
     Official::save_vote(l, s).await.unwrap();
     let (_g, l, s) = Builder.build().await.unwrap();
@@ -500,6 +503,10 @@ async fn official_supported_storage_conformance_cases() {
     Official::apply_single(l, s).await.unwrap();
     let (_g, l, s) = Builder.build().await.unwrap();
     Official::apply_multiple(l, s).await.unwrap();
+    let (_g, l, s) = Builder.build().await.unwrap();
+    Official::get_initial_state_without_init(l, s)
+        .await
+        .unwrap();
 }
 #[test]
 fn command_validation_and_digest_include_graph_variant_and_request_identity() {
@@ -690,7 +697,7 @@ async fn registry_initialization_proof_is_durable_only_for_new_successful_regist
 }
 
 #[tokio::test]
-async fn retained_log_capacity_is_atomic_at_boundary_and_can_increase_on_reopen() {
+async fn a_log_above_its_cap_is_accepted_and_opens_again() {
     let dir = TempDir::new().unwrap();
     let app = Arc::new(App::default());
     let first = entry(0, command("capacity-first"));
@@ -706,15 +713,6 @@ async fn retained_log_capacity_is_atomic_at_boundary_and_can_increase_on_reopen(
     logs.save_committed(Some(first.log_id)).await.unwrap();
     store.state_machine().apply([first.clone()]).await.unwrap();
 
-    // The second entry fits, but the entire append must fail when the third exceeds capacity.
-    assert!(logs
-        .blocking_append([second.clone(), third.clone()])
-        .await
-        .is_err());
-    assert_eq!(
-        logs.try_get_log_entries(..).await.unwrap(),
-        vec![first.clone()]
-    );
     assert_eq!(store.log_bytes().unwrap(), first_bytes);
     assert_eq!(store.committed().unwrap(), Some(first.log_id));
     assert_eq!(store.last_applied().unwrap(), Some(first.log_id));
@@ -746,17 +744,17 @@ async fn retained_log_capacity_is_atomic_at_boundary_and_can_increase_on_reopen(
         vec![first.clone(), second.clone()]
     );
     drop(store);
-    assert!(Storage::open(dir.path(), cap - 1, app.clone()).is_err());
 
-    let higher_cap = cap + bytes(&third);
-    let store = Storage::open(dir.path(), higher_cap, app).unwrap();
-    assert_eq!(store.max_log_bytes(), higher_cap);
+    // A voter that refused an entry of the leader would stop: the leader keeps the cap instead,
+    // before it proposes, and the log is made shorter.
+    let store = Storage::open(dir.path(), cap - 1, app).unwrap();
+    assert_eq!(store.max_log_bytes(), cap - 1);
     store
         .log_store()
         .blocking_append([third.clone()])
         .await
         .unwrap();
-    assert_eq!(store.log_bytes().unwrap(), higher_cap);
+    assert_eq!(store.log_bytes().unwrap(), cap + bytes(&third));
     assert_eq!(
         store.log_store().try_get_log_entries(..).await.unwrap(),
         vec![first, second.clone(), third]
@@ -1351,5 +1349,175 @@ fn recovery_accepts_every_current_cached_reply_encoding_without_a_registry_marke
         drop(store);
         let db = rocksdb::DB::open_default(dir.path()).unwrap();
         assert_eq!(db.get(&key).unwrap().unwrap(), encoded);
+    }
+}
+
+/// Appends, commits and applies one write per name, from log entry `from` on; `members` is the
+/// membership, which every log begins with.
+async fn write_all(store: &Storage, from: u64, names: &[&str]) {
+    let entries: Vec<_> = (from..)
+        .zip(names)
+        .map(|(i, name)| match *name {
+            "members" => Entry {
+                log_id: at(i),
+                payload: EntryPayload::Membership(Membership::new(
+                    vec![std::collections::BTreeSet::from([1, 2, 3])],
+                    None,
+                )),
+            },
+            name => entry(i, command(name)),
+        })
+        .collect();
+    let mut logs = store.log_store();
+    logs.blocking_append(entries.clone()).await.unwrap();
+    let last = entries.last().unwrap().log_id;
+    logs.save_committed(Some(last)).await.unwrap();
+    store.state_machine().apply(entries).await.unwrap();
+}
+fn at(index: u64) -> LogId<u64> {
+    entry(index, command("x")).log_id
+}
+
+#[tokio::test]
+async fn removed_entries_stay_removed_and_their_outcomes_known() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("raft");
+    let app = Arc::new(App::default());
+    let store = Storage::open(&path, 1 << 20, app.clone()).unwrap();
+    write_all(&store, 0, &["members", "b", "c", "d"]).await;
+    let each = serde_json::to_vec(&entry(1, command("b"))).unwrap().len() as u64;
+    assert_eq!(store.removable(2 * each, u64::MAX).unwrap(), Some(1));
+    assert_eq!(store.removable(0, 2).unwrap(), Some(2));
+    assert_eq!(store.removable(0, u64::MAX).unwrap(), Some(3));
+    assert_eq!(
+        store
+            .removable(store.log_bytes().unwrap(), u64::MAX)
+            .unwrap(),
+        None
+    );
+    let mut logs = store.log_store();
+    logs.purge(at(2)).await.unwrap();
+    logs.purge(at(1)).await.unwrap();
+    assert_eq!(store.log_bytes().unwrap(), each);
+    drop((logs, store));
+
+    let store = Storage::open(&path, 1 << 20, app.clone()).unwrap();
+    let mut logs = store.log_store();
+    let state = logs.get_log_state().await.unwrap();
+    assert_eq!(state.last_purged_log_id, Some(at(2)));
+    assert_eq!(state.last_log_id, Some(at(3)));
+    assert!(logs
+        .blocking_append([entry(2, command("c"))])
+        .await
+        .is_err());
+    logs.purge(at(3)).await.unwrap();
+    drop((logs, store));
+
+    // Nothing of the log is left: its end is where it was cut.
+    let store = Storage::open(&path, 1 << 20, app.clone()).unwrap();
+    assert_eq!(store.log_bytes().unwrap(), 0);
+    let state = store.log_store().get_log_state().await.unwrap();
+    assert_eq!(state.last_log_id, Some(at(3)));
+    write_all(&store, 4, &["b", "e"]).await;
+    for name in ["b", "c", "d", "e"] {
+        assert!(store.lookup(name).unwrap().is_some());
+    }
+    assert_eq!(app.calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn an_outcome_is_forgotten_one_window_of_entries_later() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("raft");
+    let app = Arc::new(App::default());
+    let store = Storage::open_with_window(&path, 1 << 20, app.clone(), 3).unwrap();
+    write_all(&store, 0, &["a", "b", "c"]).await;
+    // The retry is entry 3, which also ends the window of entry 0.
+    write_all(&store, 3, &["a"]).await;
+    assert_eq!(app.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(store.lookup("a").unwrap(), None);
+    assert!(store.lookup("b").unwrap().is_some());
+    drop(store);
+
+    // A store of an earlier release does not say where a request was decided.
+    let db = rocksdb::DB::open_default(&path).unwrap();
+    for name in ["b", "c"] {
+        let key = [b"D", name.as_bytes()].concat();
+        let mut cached: serde_json::Value =
+            serde_json::from_slice(&db.get(&key).unwrap().unwrap()).unwrap();
+        cached.as_object_mut().unwrap().remove("index").unwrap();
+        db.put(&key, serde_json::to_vec(&cached).unwrap()).unwrap();
+    }
+    for index in [1_u64, 2] {
+        db.delete([b"I".as_slice(), &index.to_be_bytes()].concat())
+            .unwrap();
+    }
+    drop(db);
+    let store = Storage::open_with_window(&path, 1 << 20, app, 3).unwrap();
+    assert!(store.lookup("b").unwrap().is_some());
+    write_all(&store, 4, &["d"]).await;
+    assert_eq!(store.lookup("b").unwrap(), None);
+    assert!(store.lookup("c").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_snapshot_replaces_the_state_and_survives_a_stop_at_any_point() {
+    use brainwire_replication::snapshot::OUTGOING;
+    use brainwire_replication::storage::{INCOMING, INSTALLING};
+    let leader_dir = TempDir::new().unwrap();
+    let leader = Storage::open(
+        leader_dir.path().join("raft"),
+        1 << 20,
+        Arc::new(App::default()),
+    )
+    .unwrap();
+    write_all(&leader, 0, &["members", "b", "c", "d", "e"]).await;
+    leader.log_store().purge(at(3)).await.unwrap();
+    for stopped in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("raft");
+        let app = Arc::new(App::default());
+        let store = Storage::open(&path, 1 << 20, app.clone()).unwrap();
+        write_all(&store, 0, &["members"]).await;
+        // An earlier installation whose removal stopped half-way.
+        let half_removed = dir.path().join(format!("{OUTGOING}installed"));
+        std::fs::create_dir_all(half_removed.join("consensus")).unwrap();
+        let vote = Vote::new(7, 2);
+        store.log_store().save_vote(&vote).await.unwrap();
+        let store = if stopped {
+            // Between the moment it was taken over and the end of the installation; the graphs
+            // are moved by the server.
+            drop(store);
+            leader.checkpoint(&dir.path().join(INSTALLING)).unwrap();
+            app.install(&dir.path().join(INSTALLING).join("graphs"))
+                .unwrap();
+            Storage::open(&path, 1 << 20, app.clone()).unwrap()
+        } else {
+            leader.checkpoint(&dir.path().join(INCOMING)).unwrap();
+            let meta = store.incoming().unwrap();
+            assert_eq!(meta.last_log_id, Some(at(4)));
+            // Raft asks for both at once.
+            let (mut sm, mut logs) = (store.state_machine(), store.log_store());
+            let (installed, purged) = tokio::join!(
+                sm.install_snapshot(&meta, Box::default()),
+                logs.purge(at(4))
+            );
+            installed.unwrap();
+            purged.unwrap();
+            store
+        };
+        assert!(!dir.path().join(INSTALLING).exists());
+        assert!(!half_removed.exists());
+        assert_eq!(store.last_applied().unwrap(), Some(at(4)));
+        assert_eq!(store.committed().unwrap(), Some(at(4)));
+        assert_eq!(store.log_bytes().unwrap(), 0);
+        let mut logs = store.log_store();
+        assert_eq!(logs.read_vote().await.unwrap(), Some(vote));
+        assert_eq!(logs.get_log_state().await.unwrap().last_log_id, Some(at(4)));
+        assert_eq!(app.ledger.lock().unwrap().len(), 4);
+        write_all(&store, 5, &["b", "f"]).await;
+        assert_eq!(app.calls.load(Ordering::SeqCst), 1, "f only");
+        drop((store, logs));
+        assert!(Storage::open(&path, 1 << 20, app).is_ok());
     }
 }

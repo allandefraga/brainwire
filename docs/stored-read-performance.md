@@ -102,6 +102,31 @@ whose every source table the reader cannot read is skipped without a scan. A
 restricted reader still checks one ACL row per scanned node, but reads those
 rows in id order beside the node rows instead of one lookup each.
 
+## Hops in memory
+
+A quarter of `memory.cache` keeps [hot nodes and relationship lists](memory-defaults.md#hot-nodes-and-relationship-lists),
+so a hop does not search RocksDB blocks again, and a last hop that is only counted builds no
+rows. CPU per query, 200,000 nodes and 3 million relationships that fit a 1 GiB cache,
+`crates/cypher/examples/hops.rs`, Linux container with 2 CPUs, median of seven runs alternating
+0.45 and this version on a busy machine:
+
+| Query (`KNOWS`, from the given ids) | 0.45 | Now | Times less |
+| --- | --- | --- | --- |
+| 500 nodes by id, a property | 5.5 ms | 5.2 ms | 1.1 |
+| 1 hop from 300 nodes, `count(*)` | 12.0 ms | 2.9 ms | 4.1 |
+| 1 hop from 300 nodes, `sum(b.age)` | 37 ms | 6.1 ms | 6.1 |
+| 2 hops from 40 nodes, `count(*)` | 28 ms | 2.8 ms | 10 |
+| 2 hops from 40 nodes, `sum(b.age)` | 296 ms | 53 ms | 5.5 |
+| 2 hops from 40 nodes, one row each (38,516) | 182 ms | 89 ms | 2.0 |
+| 3 hops from 5 nodes, `count(*)` | 58 ms | 3.7 ms | 16 |
+| 3 hops from 5 nodes, `sum(b.age)` | 474 ms | 117 ms | 4.0 |
+| 3 hops from 5 nodes, `count(DISTINCT b)` | 119 ms | 65 ms | 1.8 |
+| `*1..3` from 5 nodes, `count(*)` | 76 ms | 6.1 ms | 12 |
+
+With a cache much smaller than the graph the gain goes away: with 64 MiB, three hops with a
+property cost 5 to 9% more than in 0.45, and three hops with a count 1.3 times less (two runs
+each).
+
 ## Large sorts, group-bys and DISTINCT
 
 When a grouping, a `DISTINCT` or an `ORDER BY`, with or without `LIMIT`, outgrows
@@ -135,7 +160,7 @@ caches what is hot. Use these settings as a starting point and test them with yo
 | --- | --- | --- |
 | `memory.cache` | 1–2 GiB (default caps at 2 GiB) | index and filter partitions plus hot data blocks; long scans bypass it |
 | `memory.memtables` | 128–256 MiB (default caps at 256 MiB) | charged inside the cache; larger only speeds bulk writes |
-| `memory.query` | 1/8 of the container | per-query allocation pool; large sorts, group-bys and DISTINCT spill to disk above it (`server.query_spill_mib`) |
+| `memory.query` | 1/4 of the container | per-query allocation pool; large sorts, group-bys and DISTINCT spill to disk above it (`server.query_spill_mib`) |
 | `memory.limit` | 90% of the container (detected) | above 80% the server sheds the cache and purges the allocator every second |
 | container memory | 4–8 GiB for the process, plus what you want as page cache | the page cache is what makes a disk-bound store fast |
 | disk | local NVMe, at least 2x the store for compaction headroom | the last level holds about 90% of the data |

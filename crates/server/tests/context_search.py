@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from neo4j import GraphDatabase
 from neo4j.exceptions import Neo4jError
 
-from brainwire import GraphClient, search_context
+from brainwire import ContextClient, GraphClient, search_context
 from examples.python.create_service_tokens import create
 
 
@@ -57,10 +57,15 @@ limit = "2GiB"
 ''')
         ontology = root / "ontology.json"
         ontology.write_text(json.dumps({"version": "1", "nodes": [
-            {"label": "Document", "properties": ["title", "source_url"]}], "edges": []}))
+            {"label": "Document", "properties": ["title", "source_url", "embedding"],
+             "fulltext_fields": ["title"]}], "edges": []}))
         env = {key: value for key, value in os.environ.items() if not key.startswith("BRAINWIRE_")}
         subprocess.run([str(binary), "db", "create", "workspace", "--ontology", str(ontology),
                         "--config", str(config)], env=env, check=True, capture_output=True)
+        subprocess.run([str(binary), "cypher", "--database", str(root / "data/workspace"), "--query",
+                        "CREATE VECTOR INDEX meaning FOR (n:Document) ON (n.embedding) OPTIONS "
+                        "{indexConfig: {`vector.dimensions`: 2, `vector.similarity_function`: 'cosine'}}"],
+                       env=env, check=True, capture_output=True)
 
         def connect(role):
             auth = credentials[role]
@@ -84,10 +89,14 @@ limit = "2GiB"
                     raise RuntimeError("temporary server did not start")
                 with connect("writer") as driver:
                     graph = GraphClient(driver, "workspace")
-                    for identity, allow in [("a", ["reader"]), ("b", ["health"]),
-                                            ("shared", ["reader", "health"])]:
+                    # Unlike the words, the vectors put "shared" before "a" and "b".
+                    for identity, allow, vector in [
+                            ("a", ["reader"], [0, 1]), ("b", ["health"], [0, 1]),
+                            ("shared", ["reader", "health"], [1, 0]),
+                            ("best", ["nobody"], [1, 0])]:
                         graph.upsert_node_with_acl("Document", identity,
-                            {"title": f"Release {identity}", "source_url": f"source://{identity}"},
+                            {"title": f"Release {identity}", "source_url": f"source://{identity}",
+                             "embedding": vector},
                             {"allow": allow})
                 for role, own, hidden in [("reader", "a", "b"), ("health", "b", "a")]:
                     with connect(role) as driver:
@@ -123,6 +132,16 @@ limit = "2GiB"
                         assert scoped["records"][0]["matches"][0]["rank"] == 1
                         assert [source["record"]["entity_id"] for source in scoped["sources"]] == [own]
                         assert f"source://{hidden}" not in json.dumps(scoped)
+                        context = ContextClient(graph)
+                        hybrid = context.search("fulltext_Document", f"{own} best", limit=5,
+                            vector_index="meaning", vector=[1, 0])["rows"]
+                        # `own` is first by words and second by meaning; "shared" only first by meaning.
+                        assert [row["entity_id"] for row in hybrid] == [own, "shared"], hybrid
+                        assert abs(hybrid[0]["score"] - (1 / 61 + 1 / 62)) < 1e-9, hybrid
+                        assert abs(hybrid[1]["score"] - 1 / 61) < 1e-9, hybrid
+                        first = context.search("fulltext_Document", f"{own} best", limit=1,
+                            vector_index="meaning", vector=[1, 0])["rows"]
+                        assert first == hybrid[:1], first
                         try:
                             graph.run_cypher("CREATE (:Document {entity_id:'forbidden'})")
                         except Neo4jError:
@@ -132,7 +151,8 @@ limit = "2GiB"
                 return {"result": "PASS", "synthetic": True,
                     "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                     "checks": ["two static ACL identities", "hidden leading provider IDs removed",
-                               "visible ranks and sources invariant", "provider prefilter preserves graph ACL", "read grants reject writes"],
+                               "visible ranks and sources invariant", "provider prefilter preserves graph ACL",
+                               "words and vectors ranked together hide the best match nobody may see", "read grants reject writes"],
                     "limits": ["providers are synthetic callbacks, not external search indexes",
                                "no shared snapshot across providers and graph", "no performance qualification"]}
             finally:

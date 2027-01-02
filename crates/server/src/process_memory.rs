@@ -17,6 +17,18 @@ const RELIEVE_EVERY: Duration = Duration::from_secs(1);
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Read by jemalloc when the process starts. A buffer of 1 MiB or more goes back to the kernel as
+/// soon as it is freed. By default the allocator keeps what is under 8 MiB for some ten seconds,
+/// and a small server whose clients build long texts was killed for bytes nobody used any more.
+/// `MALLOC_CONF` in the environment still wins.
+#[cfg(not(target_env = "msvc"))]
+#[used]
+#[cfg_attr(target_vendor = "apple", unsafe(export_name = "_rjem_malloc_conf"))]
+#[cfg_attr(not(target_vendor = "apple"), unsafe(export_name = "malloc_conf"))]
+static ALLOCATOR_OPTIONS: Option<&'static std::ffi::c_char> =
+    // SAFETY: the pointer is to a C string that lives as long as the process.
+    Some(unsafe { &*c"oversize_threshold:1048576".as_ptr() });
+
 /// Servers up to this size run without transparent huge pages.
 const SMALL_PAGES_UP_TO: u64 = 4 << 30;
 
@@ -259,6 +271,10 @@ impl ProcessMemory {
         })
     }
 
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }
@@ -279,11 +295,15 @@ impl ProcessMemory {
     /// refuses RUNs, it calls `relieve(Some(excess))` and purges again, at most once per
     /// `RELIEVE_EVERY`, so reclaimable memory (the block cache) goes back and admission
     /// reopens without a restart; `relieve(None)` once both are clear.
+    /// `short` says that somebody was refused for process memory since the last sample. Then the
+    /// allocator gives back what it keeps, at any level: it would by itself, in some ten seconds,
+    /// and every query of a line would wait for them.
     pub(crate) fn start(
         self: &Arc<Self>,
         describe: impl Fn() -> String + Send + 'static,
         cgroup_excess: impl Fn(bool) -> Option<u64> + Send + 'static,
         mut relieve: impl FnMut(Option<u64>) + Send + 'static,
+        short: impl Fn() -> bool + Send + 'static,
     ) {
         let memory = Arc::clone(self);
         std::thread::Builder::new()
@@ -291,6 +311,9 @@ impl ProcessMemory {
             .spawn(move || {
                 let mut relief = Relief::default();
                 loop {
+                if short() {
+                    let _ = purge();
+                }
                 let sampled_at = Instant::now();
                 let before_sample = memory.sample_generation();
                 if let Some(rss) = resident_bytes() {
@@ -426,6 +449,26 @@ pub(crate) fn init_allocator() -> bool {
     }
 }
 
+/// What the allocator gave out, the pages that hold it, what it keeps resident and what it keeps
+/// mapped without memory. `None` where it is not in use.
+pub(crate) fn allocator_bytes() -> Option<[(&'static str, usize); 4]> {
+    #[cfg(not(target_env = "msvc"))]
+    {
+        use tikv_jemalloc_ctl::stats;
+        tikv_jemalloc_ctl::epoch::advance().ok()?;
+        Some([
+            ("allocated", stats::allocated::read().ok()?),
+            ("active", stats::active::read().ok()?),
+            ("resident", stats::resident::read().ok()?),
+            ("retained", stats::retained::read().ok()?),
+        ])
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        None
+    }
+}
+
 /// Returns every arena's unused dirty pages to the kernel now.
 pub(crate) fn purge() -> bool {
     #[cfg(not(target_env = "msvc"))]
@@ -450,6 +493,14 @@ pub(crate) fn purge() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn the_allocator_reads_its_options() {
+        let threshold: usize =
+            unsafe { tikv_jemalloc_ctl::raw::read(b"opt.oversize_threshold\0") }.unwrap();
+        assert_eq!(threshold, 1 << 20);
+    }
 
     #[test]
     fn memory_above_the_warning_level_asks_for_relief_until_it_clears() {

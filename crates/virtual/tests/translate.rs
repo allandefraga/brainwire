@@ -267,7 +267,7 @@ fn literals_are_bound_not_inlined() {
 #[test]
 fn missing_parameter_is_semantic() {
     match run("MATCH (c:Customer {customer_id:$id}) RETURN c", &[]) {
-        Err(TranslateError::Semantic(m)) => assert_eq!(m, "missing parameter $id"),
+        Err(TranslateError::MissingParameter(p)) => assert_eq!(p, "id"),
         other => panic!("{:?}", other.map(|t| t.sql)),
     }
 }
@@ -307,6 +307,16 @@ fn functions_translate() {
         &[],
     );
     drop(t);
+}
+
+/// `CYPHER strict=true` changes no SQL: a float in `range()` is refused with and without it.
+#[test]
+fn strict_translates_to_the_same_sql() {
+    let q = "MATCH (o:Order) RETURN size(range($a, size(o.status))) AS n";
+    let a = [("a", Value::Int(1))];
+    let strict = ok(&format!("CYPHER strict=true {q}"), &a);
+    assert_eq!(strict.sql, ok(q, &a).sql);
+    refused("CYPHER strict=true MATCH (o:Order) RETURN range(0, 2.0)");
 }
 
 #[test]
@@ -496,6 +506,26 @@ fn refuses_unknown_function() {
         refused("MATCH (a:Customer) RETURN exp(a.customer_id)"),
         "function exp"
     );
+}
+#[test]
+fn refuses_times_and_zoned_datetimes_as_it_refuses_every_temporal_function() {
+    for (call, construct) in [
+        ("time('10:00+01:00')", "function time"),
+        ("time.transaction('-03:00')", "function time.transaction"),
+        (
+            "datetime('2026-01-10T10:00:00[America/Sao_Paulo]')",
+            "function datetime",
+        ),
+        (
+            "date.transaction('America/Sao_Paulo')",
+            "function date.transaction",
+        ),
+    ] {
+        assert_eq!(
+            refused(&format!("MATCH (a:Customer) RETURN {call}")),
+            construct
+        );
+    }
 }
 #[test]
 fn refuses_unsupported_aggregate_functions() {

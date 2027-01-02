@@ -175,10 +175,23 @@ fn dropped_index_stops_serving_at_once_and_its_keys_go_away() {
         run(&db, "MATCH (c:Customer {name: 'n1'}) RETURN c.entity_id"),
         vec![vec![text("c1")]]
     );
-    assert!(fails(&db, "CREATE INDEX FOR (c:Customer) ON (c.name)").contains("still being removed"));
-    db.build_pending_indexes().unwrap();
+    // Created again before the old entries are gone: they go first, and what is written
+    // meanwhile is found.
+    run(
+        &db,
+        "MATCH (c:Customer {entity_id: 'c1'}) SET c.name = 'gone'",
+    );
     run(&db, "CREATE INDEX FOR (c:Customer) ON (c.name)");
+    run(
+        &db,
+        "MATCH (c:Customer {entity_id: 'c2'}) SET c.name = 'n1'",
+    );
+    assert!(!served_by_index(&db));
     db.build_pending_indexes().unwrap();
+    assert_eq!(
+        run(&db, "MATCH (c:Customer {name: 'n1'}) RETURN c.entity_id"),
+        vec![vec![text("c2")]]
+    );
     assert!(served_by_index(&db));
     check_invariants(&db).unwrap();
 }
@@ -299,8 +312,16 @@ fn catalog_changes_need_instance_admin_and_a_standalone_transaction() {
         let denied = tx.run_with_access(query, &BTreeMap::new(), writer);
         assert!(matches!(denied, Err(ExecError::Forbidden(_))), "{query}");
         let mut tx = QueryTransaction::begin(&db).unwrap().with_replicated_ids();
-        let refused = tx.run(query, &BTreeMap::new());
-        assert!(matches!(refused, Err(ExecError::Forbidden(_))), "{query}");
+        let denied = tx.run_with_access(query, &BTreeMap::new(), writer);
+        assert!(matches!(denied, Err(ExecError::Forbidden(_))), "{query}");
+        let mut tx = QueryTransaction::begin(&db).unwrap().with_replicated_ids();
+        let answer = tx.run(query, &BTreeMap::new());
+        // A batch carries the one catalog write of these two.
+        if query.contains("createLabel") || query.contains("createRelationshipType") {
+            assert!(answer.is_ok(), "{query}: {answer:?}");
+        } else {
+            assert!(matches!(answer, Err(ExecError::Forbidden(_))), "{query}");
+        }
     }
     assert!(db.catalog().unwrap().unwrap().node_type("X").is_none());
 }

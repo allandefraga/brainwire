@@ -25,12 +25,13 @@ a client to PULL/DISCARD. Repeated RUNs reuse a reservation instead of adding a
 new independent quota. No transaction can reserve above its per-RUN limit, and
 the sum of pool reservations cannot exceed `memory.query`.
 
-Every memory refusal uses `Neo.TransientError.General.MemoryPressure` with a
-`[brainwire.memory reason=... requested_bytes=... available_bytes=...
-rolled_back=true]` hint: `statement_limit` for the per-RUN guard, `query_pool`
-for pool contention, `process_limit` near `memory.limit`
-([contract](design/memory-error-contract.md)). Python Bolt drivers 5 and 6
-classify it as retryable. All discard the complete query transaction,
+A memory refusal carries a `[brainwire.memory reason=... requested_bytes=...
+available_bytes=... rolled_back=true]` hint
+([contract](design/memory-error-contract.md)). The per-RUN guard
+(`statement_limit`) answers `Neo.ClientError.Statement.MemoryLimitExceeded`: the
+same statement fails every time, so drivers do not repeat it. Pool contention
+(`query_pool`), a process near `memory.limit` (`process_limit`) and the others
+answer `Neo.TransientError.General.MemoryPressure`, which drivers retry. All discard the complete query transaction,
 including writes and indexes from earlier RUNs. Conversion errors at the Bolt
 boundary also release reservations and discard prior writes. Use the driver's
 managed transaction retry policy where appropriate; an outcome-unknown network
@@ -48,7 +49,7 @@ flowchart LR
   M[Message] -->|first 16 KiB always read| R[RUN]
   M -->|large batch| I[Waits for input memory] --> R
   R --> G[Waits for process memory] --> X[Runs]
-  X -->|holds over 1/8 of memory.query, or spills| H{One of 2 heavy slots free?}
+  X -->|holds over 1/8 of memory.query, or spills| H{A heavy slot free?}
   H -->|yes| X
   H -->|no: gives its memory back| W[Waits for a slot, holding nothing] --> X
 ```
@@ -56,14 +57,18 @@ flowchart LR
 - **Order.** Running queries go before new ones, older before younger. A later
   RUN of an open transaction goes before every new query. COMMIT, ROLLBACK and
   RESET never wait behind a query.
-- **Heavy reads run two at a time**, so light ones keep flowing. A query is heavy
+- **Few heavy reads run at once** (two, and more on a larger server: one for each
+  256 MiB of `memory.query` and every two CPUs, up to eight), so light ones keep flowing. A query is heavy
   once it holds more than 1/8 of `memory.query` or writes to disk. The server remembers its text
   and lets it wait for a slot before it starts the next time.
 - **A read that must give way starts again by itself**, as long as no row of it
   went out, on the same snapshot. So does the youngest query when every query waits.
   This holds for autocommit, `execute_read`, `execute_query` and every RUN of a
-  transaction opened with access mode READ. A write, and a later RUN of a
-  transaction opened for writing, runs once and needs no heavy slot.
+  transaction opened with access mode READ.
+- **So does a write that is the first statement of its transaction**: its client has no answer
+  yet, so its changes are thrown away and written again on a fresh snapshot, once there is
+  room for them. It needs no heavy slot. A later RUN of a transaction opened for writing, and a
+  statement with `CALL`, runs once.
 - **A heavy read does not hold up the others.** One that waits for 2.5 seconds with
   other queries behind it, for example because slow clients still read their
   results, gives its memory back and starts again too. After that it waits until
@@ -78,10 +83,11 @@ flowchart LR
 
 A query can still be refused:
 
-- **After the wait**, or at once behind 128 waiters, with a retryable error and the
+- **After the wait**, or at once behind 128 waiting queries, with a retryable error and the
   reason. A message that holds input memory waits half as long.
-- **When every query waits**, and the youngest is a write or belongs to an open
-  transaction: that one is refused with a retryable error, so the others go on.
+- **When every query waits**, and the youngest runs once (see above): that one is refused with a
+  retryable error, so the others go on. A light one is not chosen while another waits with more
+  than eight times its memory.
 - **At once**, with `reason=statement_limit`, when one value such as a `collect()`
   list does not fit `memory.query`. The code is the same, so a driver may retry
   it, but a retry does not help: give the server more memory or ask for less.
@@ -141,9 +147,59 @@ transaction. Parsing, Bolt transport, a single storage operation, commit and
 long analytics/native calls are not preempted and can exceed the deadline.
 This is not hard cancellation or a total network request deadline.
 
+## Large values
+
+Functions, operators and aggregations that build something as large as the data (`string.join`,
+`toJSON`, `replace`, the regular expression functions, `+` and `||` on texts and lists, `split`,
+slices, `list.*`, `collect`, `min` and `max`) charge the value **before** they allocate it, and give
+back what they charged beyond it when they return. A statement that asks for more than its limit is
+refused with nothing built, so many of them at once cannot pass the memory of the container.
+
+A group that moves to disk because its list (or DISTINCT set) is long is written and read back in
+pieces of about 1 MiB, so there is never a second copy of it in memory. A single row or value is
+still written whole.
+
+## Long query texts
+
+A text becomes a tree of up to some 200 times its length, so the parser asks for its memory too, in
+the same `memory.query`, before it reads the tokens and before it builds the tree. The tree is held
+until the statement ends. A text of a few hundred words asks for nothing.
+
+| Text | Answer |
+| --- | --- |
+| Longer than `server.max_query_text` (16 MiB by default) | `Neo.ClientError.Statement.SyntaxError`: it never runs, so drivers do not repeat it |
+| Its tree does not fit the limit of one statement | `Neo.ClientError.Statement.MemoryLimitExceeded`, not repeated either |
+| It fits, but other statements hold the memory now | It waits, then `Neo.TransientError.General.MemoryPressure`, which drivers repeat |
+
+Send values as parameters (`UNWIND $rows AS row`), not as text: a parameter takes a fraction of the
+memory, and the plan is the same for every batch. A path written out with thousands of hops takes
+the square of its length.
+
+A text of more than 1 KB is weighed first, so one that can never fit is refused at once. **Whoever
+waits holds nothing**: a statement waits for the room of its text, and for its turn if it is known to
+be heavy, before the text is parsed. One that gives way to others lets go of its tree too, and is
+parsed again when its turn comes.
+
+```mermaid
+flowchart LR
+  A[Text arrives] --> B[Weigh it]
+  B --> C{Room for its tree,<br/>and a heavy slot if it needs one?}
+  C -- no --> W[Wait, holding nothing]
+  W --> C
+  C -- yes --> D[Parse and run]
+  D -- memory is short and nothing was sent --> E[Give everything back]
+  E --> W
+  D --> F[Answer]
+```
+
+The oldest goes first. While there is no room for it, younger ones that fit pass it: for the first
+seconds, and then by turns that double, so a very large text neither stops the others nor waits for
+ever. Together the trees take at most half of `memory.query`, so the statements have room to go on.
+The transaction timeout and a client that leaves end this wait like any other.
+
 ## Remaining boundaries
 
-Parser/transport allocations, allocator overhead, individual storage decoding,
+Transport allocations, allocator overhead, individual storage decoding,
 RocksDB commit internals and all final-response serialization are not fully
 reserved before allocation. One operation can overshoot before a check. Eager
 operators remain conservative rather than refunding every temporary allocation.

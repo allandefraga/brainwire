@@ -1,6 +1,6 @@
 //! Cooperative shared reservation accounting; not an allocator or RSS ceiling.
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -10,13 +10,24 @@ pub type Headroom =
 pub struct MemoryAdmission {
     reserved: AtomicUsize,
     headroom: Headroom,
+    short: AtomicBool,
 }
 impl MemoryAdmission {
     pub fn new(headroom: Headroom) -> Arc<Self> {
         Arc::new(Self {
             reserved: AtomicUsize::new(0),
             headroom,
+            short: AtomicBool::new(false),
         })
+    }
+    /// Process memory refused somebody.
+    pub fn fell_short(&self) {
+        self.short.store(true, Ordering::Relaxed);
+    }
+    /// Whether it did since the last call. Pages that were freed and that the allocator still
+    /// keeps count as used: whoever gives them back asks here first.
+    pub fn take_shortage(&self) -> bool {
+        self.short.swap(false, Ordering::Relaxed)
     }
     pub fn reserved(&self) -> usize {
         self.reserved.load(Ordering::Acquire)
@@ -31,6 +42,7 @@ impl MemoryAdmission {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     used.checked_add(bytes).filter(|total| *total <= limit)
                 })
+                .map_err(|_| self.fell_short())
                 .ok()?;
         }
         Some(Credit {
@@ -105,6 +117,10 @@ mod tests {
     #[test]
     fn provisional_credit_is_released_on_panic() {
         let ledger = MemoryAdmission::new(Arc::new(|| 100));
+        assert!(!ledger.take_shortage());
+        assert!(ledger.reserve(101).is_none());
+        assert!(ledger.take_shortage());
+        assert!(!ledger.take_shortage(), "said once");
         let result = std::panic::catch_unwind({
             let ledger = Arc::clone(&ledger);
             move || {

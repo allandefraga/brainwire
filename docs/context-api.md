@@ -5,8 +5,8 @@ connections. It wraps the existing Python/Bolt path with explicit output bounds
 and structured evidence. Install the [Python package](python-package.md) from
 this checkout first.
 
-This API retrieves from explicit graph identities. It does not build full-text
-or vector indexes, generate embeddings, execute models or record automatic
+This API retrieves from explicit graph identities. It does not use the native
+[full-text](fulltext.md) or [vector](vectors.md) indexes, generate embeddings, execute models or record automatic
 memories. The optional experimental reranker below combines existing embeddings
 and text over explicitly supplied candidates. Your application identifies the starting records and decides which
 returned properties are suitable for its model.
@@ -97,7 +97,7 @@ sources each have different meanings; none is a guarantee that an agent's
 answer is correct. Let the application decide how to use this untrusted context.
 
 To try the workflow against the local demo, first write the records in the
-[quickstart](../README.md#connect-a-python-application-optional), then run:
+[quickstart](../README.md#connect-a-python-application), then run:
 
 ```sh
 .venv-brainwire/bin/python -m examples.python.agent_context_demo
@@ -309,7 +309,7 @@ uses `max_bytes` and `limit`. Oversized/invalid candidates produce an error, not
 a partial ranking.
 
 This is exact reranking in Python with approximate scoring work
-`O(candidate_count × dimensions + text_size)`. It has no native vector/text
+`O(candidate_count × dimensions + text_size)`. It uses no vector or text
 index, ANN, BM25 or global corpus retrieval. Storage reads still depend on the
 Cypher plan. The driver may decode a large individual property before the helper
 can inspect and reject it; JSON encoding and Python allocations may temporarily

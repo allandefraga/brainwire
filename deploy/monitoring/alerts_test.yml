@@ -1,0 +1,230 @@
+# Check with: promtool test rules alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: server down fires after 2 minutes, not before
+    interval: 1m
+    input_series:
+      - series: 'up{job="brainwire", instance="a:2004"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BrainwireDown
+      - eval_time: 5m
+        alertname: BrainwireDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: brainwire, instance: "a:2004"}
+            exp_annotations:
+              summary: "Brainwire a:2004 does not answer"
+              description: "Prometheus cannot read /metrics. Check that the process or container runs and that the metrics address is reachable, then read the server log."
+
+  - name: disk below 15 percent fires, a volume of size 0 does not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_disk_free_bytes{job="brainwire", instance="low"}'
+        values: '10+0x20'
+      - series: 'brainwire_disk_total_bytes{job="brainwire", instance="low"}'
+        values: '100+0x20'
+      - series: 'brainwire_disk_free_bytes{job="brainwire", instance="ok"}'
+        values: '50+0x20'
+      - series: 'brainwire_disk_total_bytes{job="brainwire", instance="ok"}'
+        values: '100+0x20'
+      - series: 'brainwire_disk_free_bytes{job="brainwire", instance="zero"}'
+        values: '0+0x20'
+      - series: 'brainwire_disk_total_bytes{job="brainwire", instance="zero"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BrainwireDiskLow
+      - eval_time: 15m
+        alertname: BrainwireDiskLow
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: low}
+            exp_annotations:
+              summary: "Less than 15% free on the data volume of low"
+              description: "A full disk stops writes. Free space, remove old checkpoints and backups, or grow the volume."
+
+  - name: slow statements stay quiet with no traffic and with a trickle, fire on a busy slow server
+    interval: 1m
+    input_series:
+      # No traffic: every bucket stays at 0, the quantile is NaN.
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="idle", le="30"}'
+        values: '0+0x40'
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="idle", le="+Inf"}'
+        values: '0+0x40'
+      - series: 'brainwire_statement_seconds_count{job="brainwire", instance="idle"}'
+        values: '0+0x40'
+      # A trickle of 3 slow statements a minute (0.05 a second).
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="trickle", le="30"}'
+        values: '0+3x40'
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="trickle", le="5"}'
+        values: '0+0x40'
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="trickle", le="+Inf"}'
+        values: '0+3x40'
+      - series: 'brainwire_statement_seconds_count{job="brainwire", instance="trickle"}'
+        values: '0+3x40'
+      # 1 slow statement a second, all between 5 and 30 seconds.
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="busy", le="30"}'
+        values: '0+60x40'
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="busy", le="5"}'
+        values: '0+0x40'
+      - series: 'brainwire_statement_seconds_bucket{job="brainwire", instance="busy", le="+Inf"}'
+        values: '0+60x40'
+      - series: 'brainwire_statement_seconds_count{job="brainwire", instance="busy"}'
+        values: '0+60x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: BrainwireSlowStatements
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: busy}
+            exp_annotations:
+              summary: "p99 statement time of busy is over 5 seconds"
+              description: "Find the slow statements in the audit log (audit.slow_ms), then check memory, the disk and queries waiting on the dashboard."
+
+  - name: a connection limit of 0 does not fire, 95 of 100 does
+    interval: 1m
+    input_series:
+      - series: 'brainwire_connections_open{job="brainwire", instance="nolimit"}'
+        values: '5+0x20'
+      - series: 'brainwire_connections_max{job="brainwire", instance="nolimit"}'
+        values: '0+0x20'
+      - series: 'brainwire_connections_open{job="brainwire", instance="full"}'
+        values: '95+0x20'
+      - series: 'brainwire_connections_max{job="brainwire", instance="full"}'
+        values: '100+0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BrainwireConnectionsNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: full}
+            exp_annotations:
+              summary: "full uses over 90% of its connections"
+              description: "Clients will be refused at the limit. Find the client that keeps connections open, or raise server.max_connections."
+
+  - name: a database fault fires, a counter that starts after a restart at its first value does not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_failures_total{job="brainwire", instance="a", class="database"}'
+        values: '0 0 0 1 1 1 1 1'
+      - series: 'brainwire_failures_total{job="brainwire", instance="b", class="database"}'
+        values: '_ _ _ 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: BrainwireServerFaults
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: a, class: database}
+            exp_annotations:
+              summary: "a failed a request through a fault of its own"
+              description: "A failure of class database is not the client's query. Read the server log around this time and the audit log for the statement."
+
+  - name: a certificate fires in its last 14 days, not before
+    interval: 1m
+    input_series:
+      # The clock of the test starts at 0. It expires on day 20.
+      - series: 'brainwire_tls_certificate_expiry_timestamp_seconds{job="brainwire", instance="a"}'
+        values: '1728000+0x10080'
+    alert_rule_test:
+      - eval_time: 5d
+        alertname: BrainwireCertificateExpires
+      - eval_time: 7d
+        alertname: BrainwireCertificateExpires
+        exp_alerts:
+          - exp_labels: {severity: critical, job: brainwire, instance: a}
+            exp_annotations:
+              summary: "The TLS certificate of a expires in less than 14 days"
+              description: "Clients that check it cannot connect after that. Put the new certificate and key in place of the files; the server reads them again within seconds, without a restart. If they are renewed by a tool, find out why it did not."
+
+  - name: clients that cannot connect fire, clients that come and go do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="client"}'
+        values: '0+600x30'
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="tls_timeout"}'
+        values: '0+1x30'
+      - series: 'brainwire_connections_closed_total{job="brainwire", instance="a", reason="tls_failed"}'
+        values: '0+5x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BrainwireClientsCannotConnect
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: a, reason: tls_failed}
+            exp_annotations:
+              summary: "a closed more than 20 connections in 10 minutes before a login (tls_failed)"
+              description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. proxy_header: a proxy in server.proxy_protocol_from sends no header. The server log has the address of the last one, once a minute."
+
+  - name: a refused thread fires
+    interval: 1m
+    input_series:
+      - series: 'brainwire_threads_refused_total{job="brainwire", instance="a"}'
+        values: '0 0 0 0 0 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BrainwireThreadsRefused
+      - eval_time: 7m
+        alertname: BrainwireThreadsRefused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: a}
+            exp_annotations:
+              summary: "The system refused a a thread"
+              description: "Requests failed with an error that clients try again. Raise the limit of processes of the container (pids limit) or user (ulimit -u), or lower server.max_connections."
+
+  - name: memory near the limit fires, a server without a limit and one below do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="full"}'
+        values: '90+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="full"}'
+        values: '100+0x20'
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="ok"}'
+        values: '80+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="ok"}'
+        values: '100+0x20'
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="none"}'
+        values: '90+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="none"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BrainwireMemoryNearLimit
+      - eval_time: 10m
+        alertname: BrainwireMemoryNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: full}
+            exp_annotations:
+              summary: "full uses over 85% of its memory limit"
+              description: "Look at memory by holder on the dashboard. Queries or messages: fewer clients or smaller batches. A large part without a holder: many connections or many graphs. Otherwise give the container more memory."
+
+  - name: refusals of a busy server fire, statements over their own limit do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="busy", reason="query_pool"}'
+        values: '0+1x20'
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="busy", reason="ingress"}'
+        values: '0+1x20'
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="large", reason="statement_limit"}'
+        values: '0+9x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BrainwireMemoryRefusals
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: busy}
+            exp_annotations:
+              summary: "busy refuses work for want of memory"
+              description: "More than 10 requests in 10 minutes waited and were refused. The reason is on the dashboard: query_pool asks for a larger memory.query, ingress for smaller batches, process_limit and cgroup for a larger container."
+
+  - name: files that pile up at level 0 fire
+    interval: 1m
+    input_series:
+      - series: 'brainwire_level0_files_max{job="brainwire", instance="slow"}'
+        values: '50+0x20'
+      - series: 'brainwire_level0_files_max{job="brainwire", instance="ok"}'
+        values: '12+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BrainwireWritesFallBehind
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: slow}
+            exp_annotations:
+              summary: "The disk of slow does not keep up with its writes"
+              description: "Over 40 files wait to be compacted in one graph: writes slow down, and stop at 64. Write less at once, or use a faster disk."

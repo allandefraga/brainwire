@@ -177,6 +177,7 @@ fn decode_record(value: PackValue, layout: Layout) -> Result<IndexSummary, Strin
             "scalar_equality_ready" | "declared_only" | "populating"
         ),
         ("node", "FULLTEXT") => matches!(state, "fulltext_ready" | "populating"),
+        ("node", "VECTOR") => matches!(state, "vector_ready" | "populating"),
         ("relationship", "RANGE") => matches!(
             state,
             "scalar_range_ready" | "populating" | "failed_value_too_large"
@@ -455,6 +456,10 @@ mod tests {
         server.join().unwrap();
         // The full-text state is valid for FULLTEXT only.
         let show = Layout::Show(10);
+        let vector = typed("v", "vector_ready", "VECTOR", &["embedding"]);
+        assert!(decode_record(record(vector), show).is_ok());
+        let wrong = typed("v", "vector_ready", "FULLTEXT", &["embedding"]);
+        assert!(decode_record(record(wrong), show).is_err());
         let wrong = typed("i", "fulltext_ready", "RANGE", &["name"]);
         assert!(decode_record(record(wrong), show).is_err());
         let wrong = typed("i", "scalar_equality_ready", "FULLTEXT", &["name"]);

@@ -4,6 +4,7 @@
 //! every row of their segment before the next segment starts. LIMIT without
 //! ORDER BY stops the underlying scans as soon as enough rows exist.
 use super::eval::{eval, predicate};
+use super::onward::Following;
 use super::plan::*;
 use super::spill;
 use super::val::{Key, Val};
@@ -11,6 +12,10 @@ use super::*;
 use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
 use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+mod pieces;
+mod topk;
 
 pub(super) type Row = Vec<Val>;
 
@@ -35,6 +40,7 @@ impl From<StoreError> for Flow {
 }
 pub(super) type Emit<'e> = dyn FnMut(Row) -> Result<(), Flow> + 'e;
 type NodeCandidate<'a> = dyn FnMut(NodeId, Option<&[u8]>) -> Result<(), Flow> + 'a;
+type Walk<'a> = &'a mut dyn FnMut(&mut NodeCandidate<'_>) -> Result<(), Flow>;
 
 pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
     match result {
@@ -46,10 +52,13 @@ pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
 /// Shared, immutable execution settings; a `Context` is rebuilt around them
 /// whenever the transaction is borrowed immutably between writes.
 pub(super) struct Env<'a> {
-    pub catalog: &'a Catalog,
+    /// What the query was planned with: read it through [`Env::catalog`].
+    pub planned: &'a Catalog,
+    /// The catalog now, when indexes changed under the batches of `CALL { } IN TRANSACTIONS`.
+    pub newer: std::cell::OnceCell<Catalog>,
     pub params: &'a BTreeMap<String, Value>,
     pub budget: &'a Budget<'a>,
-    pub visibility: Option<&'a ReadVisibility>,
+    pub visibility: Option<&'a Arc<ReadVisibility>>,
     pub checkpoint_dir: Option<&'a std::path::Path>,
     pub vars: &'a Vars,
     pub cache: NodeCache,
@@ -59,10 +68,14 @@ pub(super) struct Env<'a> {
 }
 
 impl<'a> Env<'a> {
+    pub(super) fn catalog(&self) -> &Catalog {
+        self.newer.get().unwrap_or(self.planned)
+    }
+
     pub(super) fn ctx<'t, 'db>(&'t self, txn: &'t Txn<'db>) -> Context<'t, 'db> {
         Context {
             txn,
-            catalog: self.catalog,
+            catalog: self.catalog(),
             params: self.params,
             budget: self.budget,
             visibility: self.visibility,
@@ -331,13 +344,17 @@ pub(super) fn project_output(mut row: Row, outputs: &[(usize, bool)]) -> Row {
 }
 
 // Writes between segments may change any cached node.
-fn clear_caches(env: &Env<'_>) {
+pub(super) fn clear_caches(env: &Env<'_>) {
     *env.cache.0.borrow_mut() = None;
     env.cache.1.borrow_mut().clear();
     env.cache.2.borrow_mut().clear();
-    env.cache.5.borrow_mut().0 = None;
+    env.cache.5.borrow_mut().edge = None;
     env.cache.6.take();
     env.cache.7.clear(env.budget);
+    env.cache.8.clear();
+    env.cache.9.clear();
+    env.cache.10.clear();
+    env.cache.12.take();
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -366,16 +383,10 @@ pub(super) fn run_blocking(
         clear_caches(env);
         let segment = &ops[start..end];
         if let Op::Project(projection) = &ops[end] {
-            let ctx = env.ctx(txn);
-            if let Some(rows) = parallel::project(&ctx, segment, projection, input.held())? {
-                input = rows;
-                start = end + 1;
-                continue;
-            }
-            let acc = accumulate(&ctx, segment, projection, &mut || input.next(ctx.budget))?;
-            // The rows it replaces, and their spill files, go first.
-            drop(input);
-            input = acc.finish(&ctx)?;
+            input = topk::project(&env.ctx(txn), segment, projection, input)?;
+        } else if let Some(plan) = ops[end].batched() {
+            let keep = end + 1 < ops.len();
+            input = super::subquery::in_transactions(txn, env, segment, plan, input, keep)?;
         } else {
             let mut rows = vec![];
             {
@@ -395,6 +406,22 @@ pub(super) fn run_blocking(
         start = end + 1;
     }
     Ok((start, input))
+}
+
+/// Runs `segment` over `input`, into the projection that ends it, on several threads if it can.
+fn project_rows(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    projection: &ProjectPlan,
+    mut input: Rows,
+) -> Result<Rows, ExecError> {
+    if let Some(rows) = parallel::project(ctx, segment, projection, input.held())? {
+        return Ok(rows);
+    }
+    let acc = accumulate(ctx, segment, projection, &mut || input.next(ctx.budget))?;
+    // The rows it replaces, and their spill files, go first.
+    drop(input);
+    acc.finish(ctx)
 }
 
 /// Runs `segment` over the rows `next` hands out, into the projection that ends it.
@@ -456,6 +483,47 @@ pub(super) fn run_tail(
     Ok(rows)
 }
 
+/// One row for each of `items`, in `slot`.
+fn unwind(
+    ctx: &Context<'_, '_>,
+    rest: &[Op],
+    row: Row,
+    slot: usize,
+    items: &mut dyn Iterator<Item = Val>,
+    emit: &mut dyn FnMut(Row) -> Result<(), Flow>,
+) -> Result<(), Flow> {
+    // Prefetch one chunk at a time: rows reach the client after the first chunk's lookup, not
+    // after the whole list's, and what a chunk pins is bounded.
+    const CHUNK: usize = 1024;
+    loop {
+        let chunk: Vec<Val> = (&mut *items).take(CHUNK).collect();
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let prefetched = match prefetch_unwind_keys(ctx, rest, slot, &chunk) {
+            Ok(prefetched) => prefetched,
+            Err(error) => {
+                release_unwind_cache(ctx);
+                return Err(error);
+            }
+        };
+        let result: Result<(), Flow> = (|| {
+            for item in chunk {
+                let _row_scope = ctx.budget.scope();
+                let mut next = row.clone();
+                next[slot] = item;
+                ctx.budget.row(&next)?;
+                stream(ctx, rest, next, emit)?;
+            }
+            Ok(())
+        })();
+        if prefetched {
+            release_unwind_cache(ctx);
+        }
+        result?;
+    }
+}
+
 /// Run streaming operators for one row, calling `emit` for each result.
 pub(super) fn stream(
     ctx: &Context<'_, '_>,
@@ -473,44 +541,21 @@ pub(super) fn stream(
             stream(ctx, rest, row, emit)
         }),
         Op::Alternatives(alt) => super::hybrid::alternatives(ctx, alt, rest, row, emit),
-        Op::Unwind { expr, slot } => {
+        Op::Unwind { expr, slot, spent } => {
             let _scope = ctx.budget.scope();
-            match eval(expr, &row, ctx)? {
-                Val::Null => Ok(()),
-                Val::List(items) => {
-                    // Prefetch one chunk at a time: rows reach the client after
-                    // the first chunk's lookup, not after the whole list's, and
-                    // what a chunk pins is bounded.
-                    const CHUNK: usize = 1024;
-                    let mut items = items.into_iter();
-                    loop {
-                        let chunk: Vec<Val> = items.by_ref().take(CHUNK).collect();
-                        if chunk.is_empty() {
-                            return Ok(());
-                        }
-                        let prefetched = match prefetch_unwind_keys(ctx, rest, *slot, &chunk) {
-                            Ok(prefetched) => prefetched,
-                            Err(error) => {
-                                release_unwind_cache(ctx);
-                                return Err(error);
-                            }
-                        };
-                        let result: Result<(), Flow> = (|| {
-                            for item in chunk {
-                                let _row_scope = ctx.budget.scope();
-                                let mut next = row.clone();
-                                next[*slot] = item;
-                                ctx.budget.row(&next)?;
-                                stream(ctx, rest, next, emit)?;
-                            }
-                            Ok(())
-                        })();
-                        if prefetched {
-                            release_unwind_cache(ctx);
-                        }
-                        result?;
-                    }
+            // The numbers of a range() are made as they are read: a long one takes no memory.
+            if let Expr::Call { name, args, .. } = expr {
+                if name == "range" {
+                    let mut values = super::eval::range(args, &row, ctx)?;
+                    return unwind(ctx, rest, row, *slot, &mut values, emit);
                 }
+            }
+            let list = eval(expr, &row, ctx)?;
+            let mut row = row;
+            spent.iter().for_each(|slot| row[*slot] = Val::Null);
+            match list {
+                Val::Null => Ok(()),
+                Val::List(items) => unwind(ctx, rest, row, *slot, &mut items.into_iter(), emit),
                 other => {
                     let mut next = row;
                     next[*slot] = other;
@@ -527,6 +572,8 @@ pub(super) fn stream(
         } => {
             let _scope = ctx.budget.scope();
             for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
+                let _row_scope = ctx.budget.scope();
+                ctx.budget.row(&row)?;
                 let mut next = row.clone();
                 for (value, slot) in produced.into_iter().zip(slots) {
                     next[*slot] = value;
@@ -570,7 +617,9 @@ pub(super) fn stream(
 enum AggState {
     Count(i64),
     Sum {
-        int: i64,
+        /// Wide enough for any number of rows: whether the sum fits is asked of the whole of it,
+        /// so it does not depend on the order of the rows or on how threads share them.
+        int: i128,
         float: f64,
         floats: bool,
     },
@@ -646,6 +695,7 @@ fn encode_states(out: &mut Vec<u8>, states: &[AggState], seen: &[Option<HashSet<
             }
             AggState::Sum { int, float, floats } => {
                 out.push(1);
+                spill::put_u64(out, (*int >> 64) as u64);
                 spill::put_u64(out, *int as u64);
                 spill::put_u64(out, float.to_bits());
                 out.push(u8::from(*floats));
@@ -709,7 +759,7 @@ fn decode_states(input: &mut spill::Cursor<'_>) -> Result<Decoded, ExecError> {
         states.push(match input.u8()? {
             0 => AggState::Count(input.u64()? as i64),
             1 => AggState::Sum {
-                int: input.u64()? as i64,
+                int: (i128::from(input.u64()? as i64) << 64) | i128::from(input.u64()?),
                 float: f64::from_bits(input.u64()?),
                 floats: input.u8()? != 0,
             },
@@ -802,12 +852,24 @@ struct Sorter {
     descending: Vec<bool>,
     /// Rows may arrive out of output order.
     unordered: bool,
+    /// The first `keep` rows are the best so far, in order: the last of them is the row to beat.
+    full: bool,
     /// Bytes retained for `rows`.
     bytes: usize,
     runs: Vec<spill::Run>,
+    page: Option<std::sync::Arc<Page>>,
 }
 
 impl Sorter {
+    /// Whether a row with these ORDER BY values is past SKIP + LIMIT already.
+    fn beaten(&self, order: &[Val], position: u64) -> bool {
+        self.full && {
+            let last = &self.rows[self.keep - 1];
+            let by = eval::keys_cmp(&last.0, order, &self.descending);
+            by.then_with(|| last.1.cmp(&position)).is_lt()
+        }
+    }
+
     fn arrange(&mut self, ctx: &Context<'_, '_>) {
         if self.unordered {
             let descending = &self.descending;
@@ -817,6 +879,14 @@ impl Sorter {
             let bytes = placed_bytes(&row);
             ctx.budget.release(bytes);
             self.bytes -= bytes;
+        }
+        self.full = self.unordered && self.keep > 0 && self.rows.len() == self.keep;
+        if let (true, Some(page), Some(cache)) = (self.full, &self.page, ctx.cache) {
+            // A long text is not worth keeping twice.
+            let last = &self.rows[self.keep - 1].0[0];
+            if last.bytes() <= 256 {
+                *cache.12.borrow_mut() = Some((page.clone(), last.clone()));
+            }
         }
     }
 
@@ -848,6 +918,7 @@ impl Sorter {
     /// Writes the rows held as one sorted run.
     fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         self.arrange(ctx);
+        self.full = false;
         let mut run = spill::Writer::create()?;
         for row in std::mem::take(&mut self.rows) {
             ctx.budget.tick()?;
@@ -952,11 +1023,15 @@ impl Merge {
         };
         self.left -= 1;
         let (input, (_, _, row)) = &mut self.heads[first];
+        // Asked for before it is read: a row can be a list of the size of the limit.
+        let encoded = input.next_bytes()?;
+        budget.retain(encoded)?;
         let Some(record) = input.next_record()? else {
             return Err(ExecError::Spill("truncated sorted run".into()));
         };
         *row = spill::Cursor(&record).vals()?;
         drop(record);
+        budget.release(encoded);
         let bytes = budget::Budget::row_bytes(row);
         budget.retain(bytes)?;
         budget.release(bytes);
@@ -998,7 +1073,7 @@ impl Rows {
         matches!(self, Self::Sorted(_))
     }
     /// The rows in memory; none for a result on disk.
-    fn held(&self) -> &[Row] {
+    pub(super) fn held(&self) -> &[Row] {
         match self {
             Self::Held(rows) => rows.as_slice(),
             Self::Sorted(_) => &[],
@@ -1017,6 +1092,8 @@ pub(super) struct Accumulator<'p> {
     skip: usize,
     limit: usize,
     out: Sorter,
+    /// The items ORDER BY reads, when it can be read before the others.
+    order_items: Option<Vec<usize>>,
     distinct: HashSet<Key>,
     groups: HashMap<Key, usize>,
     lookup_buffer: Vec<Val>,
@@ -1032,6 +1109,18 @@ pub(super) struct Accumulator<'p> {
 }
 
 impl<'p> Accumulator<'p> {
+    /// Whether some of it is on disk.
+    pub(super) fn has_spilled(&self) -> bool {
+        self.spilled.is_some()
+    }
+
+    /// Whether the order of the rows may show in the last digit of a sum. What is on disk is
+    /// not looked at.
+    pub(super) fn may_sum_floats(&self) -> bool {
+        let float = |state: &AggState| matches!(state, AggState::Sum { floats: true, .. });
+        self.spilled.is_some() || self.group_list.iter().any(|g| g.states.iter().any(float))
+    }
+
     pub(super) fn new(plan: &'p ProjectPlan, ctx: &Context<'_, '_>) -> Result<Self, ExecError> {
         let skip = plan
             .skip
@@ -1045,14 +1134,42 @@ impl<'p> Accumulator<'p> {
             .map(|e| eval::limit(e, ctx))
             .transpose()?
             .unwrap_or(usize::MAX);
+        // A transaction that wrote may have deleted what an item reads, which is an error.
+        let early = plan.limit.is_some()
+            && !plan.order.is_empty()
+            && !plan.presorted
+            && !plan.distinct
+            && plan.aggregate.is_none()
+            && plan.where_.is_none()
+            && ctx.hybrid.is_none()
+            && ctx.txn.estimated_memory_bytes() == 0;
+        let order_items = early.then(|| {
+            let mut free = BTreeSet::new();
+            for (expr, _) in &plan.order {
+                super::plan::free_vars(expr, &mut free);
+            }
+            let slots: Vec<_> = free.iter().map(|name| ctx.vars.slot(name)).collect();
+            (0..plan.items.len())
+                .filter(|&item| slots.contains(&Some(plan.items[item].1)))
+                .collect()
+        });
+        // Another page starts: what was left out for the last one may be on this.
+        if let Some(cache) = ctx.cache.filter(|_| plan.page.is_some()) {
+            if cache.12.take().is_some() {
+                cache.9.clear();
+                cache.10.clear();
+            }
+        }
         Ok(Self {
             plan,
             skip,
             limit,
+            order_items,
             out: Sorter {
                 keep: skip.saturating_add(limit),
                 descending: plan.order.iter().map(|(_, d)| *d).collect(),
                 unordered: !plan.order.is_empty() && !plan.presorted,
+                page: plan.page.clone().filter(|_| early),
                 ..Sorter::default()
             },
             distinct: HashSet::new(),
@@ -1073,7 +1190,7 @@ impl<'p> Accumulator<'p> {
         self
     }
 
-    /// Retained-byte growth of `work`, added to what a spill gives back.
+    /// Change of the retained bytes in `work`, added to what a spill gives back.
     fn held<T>(
         &mut self,
         ctx: &Context<'_, '_>,
@@ -1081,9 +1198,11 @@ impl<'p> Accumulator<'p> {
     ) -> Result<T, ExecError> {
         let before = ctx.budget.retained();
         let result = work(self);
+        // A minimum or maximum that gives way to a shorter one gives memory back.
         self.held = self
             .held
-            .saturating_add(ctx.budget.retained().saturating_sub(before));
+            .saturating_add(ctx.budget.retained())
+            .saturating_sub(before);
         result
     }
 
@@ -1115,16 +1234,14 @@ impl<'p> Accumulator<'p> {
     fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         self.spill_state(ctx)?;
         let spilled = self.spilled.as_mut().expect("created above");
-        if self.plan.aggregate.is_some() {
+        if let Some(agg) = &self.plan.aggregate {
             self.groups = HashMap::new();
             for group in std::mem::take(&mut self.group_list) {
                 ctx.budget.tick()?;
                 let key = Key(group.key);
-                spilled.writer(spill::partition(&key, 0))?.record(|out| {
-                    spill::put_vals(out, &key.0);
-                    spill::put_u64(out, group.first);
-                    encode_states(out, &group.states, &group.seen);
-                })?;
+                let writer = spilled.writer(spill::partition(&key, 0))?;
+                let group = (group.first, group.states, group.seen);
+                pieces::write(writer, &key, group, &agg.aggs)?;
             }
         } else {
             // Rows of these keys are already in `out`: write markers that suppress
@@ -1148,6 +1265,10 @@ impl<'p> Accumulator<'p> {
     pub(super) fn flush_if_spilled(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         if self.spilled.is_some() {
             self.spill(ctx)?;
+            // Its files are done with, and their buffers: the worker may have more pieces to do.
+            let spilled = self.spilled.as_mut().expect("spilled");
+            spilled.close()?;
+            ctx.budget.release(std::mem::take(&mut spilled.buffers));
         }
         if !self.out.runs.is_empty() && !self.out.rows.is_empty() {
             self.out.spill(ctx)?;
@@ -1156,12 +1277,16 @@ impl<'p> Accumulator<'p> {
     }
 
     pub(super) fn push(&mut self, ctx: &Context<'_, '_>, row: Row) -> Result<(), Flow> {
+        self.pushed += 1;
+        self.push_at(ctx, row, self.origin | self.pushed)
+    }
+
+    /// [`Self::push`] of a row whose place among its equals is `position`.
+    fn push_at(&mut self, ctx: &Context<'_, '_>, row: Row, position: u64) -> Result<(), Flow> {
         if self.limit == 0 {
             return Err(Flow::Stop);
         }
         let _scope = ctx.budget.scope();
-        self.pushed += 1;
-        let position = self.origin | self.pushed;
         if (self.plan.aggregate.is_some() || self.plan.distinct) && short(ctx, self.held) {
             self.spill(ctx)?;
         }
@@ -1247,6 +1372,11 @@ impl<'p> Accumulator<'p> {
             }
             return Ok(());
         }
+        let mut row = row;
+        if self.out.full && self.past_limit(ctx, &mut row, position)? {
+            self.kept += 1;
+            return Ok(());
+        }
         let mut values = self
             .plan
             .items
@@ -1304,6 +1434,46 @@ impl<'p> Accumulator<'p> {
             return Err(Flow::Stop);
         }
         Ok(())
+    }
+
+    /// Whether `row` is already past SKIP + LIMIT, from its ORDER BY values alone: the page
+    /// needs no other column of it. Only when those columns cannot fail, which they would say.
+    fn past_limit(
+        &self,
+        ctx: &Context<'_, '_>,
+        row: &mut Row,
+        position: u64,
+    ) -> Result<bool, ExecError> {
+        let Some(first) = &self.order_items else {
+            return Ok(false);
+        };
+        let items = &self.plan.items;
+        let rest = |item: &usize| !first.contains(item);
+        let element = |name: &str| {
+            let at = ctx.vars.slot(name);
+            at.is_some_and(|at| matches!(row[at], Val::Null | Val::Node(_) | Val::Rel(_)))
+        };
+        if !(0..items.len())
+            .filter(rest)
+            .all(|item| cannot_fail(&items[item].0, &element))
+        {
+            return Ok(false);
+        }
+        let mut values = first
+            .iter()
+            .map(|&item| eval(&items[item].0, row, ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        // ORDER BY reads the columns first: they take their places while it is evaluated.
+        let mut swap = |row: &mut Row| {
+            for (&item, value) in first.iter().zip(&mut values) {
+                std::mem::swap(&mut row[items[item].1], value);
+            }
+        };
+        swap(row);
+        let order = self.plan.order.iter().map(|(expr, _)| eval(expr, row, ctx));
+        let order = order.collect::<Result<Vec<_>, _>>();
+        swap(row);
+        Ok(self.out.beaten(&order?, position))
     }
 
     /// Fold a parallel worker's partial result into this one. Workers are
@@ -1410,7 +1580,16 @@ impl<'p> Accumulator<'p> {
         for (slot, value) in values {
             row[slot] = value;
         }
-        self.order_of(ctx, row)
+        let mut found = self.order_of(ctx, row)?;
+        // Read by now: a collected list would be in the row twice, and copied with it.
+        if let Some((_, row)) = &mut found {
+            for spec in &agg.aggs {
+                if self.plan.items.iter().all(|(_, slot)| *slot != spec.slot) {
+                    row[spec.slot] = Val::Null;
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn order_of(
@@ -1566,7 +1745,13 @@ impl<'p> Accumulator<'p> {
         // Records are read in write order, so a key's partials fold in row order.
         for run in runs {
             let mut input = run.reader()?;
-            while let Some(record) = input.next_record()? {
+            loop {
+                let reading = ctx.budget.scope();
+                ctx.budget.charge(input.next_bytes()?)?;
+                let Some(record) = input.next_record()? else {
+                    break;
+                };
+                drop(reading);
                 ctx.budget.tick()?;
                 let mut cursor = spill::Cursor(&record);
                 let key = Key(cursor.vals()?);
@@ -1702,9 +1887,7 @@ fn merge_state(
             },
         ) => {
             if !*floats && !fl2 {
-                *int = int
-                    .checked_add(i2)
-                    .ok_or_else(|| ExecError::Semantic("integer overflow in sum".into()))?;
+                *int += i2;
             } else {
                 let mine = if *floats { *float } else { *int as f64 };
                 *float = mine + if fl2 { f2 } else { i2 as f64 };
@@ -1718,16 +1901,14 @@ fn merge_state(
         (AggState::Min(a), AggState::Min(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_lt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
         (AggState::Max(a), AggState::Max(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_gt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
@@ -1755,6 +1936,17 @@ fn merge_state(
         }
         _ => unreachable!("merged states come from the same aggregate"),
     }
+    Ok(())
+}
+
+/// The value a `min` or `max` holds from now on. Its text or list is retained; the value itself is
+/// part of its group.
+fn keep_one(held: &mut Option<Val>, value: Val, budget: &Budget<'_>) -> Result<(), ExecError> {
+    let payload = |v: &Val| v.bytes() - std::mem::size_of::<Val>();
+    let old = held.take().map_or(0, |old| payload(&old));
+    budget.release(old);
+    budget.retain(payload(&value))?;
+    *held = Some(value);
     Ok(())
 }
 
@@ -1794,18 +1986,15 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
     let number = |v: &Val| match v {
         Val::Int(i) => Ok(*i as f64),
         Val::Float(f) => Ok(*f),
-        other => Err(ExecError::Semantic(format!(
-            "numeric aggregate does not accept {}",
-            other.type_name()
-        ))),
+        other => Err(ExecError::statement(
+            TYPE,
+            format!("numeric aggregate does not accept {}", other.type_name()),
+        )),
     };
     match state {
         AggState::Count(n) => *n += 1,
         AggState::Sum { int, float, floats } => match value {
-            Val::Int(i) if !*floats => match int.checked_add(i) {
-                Some(total) => *int = total,
-                None => return Err(ExecError::Semantic("integer overflow in sum".into())),
-            },
+            Val::Int(i) if !*floats => *int += i128::from(i),
             other => {
                 if !*floats {
                     *float = *int as f64;
@@ -1823,7 +2012,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_lt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Max(current) => {
@@ -1831,7 +2020,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_gt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Collect(items) => {
@@ -1909,7 +2098,10 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
             if floats {
                 Val::Float(float)
             } else {
-                Val::Int(int)
+                Val::Int(
+                    i64::try_from(int)
+                        .map_err(|_| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?,
+                )
             }
         }
         AggState::Avg { sum, n } => {
@@ -1920,7 +2112,7 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
             }
         }
         AggState::Min(v) | AggState::Max(v) => v.unwrap_or(Val::Null),
-        AggState::Collect(items) => Val::List(items),
+        AggState::Collect(items) => Val::List(items.into()),
         AggState::Discrete(mut items) => {
             let fraction = percentile_fraction(spec, ctx)?;
             if items.is_empty() {
@@ -1938,20 +2130,25 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
                 if items.is_empty() {
                     return Ok(Val::Null);
                 }
-                items.sort_by(f64::total_cmp);
+                items.sort_unstable_by(f64::total_cmp);
                 let position = fraction * (items.len() - 1) as f64;
                 let (low, high) = (position.floor() as usize, position.ceil() as usize);
                 Val::Float(items[low] + (items[high] - items[low]) * (position - low as f64))
             }
             func => {
-                let sample = func == "stdev";
-                if items.len() < usize::from(sample) + 1 {
-                    return Ok(Val::Float(0.0));
+                // Welford: a sum divided at the end rounds, and equal values got a deviation.
+                let (mut n, mut mean, mut squares) = (0.0, 0.0, 0.0);
+                for x in items {
+                    n += 1.0;
+                    let delta = x - mean;
+                    mean += delta / n;
+                    squares += delta * (x - mean);
                 }
-                let n = items.len() as f64;
-                let mean = items.iter().sum::<f64>() / n;
-                let squares = items.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
-                Val::Float((squares / if sample { n - 1.0 } else { n }).sqrt())
+                match n {
+                    0.0 => Val::Null,
+                    1.0 => Val::Float(0.0),
+                    _ => Val::Float((squares / if func == "stdev" { n - 1.0 } else { n }).sqrt()),
+                }
             }
         },
     })
@@ -1977,11 +2174,12 @@ fn percentile_fraction(spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<f64, Exe
     {
         Some(Value::Int(i)) => i as f64,
         Some(Value::Float(f)) => f,
-        _ => return Err(ExecError::Semantic("percentile needs a number".into())),
+        _ => return Err(ExecError::statement(TYPE, "percentile needs a number")),
     };
     if !(0.0..=1.0).contains(&fraction) {
-        return Err(ExecError::Semantic(
-            "percentile must be between 0.0 and 1.0".into(),
+        return Err(ExecError::statement(
+            ARGUMENT,
+            "percentile must be between 0.0 and 1.0",
         ));
     }
     Ok(fraction)
@@ -2004,29 +2202,92 @@ fn label_hidden(ctx: &Context<'_, '_>, label: &str) -> Result<bool, Flow> {
         .label_hidden(ty.id, |tables| policy.reads_tables(tables))?)
 }
 
-/// A pattern with an unbound node of a hidden label matches nothing.
+/// A pattern with an unbound node of a hidden label matches nothing. `false` also when an
+/// expression evaluated on the way to that node could fail: a label with nothing in it and one
+/// whose nodes are hidden another way must not differ in whether it does.
 fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     if ctx.visibility.is_none_or(|p| !p.tables_engaged()) {
         return Ok(false);
     }
+    let mut nodes = vec![];
     for step in steps {
-        let node = match &step.kind {
-            StepKind::Anchor(node) => node,
-            StepKind::Expand(expand) => &expand.to,
-            StepKind::Path { .. } | StepKind::Shortest(_) => continue,
+        let (node, rel_props, anchor) = match &step.kind {
+            StepKind::Anchor(node) => (node, [].as_slice(), true),
+            StepKind::Expand(expand) => (&expand.to, expand.rel_props.as_slice(), false),
+            StepKind::Path { .. } => continue,
+            StepKind::Shortest(_) => return Ok(false),
         };
+        nodes.push(node.slot);
+        let safe = |e: &Expr| safe_value(ctx, &nodes, e);
         if !node.bound {
             for label in &node.labels {
                 if label_hidden(ctx, label)? {
-                    return Ok(true);
+                    return Ok(!anchor || node.access.values().into_iter().all(safe));
                 }
             }
+        }
+        if !node.props.iter().chain(rel_props).all(|(_, e)| safe(e))
+            || !step.filters.iter().all(|test| safe_test(ctx, &nodes, test))
+        {
+            return Ok(false);
+        }
+        if let StepKind::Expand(expand) = &step.kind {
+            nodes.extend(expand.length.is_none().then_some(expand.rel));
         }
     }
     Ok(false)
 }
 
-fn run_match(
+/// Whether evaluating `e` cannot fail in a transaction that wrote nothing. `element` tells the
+/// variables that are null, a node or a relationship.
+pub(super) fn cannot_fail(e: &Expr, element: &dyn Fn(&str) -> bool) -> bool {
+    match e {
+        Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Prop(base, _) => matches!(base.as_ref(), Expr::Var(v) if element(v)),
+        Expr::Call { name, args, .. } => {
+            name == "coalesce" && args.iter().all(|e| cannot_fail(e, element))
+        }
+        _ => false,
+    }
+}
+
+/// Whether evaluating `e` cannot fail: a value given, or a property of one of the `elements`.
+fn safe_value(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    match e {
+        Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Prop(base, _) => {
+            matches!(base.as_ref(), Expr::Var(v) if ctx.vars.slot(v).is_some_and(|s| elements.contains(&s)))
+        }
+        Expr::List(items) => items.iter().all(|e| safe_value(ctx, elements, e)),
+        _ => false,
+    }
+}
+
+/// The same of a condition.
+fn safe_test(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    let value = |e: &Expr| safe_value(ctx, elements, e);
+    match e {
+        Expr::Cmp(a, _, b) => value(a) && value(b),
+        Expr::Text(a, op, b) => *op != TextOp::Regex && value(a) && value(b),
+        Expr::IsNull(e, _) => value(e),
+        Expr::In(a, b) => {
+            let list = match b.as_ref() {
+                Expr::List(_) => value(b),
+                Expr::Literal(list) => matches!(list, Value::List(_)),
+                Expr::Param(name) => matches!(ctx.params.get(name), Some(Value::List(_))),
+                _ => false,
+            };
+            list && value(a)
+        }
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
+            safe_test(ctx, elements, a) && safe_test(ctx, elements, b)
+        }
+        Expr::Not(e) => safe_test(ctx, elements, e),
+        _ => false,
+    }
+}
+
+pub(super) fn run_match(
     ctx: &Context<'_, '_>,
     plan: &MatchPlan,
     row: Row,
@@ -2041,14 +2302,14 @@ fn run_match(
     }
     if !plan.optional {
         return if pre && !match_hidden(ctx, &plan.steps)? {
-            steps(ctx, &plan.steps, row, emit)
+            match_steps(ctx, plan, row, emit)
         } else {
             Ok(())
         };
     }
     let mut found = false;
     if pre {
-        steps(ctx, &plan.steps, row.clone(), &mut |row| {
+        match_steps(ctx, plan, row.clone(), &mut |row| {
             found = true;
             emit(row)
         })?;
@@ -2063,8 +2324,57 @@ fn run_match(
     Ok(())
 }
 
-fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool, ExecError> {
-    for test in &step.filters {
+/// Every step of a `MATCH`, for one row.
+fn match_steps(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    match super::meet::run(ctx, plan, row, emit)? {
+        Some(row) => steps(ctx, &plan.steps, row, emit),
+        None => Ok(()),
+    }
+}
+
+/// The steps `range` of a `MATCH` that is not optional, for a row the steps before went through.
+pub(super) fn match_to(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    range: std::ops::Range<usize>,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if range.start == 0 {
+        for test in &plan.pre {
+            if !predicate(test, &row, ctx)? {
+                return Ok(());
+            }
+        }
+        if match_hidden(ctx, &plan.steps)? {
+            return Ok(());
+        }
+    }
+    steps(ctx, &plan.steps[range], row, emit)
+}
+
+/// The rest of such a `MATCH`.
+pub(super) fn match_from(
+    ctx: &Context<'_, '_>,
+    plan: &MatchPlan,
+    from: usize,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    steps(ctx, &plan.steps[from..], row, emit)
+}
+
+pub(super) fn filters_pass(
+    ctx: &Context<'_, '_>,
+    filters: &[Expr],
+    row: &[Val],
+) -> Result<bool, ExecError> {
+    for test in filters {
         if !predicate(test, row, ctx)? {
             return Ok(false);
         }
@@ -2072,7 +2382,12 @@ fn filters_pass(ctx: &Context<'_, '_>, step: &Step, row: &[Val]) -> Result<bool,
     Ok(true)
 }
 
-fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) -> Result<(), Flow> {
+pub(super) fn steps(
+    ctx: &Context<'_, '_>,
+    list: &[Step],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
     let Some((step, rest)) = list.split_first() else {
         return emit(row);
     };
@@ -2084,8 +2399,9 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             return scan_edges(ctx, node, scan, row, rest, emit);
         }
     }
+    let filters = &step.filters;
     let mut next = |row: Row| -> Result<(), Flow> {
-        if filters_pass(ctx, step, &row)? {
+        if filters_pass(ctx, filters, &row)? {
             steps(ctx, rest, row, emit)
         } else {
             Ok(())
@@ -2093,10 +2409,23 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
     };
     match &step.kind {
         // The anchor tests the step's filters on its own row before copying it.
-        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, &mut |row| {
+        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, None, &mut |row| {
             steps(ctx, rest, row, emit)
         }),
-        StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
+        StepKind::Expand(expand) => match super::onward::follow(ctx, expand, rest.len()) {
+            None => expand_from(ctx, expand, filters, row, None, &mut |row| {
+                steps(ctx, rest, row, emit)
+            }),
+            Some(on) => expand_from(ctx, expand, filters, row, Some(&on), &mut |row| {
+                if on.whole.get() {
+                    return emit(row);
+                }
+                steps(ctx, rest, row, &mut |row| {
+                    on.note(&row);
+                    emit(row)
+                })
+            }),
+        },
         StepKind::Shortest(shortest) => super::shortest::step(ctx, shortest, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
@@ -2113,6 +2442,139 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             next(row)
         }
     }
+}
+
+/// What a property index is asked for one row.
+enum Lookup<'p> {
+    Eq(&'p str, Value),
+    Has(&'p str, Value),
+    Range(&'p str, Option<Value>, Option<Value>),
+    /// Asked for a node, relationship or path, which no index holds.
+    Entity,
+}
+
+impl<'p> Lookup<'p> {
+    /// `None` when `access` compares with null, which no node passes.
+    fn new(
+        ctx: &Context<'_, '_>,
+        access: &'p Access,
+        row: &[Val],
+    ) -> Result<Option<Self>, ExecError> {
+        let mut entity = false;
+        let mut value = |e: &Expr| match eval(e, row, ctx)? {
+            found if found.has_entity() => {
+                entity = true;
+                Ok(Value::Bool(false))
+            }
+            found => found.into_value(),
+        };
+        let lookup = match access {
+            Access::IndexEq(field, e) => Lookup::Eq(field, value(e)?),
+            Access::IndexHas(field, e) => Lookup::Has(field, value(e)?),
+            Access::IndexRange {
+                field,
+                lower,
+                upper,
+            } => {
+                let mut bound = |b: &Option<(Expr, bool)>| b.as_ref().map(|(e, _)| value(e));
+                Lookup::Range(field, bound(lower).transpose()?, bound(upper).transpose()?)
+            }
+            _ => unreachable!("not an index lookup"),
+        };
+        Ok(match &lookup {
+            _ if entity => Some(Lookup::Entity),
+            Lookup::Eq(_, Value::Null) | Lookup::Has(_, Value::Null) => None,
+            Lookup::Range(_, Some(Value::Null), _) | Lookup::Range(_, _, Some(Value::Null)) => None,
+            _ => Some(lookup),
+        })
+    }
+
+    /// `false`, without a visit, when no ready index can answer.
+    fn visit(
+        &self,
+        ctx: &Context<'_, '_>,
+        ty: &brainwire_core::schema::NodeType,
+        visit: &mut dyn FnMut(NodeId) -> Result<(), Flow>,
+    ) -> Result<bool, Flow> {
+        match self {
+            Lookup::Entity => Ok(false),
+            Lookup::Eq(field, value) => {
+                store::visit_by_indexed_property(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Has(field, value) => {
+                store::visit_by_list_element(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Range(field, lower, upper) => {
+                let (lower, upper) = (lower.as_ref(), upper.as_ref());
+                store::visit_index_range(ctx.txn, ty, field, lower, upper, None, visit)
+            }
+        }
+    }
+}
+
+/// Whether the index of `node`, asked for a constant, cannot answer or names more nodes than
+/// `most` says of how many the label has. Counts no further than that. For a page of `page`
+/// rows (0: not a page) the last of them must also be among the label's first nodes: a value
+/// is named in id order, and one that only the newest nodes hold ends a walk in order last.
+pub(super) fn wide_lookup(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    page: u64,
+    most: impl FnOnce(u64) -> u64,
+) -> Result<bool, ExecError> {
+    let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
+    let bound = |b: &Option<(Expr, bool)>| b.as_ref().is_none_or(|(e, _)| constant(e));
+    match &node.access {
+        Access::IndexEq(_, e) | Access::IndexHas(_, e) if constant(e) => {}
+        Access::IndexRange { lower, upper, .. } if bound(lower) && bound(upper) => {}
+        _ => return Ok(false),
+    }
+    let [label] = node.labels.as_slice() else {
+        return Ok(false);
+    };
+    let (Some(ty), Some(counts)) = (ctx.catalog.node_type(label), ctx.txn.counts()?) else {
+        return Ok(false);
+    };
+    let Some(lookup) = Lookup::new(ctx, &node.access, &[])? else {
+        return Ok(false);
+    };
+    let most = most(counts.nodes.get(&ty.id).copied().unwrap_or(0));
+    let (mut seen, mut early) = (0, true);
+    let counted = lookup.visit(ctx, ty, &mut |id| {
+        ctx.budget.tick()?;
+        seen += 1;
+        if seen == page {
+            early = id.seq() <= most.saturating_mul(2);
+        }
+        if seen > most || !early {
+            return Err(Flow::Stop);
+        }
+        Ok(())
+    });
+    match counted {
+        Ok(answered) => Ok(!answered),
+        Err(Flow::Stop) => Ok(early),
+        Err(Flow::Error(error)) => Err(error),
+    }
+}
+
+/// Whether the label read in entity id order fills the page of `projection` before the index of
+/// `node` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads about
+/// `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
+/// Asked only for a list, which had no index before: a value or a range is often a run of ids
+/// (the newest rows), and the walk passes the nodes of every other label too.
+pub(super) fn label_first(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    projection: &ProjectPlan,
+) -> bool {
+    let rows = |e: &Option<Expr>| e.as_ref().map_or(Ok(0), |e| eval::limit(e, ctx));
+    let (Ok(skip), Ok(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
+        return false; // raised where the page is cut
+    };
+    let page = skip.saturating_add(limit) as u64;
+    let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
+    wide_lookup(ctx, node, page, most).unwrap_or(false)
 }
 
 /// Probe only when an index supplies a conservative set of physical edges.
@@ -2195,6 +2657,8 @@ fn scan_relationship_index(
         return Ok(false);
     };
     let _scope = ctx.budget.scope();
+    // The one copy of the row at a time below, hidden candidate or not.
+    ctx.budget.row(row)?;
     let value = eval(expr, row, ctx)?.into_value()?;
     let mut equality = None;
     let mut lower = None;
@@ -2241,13 +2705,18 @@ fn scan_relationship_index(
                     other,
                     id,
                 };
-                try_edge(ctx, expand, &row, from, edge, cf, &mut |row| {
-                    if filters_pass(ctx, expand_step, &row)? {
-                        steps(ctx, after, row, emit)
-                    } else {
-                        Ok(())
-                    }
-                })
+                let filters = &expand_step.filters;
+                try_edge(
+                    ctx,
+                    expand,
+                    filters,
+                    &mut row,
+                    from,
+                    edge,
+                    cf,
+                    None,
+                    &mut |row| steps(ctx, after, row, emit),
+                )
             };
             if matches!(expand.direction, Direction::Out | Direction::Both) {
                 orientation(source, target, Cf::Out)?;
@@ -2300,7 +2769,7 @@ fn scan_edges(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     expand: &Expand,
-    row: Row,
+    mut row: Row,
     rest: &[Step],
     emit: &mut Emit<'_>,
 ) -> Result<(), Flow> {
@@ -2338,17 +2807,22 @@ fn scan_edges(
             ctx.budget.row(&row)?;
         }
         if cf == Cf::Out {
-            graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value);
+            graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value, false);
         }
-        let mut row = row.clone();
+        let row = &mut row;
         row[node.slot] = Val::Node(owner);
-        try_edge(ctx, expand, &row, owner, edge, cf, &mut |row| {
-            if filters_pass(ctx, expand_step, &row)? {
-                steps(ctx, after, row, emit)
-            } else {
-                Ok(())
-            }
-        })
+        let filters = &expand_step.filters;
+        try_edge(
+            ctx,
+            expand,
+            filters,
+            row,
+            owner,
+            edge,
+            cf,
+            None,
+            &mut |row| steps(ctx, after, row, emit),
+        )
     };
     let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
     if let Some(label) = node.labels.first() {
@@ -2443,15 +2917,16 @@ pub(super) fn node_ok(
     id: NodeId,
     row: &[Val],
 ) -> Result<bool, ExecError> {
-    node_ok_with_value(ctx, node, id, row, None)
+    node_ok_judged(ctx, node, id, row, false)
 }
 
-fn node_ok_with_value(
+/// `judged`: the caller already found the node visible in this same context.
+fn node_ok_judged(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     id: NodeId,
     row: &[Val],
-    _value: Option<&[u8]>,
+    judged: bool,
 ) -> Result<bool, ExecError> {
     if !node.labels.is_empty() {
         let label = graph::label_of(ctx, id)?;
@@ -2460,7 +2935,7 @@ fn node_ok_with_value(
         }
     }
     let visibility_checked = !node.bound && ctx.visibility.is_some();
-    if visibility_checked && !graph::visible(ctx, id)? {
+    if visibility_checked && !judged && !graph::visible(ctx, id)? {
         return Ok(false);
     }
     // Raw-row retention can consume headroom needed by later projections.
@@ -2600,6 +3075,15 @@ fn prefetch_unwind_keys(
             .collect()
     });
     ids.retain(|id| !cache.2.borrow().contains_key(id));
+    if ctx.visibility.is_some() {
+        let mut seen = Vec::with_capacity(ids.len());
+        for id in ids {
+            if graph::visible(ctx, id)? {
+                seen.push(id);
+            }
+        }
+        ids = seen;
+    }
     let mut bytes = 0usize;
     let mut full = false;
     for chunk in ids.chunks(ROW_BATCH) {
@@ -2634,17 +3118,21 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
     }
 }
 
+/// Binds `node` to each candidate of its access path, or of `walk` in its place.
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     filters: &[Expr],
     row: Row,
+    walk: Option<Walk<'_>>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     if matches!(node.access, Access::Empty) {
         return Ok(());
     }
     // One reusable row with the candidate bound: a node the filters reject costs no copy.
+    let _scratch = ctx.budget.scope();
+    ctx.budget.row(&row)?;
     let scratch = std::cell::RefCell::new(row.clone());
     // Set while a restricted reader's scan hands over a node it already judged visible.
     let judged = std::cell::Cell::new(false);
@@ -2655,7 +3143,7 @@ fn anchor(
             if judged.get() {
                 graph::preset_visible(ctx, id);
             }
-            if !node_ok_with_value(ctx, node, id, &row, value)? {
+            if !node_ok_judged(ctx, node, id, &row, judged.get())? {
                 return Ok(());
             }
             let row = {
@@ -2673,11 +3161,15 @@ fn anchor(
         };
         bind_node(ctx, node, id, value, rest)
     };
+    if let Some(walk) = walk {
+        return walk(&mut candidate);
+    }
     let ty = node
         .labels
         .first()
         .map(|label| ctx.catalog.node_type(label).expect("validated label"));
-    let scan = |candidate: &mut NodeCandidate<'_>| -> Result<(), Flow> {
+    // The label, or every one when none is named, without those the reader may not know of.
+    let types = || -> Result<Vec<TypeId>, Flow> {
         let mut types: Vec<TypeId> = Vec::new();
         for t in ty
             .into_iter()
@@ -2687,6 +3179,9 @@ fn anchor(
                 types.push(t.id);
             }
         }
+        Ok(types)
+    };
+    let scan = |candidate: &mut NodeCandidate<'_>| -> Result<(), Flow> {
         let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
         let first = match &node.access {
             Access::IdRange(Some(bound)) => match eval(bound, &row, ctx)? {
@@ -2696,16 +3191,21 @@ fn anchor(
             _ => 0,
         };
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
-        let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
-        for ty in types {
+        let policy = ctx.visibility;
+        for ty in types()? {
             let (lo, hi) = owner_range(ty, partition)?;
             let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
                 store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
                     let _scope = ctx.budget.scope();
-                    if !store::node_acl_bytes_visible::<ExecError>(bytes, acl, policy, |b| {
-                        ctx.budget.charge(b)
-                    })? {
+                    if !store::node_acl_bytes_visible::<ExecError>(
+                        ctx.catalog,
+                        id,
+                        bytes,
+                        acl,
+                        policy,
+                        |b| ctx.budget.charge(b),
+                    )? {
                         return Ok(());
                     }
                     judged.set(true);
@@ -2736,37 +3236,40 @@ fn anchor(
                 next(row)
             }
             Val::Null => Ok(()),
-            other => Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            other => Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into()),
         },
         Access::Scan | Access::IdRange(_) => scan(&mut candidate),
+        // A worker was given a part of the label: the index names too much of it.
+        _ if ctx.partition.is_some_and(|(slot, _, _)| slot == node.slot) => scan(&mut candidate),
         Access::EntityEq(expr) => {
-            let ty = ty.expect("entity access has a label");
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
-            let cached = ctx.cache.and_then(|cache| {
-                let by_type = cache.1.borrow();
-                by_type.get(&ty.id)?.get(entity_id.as_str()).copied()
-            });
-            let found = match cached {
-                Some(found) => found,
-                None => store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)?,
-            };
-            if let Some(id) = found {
-                // The borrow ends before `candidate` runs the rest of the query.
-                let row = ctx
-                    .cache
-                    .and_then(|cache| cache.2.borrow().get(&id).cloned());
-                candidate(id, row.as_deref())?;
+            for ty in types()? {
+                let cached = ctx.cache.and_then(|cache| {
+                    let by_type = cache.1.borrow();
+                    by_type.get(&ty)?.get(entity_id.as_str()).copied()
+                });
+                let found = match cached {
+                    Some(found) => found,
+                    None => store::find_typed_entity_id(ctx.txn, &entity_id, ty)?,
+                };
+                if let Some(id) = found {
+                    // The borrow ends before `candidate` runs the rest of the query.
+                    let row = ctx
+                        .cache
+                        .and_then(|cache| cache.2.borrow().get(&id).cloned());
+                    candidate(id, row.as_deref())?;
+                }
             }
             Ok(())
         }
         Access::EntityIn(expr) => {
-            let ty = ty.expect("entity access has a label");
+            let types = types()?;
             let _input_scope = ctx.budget.scope();
             let Val::List(items) = eval(expr, &row, ctx)? else {
                 return Ok(());
@@ -2782,13 +3285,15 @@ fn anchor(
             let mut ids = BTreeSet::new();
             let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
             let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
-                store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
-                    if !ids.contains(&id) {
-                        ctx.budget.charge(128)?;
-                        ids.insert(id);
-                    }
-                    Ok(())
-                })?;
+                for &ty in &types {
+                    store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty, |id| {
+                        if !ids.contains(&id) && graph::visible(ctx, id)? {
+                            ctx.budget.charge(128)?;
+                            ids.insert(id);
+                        }
+                        Ok(())
+                    })?;
+                }
                 pending.clear();
                 Ok(())
             };
@@ -2815,6 +3320,7 @@ fn anchor(
             }
             flush(&mut pending)?;
             let ids: Vec<NodeId> = ids.into_iter().collect();
+            judged.set(true);
             for chunk in ids.chunks(ROW_BATCH) {
                 store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
@@ -2851,23 +3357,39 @@ fn anchor(
                 (None, Some(p)) => p.clone(),
                 (None, None) => String::new(),
             };
-            store::visit_entities_from::<Flow>(ctx.txn, &from, |entity_id, node_ty, id| {
-                if upper.as_deref().is_some_and(|u| entity_id > u)
-                    || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
-                {
-                    return Ok(false);
-                }
-                if node_ty == ty.id {
-                    candidate(id, None)?;
-                }
-                Ok(true)
-            })
+            // The key of a node made without an id starts with `~`. Its id reads as null, which
+            // no bound takes and which comes after every text.
+            let open = lower.is_none() && upper.is_none() && prefix.is_none();
+            let (named, after) = ("~", "\u{7f}");
+            let parts = [
+                (from.as_str(), Some(named)),
+                (from.as_str().max(after), None),
+                (named, Some(after)),
+            ];
+            for (start, end) in &parts[..if open { 3 } else { 2 }] {
+                store::visit_entities_from::<Flow>(ctx.txn, start, |entity_id, node_ty, id| {
+                    if end.is_some_and(|end| entity_id >= end)
+                        || upper.as_deref().is_some_and(|u| entity_id > u)
+                        || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
+                    {
+                        return Ok(false);
+                    }
+                    if node_ty == ty.id {
+                        candidate(id, None)?;
+                    }
+                    Ok(true)
+                })?;
+            }
+            Ok(())
         }
         Access::IndexEq(field, expr) => {
             let ty = ty.expect("index access has a label");
             let value = eval(expr, &row, ctx)?;
             if value.is_null() {
                 return Ok(());
+            }
+            if value.has_entity() {
+                return scan(&mut candidate);
             }
             let value = value.into_value()?;
             // The ids of one value ascend: past a handful, their rows are read by one iterator
@@ -2905,7 +3427,8 @@ fn anchor(
             let mut items = items.into_iter();
             while let Some(item) = items.next() {
                 ctx.budget.tick()?;
-                if item.is_null() {
+                // No property equals a node, a relationship or a path.
+                if item.is_null() || item.has_entity() {
                     continue;
                 }
                 let key_bytes = item
@@ -2931,7 +3454,8 @@ fn anchor(
                 let ready =
                     store::visit_by_indexed_property::<Flow>(ctx.txn, ty, field, &value, |id| {
                         ctx.budget.tick()?;
-                        if !ids.contains(&id) {
+                        // Only what the reader sees counts against its limit.
+                        if !ids.contains(&id) && graph::visible(ctx, id)? {
                             // Include tree-node/allocation overhead before insertion.
                             ctx.budget.charge(128)?;
                             ids.insert(id);
@@ -2949,39 +3473,74 @@ fn anchor(
                     return scan(&mut candidate);
                 }
             }
+            judged.set(true);
             for id in ids {
                 candidate(id, None)?;
             }
             Ok(())
         }
-        Access::IndexRange {
-            field,
-            lower,
-            upper,
-        } => {
+        Access::IndexHas(..) | Access::IndexRange { .. } => {
             let ty = ty.expect("index access has a label");
-            let bound = |b: &Option<(Expr, bool)>| -> Result<Option<Value>, ExecError> {
-                b.as_ref()
-                    .map(|(e, _)| eval(e, &row, ctx)?.into_value())
-                    .transpose()
+            let Some(lookup) = Lookup::new(ctx, &node.access, &row)? else {
+                return Ok(());
             };
-            let (lower, upper) = (bound(lower)?, bound(upper)?);
-            if matches!(lower, Some(Value::Null)) || matches!(upper, Some(Value::Null)) {
+            let visit = |f: &mut dyn FnMut(NodeId) -> Result<(), Flow>| lookup.visit(ctx, ty, f);
+            if matches!(&lookup, Lookup::Range(_, lower, upper) if matches!(lower.as_ref().or(upper.as_ref()), Some(Value::Str(_))))
+            {
+                if !visit(&mut |id| candidate(id, None))? {
+                    return scan(&mut candidate);
+                }
                 return Ok(());
             }
-            let ready = store::visit_index_range::<Flow>(
-                ctx.txn,
-                ty,
-                field,
-                lower.as_ref(),
-                upper.as_ref(),
-                None,
-                |id| candidate(id, None),
-            )?;
-            if !ready {
-                return scan(&mut candidate);
+            // Numbers, dates, times and list elements: read the rows in id order, a batch at a time. A range that holds a
+            // large part of the label costs more by index than by a scan.
+            const BATCH: usize = 16 * 1024;
+            const ROW_BATCH: usize = 128;
+            const SCAN_SHARE: u64 = 4;
+            let _input_scope = ctx.budget.scope();
+            ctx.budget.charge(BATCH * std::mem::size_of::<NodeId>())?;
+            let mut ids: Vec<NodeId> = Vec::new();
+            let mut wide = None;
+            let mut flush = |ids: &mut Vec<NodeId>| -> Result<(), Flow> {
+                ids.sort_unstable();
+                for chunk in ids.chunks(ROW_BATCH) {
+                    store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
+                }
+                ids.clear();
+                Ok(())
+            };
+            let result = visit(&mut |id| {
+                ctx.budget.tick()?;
+                if ids.len() == BATCH {
+                    if wide.is_none() {
+                        let nodes = ctx.txn.counts()?;
+                        let nodes = nodes.and_then(|c| c.nodes.get(&ty.id).copied());
+                        let mut left = nodes.map_or(u64::MAX, |n| n / SCAN_SHARE);
+                        let counted = visit(&mut |_| {
+                            ctx.budget.tick()?;
+                            left = left.checked_sub(1).ok_or(Flow::Stop)?;
+                            Ok(())
+                        });
+                        wide = Some(match counted {
+                            Ok(_) => false,
+                            Err(Flow::Stop) => true,
+                            Err(error) => return Err(error),
+                        });
+                    }
+                    if wide == Some(true) {
+                        return Err(Flow::Stop);
+                    }
+                    flush(&mut ids)?;
+                }
+                ids.push(id);
+                Ok(())
+            });
+            match result {
+                Err(Flow::Stop) if wide == Some(true) => scan(&mut candidate),
+                Ok(false) => scan(&mut candidate),
+                Ok(true) => flush(&mut ids),
+                Err(error) => Err(error),
             }
-            Ok(())
         }
         Access::IndexPrefix(field, expr) => {
             let ty = ty.expect("index access has a label");
@@ -3014,6 +3573,7 @@ fn anchor(
                 },
                 _ => return Ok(()),
             };
+            let id = graph::stored_id(ctx, id);
             if ty.is_some_and(|ty| ty.id != id.type_id())
                 || !ctx.catalog.node_types.iter().any(|t| t.id == id.type_id())
                 || !store::node_exists(ctx.txn, id)?
@@ -3073,43 +3633,368 @@ pub(super) fn rel_props_ok(
     Ok(true)
 }
 
-/// Try one adjacency entry of `from`; binds the relationship and target.
-fn try_edge(
+/// Whether `expand` may end on `other` over `rel`. The properties of a visible end are asked for
+/// only over a relationship the reader sees too: asking can fail.
+fn hop_ok(
     ctx: &Context<'_, '_>,
     expand: &Expand,
+    other: NodeId,
+    rel: &Relationship,
     row: &[Val],
+) -> Result<bool, ExecError> {
+    Ok(
+        (expand.to.props.is_empty() || graph::edge_visible(ctx, rel)?)
+            && node_ok(ctx, &expand.to, other, row)?
+            && rel_props_ok(ctx, &expand.rel_props, rel, row)?,
+    )
+}
+
+/// Whether the node just bound is past the page that its rows are put on.
+fn past_page(ctx: &Context<'_, '_>, page: &Page, row: &[Val]) -> Result<bool, ExecError> {
+    let Some(cache) = ctx.cache else {
+        return Ok(false);
+    };
+    let last = cache.12.borrow();
+    let Some((of, last)) = last.as_ref() else {
+        return Ok(false);
+    };
+    if !std::ptr::eq(&**of, page) {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return Ok(false);
+    }
+    let _scope = ctx.budget.scope();
+    let key = eval(&page.key, row, ctx)?;
+    let by = super::val::sort_cmp(last, &key);
+    let past = match page.descending {
+        true => by.is_gt(),
+        false => by.is_lt(),
+    };
+    #[cfg(test)]
+    hop_tests::PAST.set(hop_tests::PAST.get() + usize::from(past));
+    Ok(past)
+}
+
+/// Try one adjacency entry of `from`: binds the relationship and target in a copy of `row` that
+/// passes `filters`. An error may leave them in `row`.
+/// `value` is the stored row of the target when the caller has it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_edge(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
     from: NodeId,
     edge: EdgeRef,
     cf: Cf,
+    value: Option<&[u8]>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     let rel = relationship(from, &edge, cf);
     if rel_used(row, &expand.distinct_from, &rel) {
         return Ok(());
     }
-    if expand.to.bound
-        && (row[expand.to.slot] != Val::Node(edge.other)
-            || !node_ok(ctx, &expand.to, edge.other, row)?)
-    {
+    if expand.to.bound && row[expand.to.slot] != Val::Node(edge.other) {
         return Ok(());
     }
     let mut rest = || {
-        if !expand.to.bound && !node_ok(ctx, &expand.to, edge.other, row)? {
+        if !hop_ok(ctx, expand, edge.other, &rel, row)? {
             return Ok(());
         }
-        if !rel_props_ok(ctx, &expand.rel_props, &rel, row)? {
-            return Ok(());
+        // The conditions are asked of the row as it is, which is copied when it passes.
+        let end = match expand.counted {
+            true => Val::Int(1),
+            false => Val::Node(edge.other),
+        };
+        let slots = [(expand.rel, Val::Rel(rel)), (expand.to.slot, end)];
+        let before = slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+        let mut passes = filters_pass(ctx, filters, row)?;
+        if let (true, Some(page)) = (passes, &expand.page) {
+            passes = !past_page(ctx, page, row)?;
         }
-        let mut next_row = row.to_vec();
-        next_row[expand.rel] = Val::Rel(rel);
-        next_row[expand.to.slot] = Val::Node(edge.other);
-        next(next_row)
+        let copy = match passes {
+            // Each hop of a pattern keeps its row until the hops after it are done, so a long
+            // pattern holds hops times slots: the caller's scope gives it back.
+            true => ctx.budget.row(row).map(|()| Some(row.to_vec()))?,
+            false => None,
+        };
+        for (slot, value) in before.into_iter().rev() {
+            row[slot] = value;
+        }
+        #[cfg(test)]
+        hop_tests::COPIED.set(hop_tests::COPIED.get() + usize::from(copy.is_some()));
+        copy.map_or(Ok(()), &mut *next)
     };
     if expand.to.bound {
         rest()
     } else {
-        bind_node(ctx, &expand.to, edge.other, None, rest)
+        bind_node(ctx, &expand.to, edge.other, value, rest)
     }
+}
+
+/// Edges whose targets are read together, and the bytes of rows above which that stops: they are
+/// held while the pipeline runs.
+const HOP_BATCH: usize = 32;
+const HOP_BATCH_FROM: usize = 4;
+const HOP_BATCH_BYTES: usize = 128 << 10;
+
+/// The relationships that the hops after `expand` take from the nodes of `held`, and from the
+/// nodes those come to, read together: they are in memory when each node asks for its own.
+/// Whether some were not before.
+fn read_ahead(ctx: &Context<'_, '_>, expand: &Expand, held: &[(EdgeRef, Cf)]) -> bool {
+    /// Nodes read for at once.
+    const MOST: usize = 8 * HOP_BATCH;
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return false;
+    }
+    #[cfg(test)]
+    hop_tests::AHEAD.set(hop_tests::AHEAD.get() + 1);
+    let mut nodes: Vec<NodeId> = held.iter().map(|(edge, _)| edge.other).collect();
+    let mut any = false;
+    for (at, hop) in expand.then.iter().enumerate() {
+        let (direction, types) = hop;
+        let seen = |node: &NodeId| {
+            !super::hybrid::is_virtual(*node)
+                && (ctx.visibility.is_none() || matches!(graph::visible(ctx, *node), Ok(true)))
+        };
+        nodes.retain(seen);
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes.truncate(MOST);
+        if nodes.len() < 2 {
+            return any;
+        }
+        let families: &[Cf] = match direction {
+            Direction::Out => &[Cf::Out],
+            Direction::In => &[Cf::In],
+            Direction::Both => &[Cf::Out, Cf::In],
+        };
+        let (mut ends, mut read) = (vec![], false);
+        for &cf in families {
+            read |= store::read_edges_ahead(ctx.txn, cf, &nodes, types, &mut ends);
+        }
+        any |= read;
+        // What a chain goes on to is in memory too, most likely.
+        if !read && expand.then.get(at + 1) == Some(hop) {
+            return any;
+        }
+        nodes = ends;
+    }
+    any
+}
+
+/// Leaves out of `held` the relationships that `expand` does not take, so that only what follows
+/// from the others is read ahead. One whose conditions fail stays, with all after it: the error
+/// is raised when, and if, it is come to. Nothing is written while a `MATCH` runs, so the
+/// conditions of a [`Expand::plain`] hop answer the same when they are asked again.
+fn sift(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
+    from: NodeId,
+    held: &mut Vec<(EdgeRef, Cf)>,
+) {
+    #[cfg(test)]
+    if hop_tests::OFF.get() {
+        return;
+    }
+    #[cfg(test)]
+    hop_tests::SIFTED.set(hop_tests::SIFTED.get() + 1);
+    let mut passes = Vec::with_capacity(held.len());
+    let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
+    let _ = ctx.txn.with_node_rows::<Flow>(&ids, |at, value| {
+        ctx.budget.tick()?;
+        let _scope = ctx.budget.scope();
+        let (edge, cf) = held[at];
+        let rel = relationship(from, &edge, cf);
+        let judge = || {
+            if !hop_ok(ctx, expand, edge.other, &rel, row)? {
+                return Ok(false);
+            }
+            let slots = [
+                (expand.rel, Val::Rel(rel)),
+                (expand.to.slot, Val::Node(edge.other)),
+            ];
+            let before =
+                slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+            let passes = filters_pass(ctx, filters, row);
+            for (slot, value) in before.into_iter().rev() {
+                row[slot] = value;
+            }
+            passes
+        };
+        passes.push(graph::with_bound_node(ctx, edge.other, value, judge).0?);
+        Ok(())
+    });
+    let mut passes = passes.into_iter();
+    held.retain(|_| passes.next().unwrap_or(true));
+}
+
+/// Room for the relationship rows that hops hold while they are read together.
+#[derive(Default)]
+pub(super) struct EdgeRows {
+    admitted: std::cell::Cell<Option<bool>>,
+    /// Hops that hold some now.
+    open: std::cell::Cell<usize>,
+}
+
+impl EdgeRows {
+    /// Hops, one inside another, that may hold rows at once.
+    const HOPS: usize = 8;
+    /// The longest row held.
+    const ROW: usize = 256;
+
+    /// All of it is taken at once: how many rows are read may tell of hidden nodes.
+    fn admitted(&self, ctx: &Context<'_, '_>) -> bool {
+        self.admitted.get().unwrap_or_else(|| {
+            let room = Self::HOPS * HOP_BATCH * (Self::ROW + 64);
+            let admitted = ctx.budget.set_aside(room);
+            self.admitted.set(Some(admitted));
+            admitted
+        })
+    }
+}
+
+/// Reads the rows of `expand`'s relationships together from now on, when that of the visible
+/// `edge` was read.
+fn rows_asked(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    from: NodeId,
+    edge: EdgeRef,
+    cf: Cf,
+) -> Result<bool, ExecError> {
+    let asked = graph::edge_row_asked(ctx, &relationship(from, &edge, cf));
+    if asked
+        && !expand.rows.get()
+        && graph::visible(ctx, edge.other)?
+        && ctx.cache.is_some_and(|cache| cache.11.admitted(ctx))
+    {
+        expand.rows.set(true);
+    }
+    Ok(asked)
+}
+
+/// The rows of the relationships `held`, but for the long ones, read in one call.
+fn edge_rows(
+    ctx: &Context<'_, '_>,
+    from: NodeId,
+    held: &[(EdgeRef, Cf)],
+) -> Result<Vec<Option<Box<[u8]>>>, Flow> {
+    #[cfg(test)]
+    hop_tests::ROWS.set(hop_tests::ROWS.get() + 1);
+    let mut rows = Vec::with_capacity(held.len());
+    let key = |(edge, cf): &(EdgeRef, Cf)| {
+        let rel = relationship(from, edge, *cf);
+        (rel.source, rel.edge_type, rel.target, rel.id)
+    };
+    let keys: Vec<_> = held.iter().map(key).collect();
+    store::with_edges_bytes::<Flow>(ctx.txn, &keys, |_, row| {
+        rows.push(row.filter(|row| row.len() <= EdgeRows::ROW).map(Into::into));
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+/// [`try_edge`], and what comes of it is kept for the next row that comes to the same node.
+#[allow(clippy::too_many_arguments)]
+fn try_one(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
+    from: NodeId,
+    on: Option<&Following<'_>>,
+    (edge, cf): (EdgeRef, Cf),
+    value: Option<&[u8]>,
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let _scope = ctx.budget.scope();
+    let Some(on) = on else {
+        return try_edge(ctx, expand, filters, row, from, edge, cf, value, next);
+    };
+    let rel = relationship(from, &edge, cf);
+    if rel_used(row, &expand.distinct_from, &rel) || !graph::edge_visible(ctx, &rel)? {
+        return Ok(());
+    }
+    on.keep(ctx, edge.other, || {
+        try_edge(ctx, expand, filters, row, from, edge, cf, value, next)
+    })
+}
+
+/// [`try_edge`] for `held` in order, with the rows of its targets read in one call. Leaves it empty.
+#[allow(clippy::too_many_arguments)]
+fn try_edges(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    filters: &[Expr],
+    row: &mut [Val],
+    from: NodeId,
+    on: Option<&Following<'_>>,
+    held: &mut Vec<(EdgeRef, Cf)>,
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    // A node that fails is remembered as well, while what follows is kept.
+    let sifts = on.is_none() && expand.sifts.get() && expand.to.batch.get();
+    if held.len() >= HOP_BATCH_FROM && (sifts || expand.passes.get()) {
+        if sifts {
+            sift(ctx, expand, filters, row, from, held);
+        }
+        if read_ahead(ctx, expand, held) {
+            expand.rests.useful();
+        } else if sifts && held.len() > 1 {
+            // Nothing is gained where all is in memory.
+            expand.sifts.set(false);
+            expand.rests.useless();
+        }
+    }
+    let together = ctx.cache.map(|cache| &cache.11).filter(|room| {
+        held.len() >= HOP_BATCH_FROM
+            && expand.rows.get()
+            && room.open.get() < EdgeRows::HOPS
+            && room.admitted(ctx)
+    });
+    #[cfg(test)]
+    let together = together.filter(|_| !hop_tests::OFF.get());
+    let rows = match together {
+        Some(_) => edge_rows(ctx, from, held)?,
+        None => vec![],
+    };
+    let (mut bytes, mut asked) = (0, false);
+    let mut each = |at: usize, value: Option<&[u8]>| {
+        let (edge, cf) = held[at];
+        bytes += value.map_or(0, <[u8]>::len);
+        if let Some(Some(row)) = rows.get(at) {
+            graph::keep_edge_row(ctx, &relationship(from, &edge, cf), row, false);
+        }
+        try_one(ctx, expand, filters, row, from, on, (edge, cf), value, next)?;
+        asked |= rows_asked(ctx, expand, from, edge, cf)?;
+        Ok(())
+    };
+    together.inspect(|room| room.open.set(room.open.get() + 1));
+    let done = if held.len() < HOP_BATCH_FROM || !expand.to.batch.get() {
+        (0..held.len()).try_for_each(|at| each(at, None))
+    } else {
+        let ids: Vec<u64> = held.iter().map(|(edge, _)| edge.other.0).collect();
+        ctx.txn.with_node_rows::<Flow>(&ids, &mut each)
+    };
+    together.inspect(|room| room.open.set(room.open.get() - 1));
+    done?;
+    held.clear();
+    if together.is_some() && !asked {
+        expand.rows.set(false);
+    }
+    if bytes > HOP_BATCH_BYTES {
+        expand.to.batch.set(false);
+    }
+    Ok(())
 }
 
 /// Run the rest of the pipeline for one binding of `step`'s node. With the
@@ -3130,6 +4015,7 @@ fn bind_node(
         if value.is_none() && reads >= 2 {
             step.prefetch.set(true);
         }
+        step.batch.set(reads > 0);
         return result;
     }
     let (result, reads) = ctx
@@ -3144,13 +4030,50 @@ fn bind_node(
     result
 }
 
+/// The node a hop has to end on, when the row says which before the hop is taken: bound
+/// already, or named by its id. `Some(None)`: there is no such node.
+fn known_end(
+    ctx: &Context<'_, '_>,
+    to: &NodeStep,
+    row: &[Val],
+) -> Result<Option<Option<NodeId>>, ExecError> {
+    if to.bound {
+        return Ok(Some(match row[to.slot] {
+            Val::Node(id) => Some(id),
+            _ => None,
+        }));
+    }
+    let Access::EntityEq(expr) = &to.access else {
+        return Ok(None);
+    };
+    let Some(ty) = to.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
+        return Ok(None);
+    };
+    match eval(expr, row, ctx) {
+        Ok(Val::Str(id)) => Ok(Some(store::find_typed_entity_id(ctx.txn, &id, ty.id)?)),
+        Ok(_) => Ok(Some(None)),
+        // Raised where the end is checked, if there is a relationship to check it on.
+        Err(_) => Ok(None),
+    }
+}
+
+/// The relationships of `node`, or only those with `end` when there is one.
 pub(super) fn adjacency(
     ctx: &Context<'_, '_>,
     node: NodeId,
+    end: Option<NodeId>,
     direction: Direction,
     types: &[brainwire_core::ids::EdgeTypeId],
     visit: &mut dyn FnMut(EdgeRef, Cf) -> Result<(), Flow>,
 ) -> Result<(), Flow> {
+    if let (Some(end), Some(cache)) = (end, ctx.cache) {
+        if let Some(held) = cache.8.between(ctx, (node, end), direction, types)? {
+            // An undirected self-loop is listed once.
+            let twice = |cf| direction == Direction::Both && cf == Cf::In && end == node;
+            let mut once = held.into_iter().filter(|(_, cf)| !twice(*cf));
+            return once.try_for_each(|(edge, cf)| visit(edge, cf));
+        }
+    }
     let families: &[Cf] = match direction {
         Direction::Out => &[Cf::Out],
         Direction::In => &[Cf::In],
@@ -3164,7 +4087,10 @@ pub(super) fn adjacency(
             }
             visit(edge, cf)
         };
-        if types.is_empty() {
+        if let Some(end) = end {
+            let pair = (node, end);
+            store::visit_edges_to::<Flow>(ctx.txn, ctx.catalog, cf, pair, types, &mut each)?;
+        } else if types.is_empty() {
             store::visit_edges::<Flow>(ctx.txn, cf, node, &mut each)?;
         } else {
             for ty in types {
@@ -3178,20 +4104,29 @@ pub(super) fn adjacency(
 fn expand_from(
     ctx: &Context<'_, '_>,
     expand: &Expand,
+    filters: &[Expr],
     row: Row,
+    on: Option<&Following<'_>>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     let from = match &row[expand.from] {
         Val::Node(id) => *id,
         Val::Null => return Ok(()),
         other => {
-            return Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            return Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into());
         }
     };
+    let passed = &mut |row: Row| match filters_pass(ctx, filters, &row)? {
+        true => next(row),
+        false => Ok(()),
+    };
+    if let (true, Some(range)) = (expand.rel_bound, expand.length) {
+        return follow(ctx, expand, row, from, range, passed);
+    }
     if expand.rel_bound {
         let Val::Rel(rel) = row[expand.rel] else {
             return Ok(());
@@ -3221,30 +4156,413 @@ fn expand_from(
                 if !node_ok(ctx, &expand.to, other, &row)? {
                     continue;
                 }
+                let _scope = ctx.budget.scope();
+                ctx.budget.row(&row)?;
                 let mut next_row = row.clone();
                 next_row[expand.to.slot] = Val::Node(other);
-                return next(next_row);
+                return passed(next_row);
             }
         }
         return Ok(());
+    }
+    let end = match expand.length {
+        None => known_end(ctx, &expand.to, &row)?,
+        Some(_) => None,
+    };
+    if end == Some(None) {
+        return Ok(());
+    }
+    let end = end.flatten();
+    if expand.counted {
+        let mut matches = 0;
+        if let Some((min, max)) = expand.length {
+            var_length(
+                ctx,
+                expand,
+                &row,
+                from,
+                0,
+                min,
+                max,
+                &mut vec![],
+                &mut |_| {
+                    matches += 1;
+                    Ok(())
+                },
+            )?;
+        } else if !expand.no_matching_types {
+            adjacency(
+                ctx,
+                from,
+                end,
+                expand.direction,
+                &expand.types,
+                &mut |edge, cf| {
+                    ctx.budget.tick()?;
+                    let _scope = ctx.budget.scope();
+                    let rel = relationship(from, &edge, cf);
+                    if !rel_used(&row, &expand.distinct_from, &rel)
+                        && hop_ok(ctx, expand, edge.other, &rel, &row)?
+                    {
+                        matches += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if matches == 0 {
+            return Ok(());
+        }
+        let mut row = row;
+        row[expand.to.slot] = Val::Int(matches);
+        return passed(row);
     }
     let Some((min, max)) = expand.length else {
         if expand.no_matching_types {
             return Ok(());
         }
-        return adjacency(
+        let mut row = row;
+        let mut held: Vec<(EdgeRef, Cf)> = vec![];
+        let ahead = !expand.then.is_empty();
+        let (mut offered, passed) = (0, std::cell::Cell::new(0));
+        let next = &mut |row: Row| {
+            passed.set(passed.get() + 1);
+            next(row)
+        };
+        adjacency(
             ctx,
             from,
+            end,
             expand.direction,
             &expand.types,
             &mut |edge, cf| {
-                let _scope = ctx.budget.scope();
-                try_edge(ctx, expand, &row, from, edge, cf, next)
+                offered += 1;
+                if let Some((on, kept)) = on.and_then(|on| Some((on, on.known(edge.other)?))) {
+                    if kept.rows == 0 {
+                        return Ok(ctx.budget.tick()?);
+                    }
+                    try_edges(
+                        ctx,
+                        expand,
+                        filters,
+                        &mut row,
+                        from,
+                        Some(on),
+                        &mut held,
+                        next,
+                    )?;
+                    let rel = relationship(from, &edge, cf);
+                    if rel_used(&row, &expand.distinct_from, &rel)
+                        || !graph::edge_visible(ctx, &rel)?
+                    {
+                        return Ok(());
+                    }
+                    let slots = [
+                        (expand.rel, Val::Rel(rel)),
+                        (expand.to.slot, Val::Node(edge.other)),
+                    ];
+                    let before =
+                        slots.map(|(slot, value)| (slot, std::mem::replace(&mut row[slot], value)));
+                    let handed = on.hand_on(ctx, &kept, &row, next);
+                    for (slot, value) in before.into_iter().rev() {
+                        row[slot] = value;
+                    }
+                    return handed;
+                }
+                if end.is_none()
+                    && (expand.to.batch.get() || expand.rows.get() || ahead && expand.passes.get())
+                    && !super::hybrid::is_virtual(edge.other)
+                {
+                    held.push((edge, cf));
+                    if held.len() == HOP_BATCH {
+                        try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
+                    }
+                    return Ok(());
+                }
+                // Edges are tried in the order they are stored.
+                try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
+                let one = (edge, cf);
+                try_one(ctx, expand, filters, &mut row, from, on, one, None, next)?;
+                rows_asked(ctx, expand, from, edge, cf)?;
+                Ok(())
             },
-        );
+        )?;
+        try_edges(ctx, expand, filters, &mut row, from, on, &mut held, next)?;
+        if ahead && offered >= HOP_BATCH_FROM {
+            let most = 4 * passed.get() >= 3 * offered;
+            expand.passes.set(most);
+            let some = !most && expand.plain && 8 * passed.get() >= offered;
+            expand.sifts.set(some && expand.rests.over());
+        }
+        return Ok(());
     };
+    if expand.nearest {
+        return reach(ctx, expand, &row, from, (min, max), passed);
+    }
     let mut path: Vec<Relationship> = vec![];
-    var_length(ctx, expand, &row, from, 0, min, max, &mut path, next)
+    var_length(ctx, expand, &row, from, 0, min, max, &mut path, passed)
+}
+
+/// For what a search keeps by node.
+type ByNode = std::hash::BuildHasherDefault<brainwire_store::IdHasher>;
+
+/// How [`reach`] first came to a node.
+struct Reached {
+    node: NodeId,
+    /// The relationship, and the place in the list of the node before it; `None` for the start.
+    by: Option<(Relationship, u32)>,
+    /// The place of the first node of the way after the start.
+    branch: u32,
+    /// The relationships of the way.
+    depth: u32,
+}
+
+fn way_to(reached: &[Reached], mut at: usize) -> Vec<Relationship> {
+    let mut way = vec![];
+    while let Some((rel, before)) = reached[at].by {
+        way.push(rel);
+        at = before as usize;
+    }
+    way.reverse();
+    way
+}
+
+/// Nodes a search offers before the index is asked which of them can pass, and the most it may
+/// name: reading a few nodes is cheaper than the index, and so is reading them all than a long list.
+const ASK_INDEX_AT: usize = 256;
+const MOST_NAMED: usize = 16 * 1024;
+
+/// Every node that can have the first property `{name: value}` of `node`, when its index says.
+fn named_by_index(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    row: &[Val],
+) -> Result<Option<HashSet<NodeId, ByNode>>, Flow> {
+    let ([label], Some((name, expected))) = (node.labels.as_slice(), node.props.first()) else {
+        return Ok(None);
+    };
+    let Some(ty) = ctx.catalog.node_type(label) else {
+        return Ok(None);
+    };
+    let expected = eval(expected, row, ctx)?;
+    if name == "entity_id" || expected.has_entity() {
+        return Ok(None);
+    }
+    let lookup = match expected.into_value()? {
+        Value::Null => return Ok(None),
+        value => Lookup::Eq(name, value),
+    };
+    let mut ids = HashSet::default();
+    let answered = lookup.visit(ctx, ty, &mut |id| {
+        ctx.budget.tick()?;
+        if ids.len() == MOST_NAMED {
+            return Err(Flow::Stop);
+        }
+        ids.insert(id);
+        Ok(())
+    });
+    match answered {
+        Ok(true) => Ok(Some(ids)),
+        Ok(false) | Err(Flow::Stop) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`var_length`] for [`Expand::nearest`]: breadth first, so each end comes once and by one of
+/// its shortest ways. A shortest way repeats no node, thus no relationship either. Only the way
+/// back to the start needs care: it may not return by the relationship it left by.
+fn reach(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    row: &[Val],
+    from: NodeId,
+    (min, max): (u32, Option<u32>),
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    // The scope outlives the maps, whose entries are charged one by one.
+    let _scope = ctx.budget.scope();
+    let mut offered = 0;
+    let mut named = None;
+    let mut offer = |node: NodeId, way: &dyn Fn() -> Vec<Relationship>| -> Result<(), Flow> {
+        let _scope = ctx.budget.scope();
+        offered += 1;
+        if offered == ASK_INDEX_AT {
+            // Whatever this raises, `node_ok` raises too, for a node that is really judged.
+            named = named_by_index(ctx, &expand.to, row).unwrap_or(None);
+        }
+        if named.as_ref().is_some_and(|ids| !ids.contains(&node))
+            || !node_ok(ctx, &expand.to, node, row)?
+        {
+            return Ok(());
+        }
+        let mut way = way();
+        if expand.reversed {
+            way.reverse();
+        }
+        let mut next_row = row.to_vec();
+        next_row[expand.rel] = Val::List(way.into_iter().map(Val::Rel).collect());
+        next_row[expand.to.slot] = Val::Node(node);
+        ctx.budget.row(&next_row)?;
+        next(next_row)
+    };
+    if min == 0 {
+        offer(from, &Vec::new)?;
+    }
+    if expand.no_matching_types {
+        return Ok(());
+    }
+    // In the order they are come to: those of one depth follow each other.
+    let mut reached = vec![Reached {
+        node: from,
+        by: None,
+        branch: 0,
+        depth: 0,
+    }];
+    let mut seen: HashMap<NodeId, u32, ByNode> = HashMap::from_iter([(from, 0)]);
+    let mut back: Option<Vec<Relationship>> = None;
+    let (mut frontier, mut depth) = (0..1, 0);
+    while !frontier.is_empty() && max.is_none_or(|max| depth < max) {
+        ctx.budget.check_deadline()?;
+        for at in frontier.clone() {
+            let Reached {
+                node: current,
+                by: came,
+                branch,
+                ..
+            } = reached[at];
+            let mut visit = |edge: EdgeRef, cf| -> Result<(), Flow> {
+                ctx.budget.tick()?;
+                let rel = relationship(current, &edge, cf);
+                // A way back, when this closes one: of the start itself, or, where ways go both
+                // ways, of two that left the start by different relationships.
+                let there = seen.get(&edge.other).map(|at| *at as usize);
+                let closes = match there {
+                    None => None,
+                    _ if min == 0 => return Ok(()),
+                    Some(0) => came.is_none_or(|(by, _)| by != rel).then_some(0),
+                    Some(there) => (expand.direction == Direction::Both
+                        && at != 0
+                        && reached[there].branch != branch)
+                        .then_some(there),
+                };
+                if closes.is_none() && there.is_some() {
+                    return Ok(());
+                }
+                // Many ways close one. Only a shorter one is worth putting together.
+                let long = closes.map(|there| (depth + 1 + reached[there].depth) as usize);
+                if long.is_some_and(|long| back.as_ref().is_some_and(|back| long >= back.len()))
+                    || rel_used(row, &expand.distinct_from, &rel)
+                    || ctx.visibility.is_some() && !graph::visible(ctx, edge.other)?
+                    || !rel_props_ok(ctx, &expand.rel_props, &rel, row)?
+                {
+                    return Ok(());
+                }
+                if let Some(there) = closes {
+                    let mut way = way_to(&reached, at);
+                    way.push(rel);
+                    way.extend(way_to(&reached, there).into_iter().rev());
+                    back = Some(way);
+                    return Ok(());
+                }
+                // The entry, its place by node, and the room a growing list and map leave.
+                ctx.budget.charge(4 * std::mem::size_of::<Reached>() + 64)?;
+                let place = reached.len() as u32;
+                seen.insert(edge.other, place);
+                reached.push(Reached {
+                    node: edge.other,
+                    by: Some((rel, at as u32)),
+                    branch: if at == 0 { place } else { branch },
+                    depth: depth + 1,
+                });
+                offer(edge.other, &|| way_to(&reached, place as usize))
+            };
+            adjacency(
+                ctx,
+                current,
+                None,
+                expand.direction,
+                &expand.types,
+                &mut visit,
+            )?;
+        }
+        (frontier, depth) = (frontier.end..reached.len(), depth + 1);
+    }
+    match back {
+        Some(way) if max.is_none_or(|max| way.len() <= max as usize) => {
+            offer(from, &|| way.clone())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `MATCH (a)-[rs*]->(b)` where `rs` is already a list of relationships: the path is that list.
+fn follow(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    row: Row,
+    from: NodeId,
+    (min, max): (u32, Option<u32>),
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let items = match &row[expand.rel] {
+        Val::List(items) => items.clone(),
+        Val::Null => return Ok(()),
+        other => {
+            return Err(ExecError::statement(
+                TYPE,
+                format!(
+                    "expected a list of relationships, found {}",
+                    other.type_name()
+                ),
+            )
+            .into())
+        }
+    };
+    let hops = items.len();
+    if hops < min as usize || max.is_some_and(|max| hops > max as usize) {
+        return Ok(());
+    }
+    let mut order: Vec<&Val> = items.iter().collect();
+    if expand.reversed {
+        order.reverse();
+    }
+    let others: Vec<usize> = expand
+        .distinct_from
+        .iter()
+        .copied()
+        .filter(|slot| *slot != expand.rel)
+        .collect();
+    let mut current = from;
+    for (index, item) in order.iter().enumerate() {
+        let Val::Rel(rel) = item else {
+            return Ok(());
+        };
+        let other = if rel.source == current && expand.direction != Direction::In {
+            rel.target
+        } else if rel.target == current && expand.direction != Direction::Out {
+            rel.source
+        } else {
+            return Ok(());
+        };
+        if expand.no_matching_types
+            || !(expand.types.is_empty() || expand.types.contains(&rel.edge_type))
+            || order[..index].contains(item)
+            || rel_used(&row, &others, rel)
+            || !rel_props_ok(ctx, &expand.rel_props, rel, &row)?
+            || (ctx.visibility.is_some() && !graph::visible(ctx, other)?)
+        {
+            return Ok(());
+        }
+        current = other;
+    }
+    if expand.to.bound && row[expand.to.slot] != Val::Node(current)
+        || !node_ok(ctx, &expand.to, current, &row)?
+    {
+        return Ok(());
+    }
+    let mut next_row = row;
+    next_row[expand.to.slot] = Val::Node(current);
+    next(next_row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3271,13 +4589,15 @@ fn var_length(
         } else {
             node_ok(ctx, &expand.to, current, row)?
         };
-        if end_ok {
+        if end_ok && expand.counted {
+            next(vec![])?;
+        } else if end_ok {
             let mut rels: Vec<Val> = path.iter().copied().map(Val::Rel).collect();
             if expand.reversed {
                 rels.reverse();
             }
             let mut next_row = row.to_vec();
-            next_row[expand.rel] = Val::List(rels);
+            next_row[expand.rel] = Val::List(rels.into());
             next_row[expand.to.slot] = Val::Node(current);
             ctx.budget.row(&next_row)?;
             next(next_row)?;
@@ -3289,6 +4609,7 @@ fn var_length(
     adjacency(
         ctx,
         current,
+        None,
         expand.direction,
         &expand.types,
         &mut |edge, cf| {
@@ -3441,6 +4762,8 @@ mod merge_budget_tests {
             limit: None,
             where_: None,
             presorted: false,
+            by_entity: false,
+            page: None,
         }
     }
 
@@ -3595,7 +4918,8 @@ mod merge_budget_tests {
         };
         let plan = plan::plan(&parse(query).unwrap(), &context).unwrap();
         let env = Env {
-            catalog: &catalog,
+            planned: &catalog,
+            newer: Default::default(),
             params: &params,
             budget: &budget,
             visibility: None,
@@ -3712,7 +5036,8 @@ mod merge_budget_tests {
             };
             let plan = plan::plan(&query, &context).unwrap();
             let env = Env {
-                catalog: &catalog,
+                planned: &catalog,
+                newer: Default::default(),
                 params: &params,
                 budget: &budget,
                 visibility: None,
@@ -3824,10 +5149,10 @@ mod merge_budget_tests {
         let vars = Vars::default();
         let cache = NodeCache::default();
         let budget = Budget::new(ExecutionLimits::default(), None);
-        let visibility = ReadVisibility {
+        let visibility = Arc::new(ReadVisibility {
             principals: vec!["alice".into()],
             ..Default::default()
-        };
+        });
         let check = |txn: &Txn<'_>, bound| {
             let context = Context {
                 txn,
@@ -3850,8 +5175,9 @@ mod merge_budget_tests {
                 props: vec![("title".into(), Expr::Literal(Value::Str("A".into())))],
                 access: Access::Scan,
                 prefetch: Default::default(),
+                batch: Default::default(),
             };
-            node_ok_with_value(&context, &step, id, &[], Some(&raw))
+            node_ok(&context, &step, id, &[])
         };
         store::set_node_acl(
             &mut txn,
@@ -3892,10 +5218,10 @@ mod merge_budget_tests {
         let catalog = db.catalog().unwrap().unwrap();
         let params = BTreeMap::new();
         let vars = Vars::default();
-        let denied = ReadVisibility {
+        let denied = Arc::new(ReadVisibility {
             deny_all: true,
             ..Default::default()
-        };
+        });
         let cache = NodeCache::default();
         let budget = Budget::new(
             ExecutionLimits {
@@ -3925,12 +5251,20 @@ mod merge_budget_tests {
             props: vec![],
             access: Access::Scan,
             prefetch: Default::default(),
+            batch: Default::default(),
         };
         let mut emitted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            emitted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                emitted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(emitted, 0);
         assert!(cache.0.borrow().is_none());
@@ -3950,10 +5284,17 @@ mod merge_budget_tests {
             ..context
         };
         let mut counted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            counted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                counted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(counted, 1);
         assert!(small_cache.0.borrow().is_none());
@@ -4061,3 +5402,9 @@ mod merge_budget_tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) mod hop_tests;
+
+#[cfg(test)]
+mod ahead_tests;

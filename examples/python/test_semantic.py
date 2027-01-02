@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from brainwire.context import ContextLimitError
-from brainwire.semantic import schema_paths
+from brainwire.semantic import _catalog, schema_paths
 
 
 def node(label, **extra):
@@ -97,6 +97,16 @@ class SchemaPathsTests(unittest.TestCase):
         self.assertEqual(result["paths"][0]["relationships"][0]["mergeKeyFields"], ["at"])
         self.assertEqual(result["paths"][0]["hops"], 1)
         self.assertNotIn("entity_id", result["paths"][0]["nodes"][0])
+
+    def test_synonyms_and_property_descriptions_reach_the_result(self):
+        said = {"synonyms": ["case"], "propertyDescriptions": {"sla": "Hours to answer"}}
+        ticket = {"label": "Ticket", "properties": ["entity_id", "sla"], "indexedFields": [], **said}
+        catalog = {"version": 1, "nodes": [ticket], "relationships": [], "indexesReady": True}
+        by_label, _ = _catalog(catalog)
+        self.assertEqual({key: by_label["Ticket"][key] for key in said}, said)
+        ticket["propertyDescriptions"] = {"other": "Not declared"}
+        with self.assertRaises(ValueError):
+            _catalog(catalog)
 
     def test_breadth_first_order_is_deterministic_and_preserves_parallel_types(self):
         relationships = [edge("Z_DIRECT", "A", "D"), edge("B_TO_D", "B", "D"),

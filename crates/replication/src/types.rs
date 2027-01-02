@@ -63,6 +63,12 @@ pub enum Command {
         expected_revision: u64,
         batch: Vec<u8>,
     },
+    /// An ontology for a graph that exists, by the rules of a standalone server.
+    ChangeOntology {
+        request_id: String,
+        graph: String,
+        schema: Vec<u8>,
+    },
 }
 // Consensus tracing must not expand multi-megabyte graph payloads.
 impl std::fmt::Debug for Command {
@@ -95,6 +101,16 @@ impl std::fmt::Debug for Command {
                 .field("expected_revision", expected_revision)
                 .field("batch_bytes", &batch.len())
                 .finish(),
+            Self::ChangeOntology {
+                request_id,
+                graph,
+                schema,
+            } => f
+                .debug_struct("ChangeOntology")
+                .field("request_id", request_id)
+                .field("graph", graph)
+                .field("schema_bytes", &schema.len())
+                .finish(),
         }
     }
 }
@@ -115,7 +131,8 @@ impl Command {
         match self {
             Self::Bootstrap { request_id, .. }
             | Self::CreateGraph { request_id, .. }
-            | Self::Write { request_id, .. } => request_id,
+            | Self::Write { request_id, .. }
+            | Self::ChangeOntology { request_id, .. } => request_id,
         }
     }
     pub fn validate(&self) -> Result<(), String> {
@@ -152,6 +169,21 @@ pub enum Reply {
 /// Err means a physical/unexpected failure; ordinary command rejection is Conflict.
 pub trait Application: Send + Sync + 'static {
     fn apply(&self, command: &Command) -> Result<Reply, String>;
+    /// Asked of the leader before `_command` enters the log, with everything committed applied:
+    /// once there, a command that a voter cannot apply stops that voter.
+    fn accepts(&self, _command: &Command) -> Result<(), String> {
+        Ok(())
+    }
+    /// Writes a copy of all applied state into the new directory `_to`. Not called while a
+    /// command is applied.
+    fn checkpoint(&self, _to: &std::path::Path) -> Result<(), String> {
+        Err("this application has no snapshots".into())
+    }
+    /// Puts the state of a copy that another voter made in the place of this one's. `_from` may
+    /// be partly used up when a stopped installation is repeated.
+    fn install(&self, _from: &std::path::Path) -> Result<(), String> {
+        Err("this application has no snapshots".into())
+    }
 }
 
 openraft::declare_raft_types!(pub TypeConfig: D = Command, R = Reply, NodeId = NodeId);

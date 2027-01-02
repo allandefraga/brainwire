@@ -1,0 +1,121 @@
+# Prometheus rules for Brainwire. The job name is "brainwire": change it if yours differs.
+# Check with: promtool check rules alerts.yml
+groups:
+  - name: brainwire
+    rules:
+      - alert: BrainwireDown
+        expr: up{job="brainwire"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Brainwire {{ $labels.instance }} does not answer"
+          description: "Prometheus cannot read /metrics. Check that the process or container runs and that the metrics address is reachable, then read the server log."
+
+      - alert: BrainwireMemoryNearLimit
+        # The server refuses new work at 95%: this comes before it. A limit of 0 is none.
+        expr: brainwire_memory_resident_bytes / (brainwire_memory_limit_bytes > 0) > 0.85
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} uses over 85% of its memory limit"
+          description: "Look at memory by holder on the dashboard. Queries or messages: fewer clients or smaller batches. A large part without a holder: many connections or many graphs. Otherwise give the container more memory."
+
+      - alert: BrainwireMemoryRefusals
+        # A statement over its own limit is the client's to change, so it does not count here.
+        expr: sum by (job, instance) (increase(brainwire_memory_refusals_total{reason!="statement_limit"}[10m])) > 10
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} refuses work for want of memory"
+          description: "More than 10 requests in 10 minutes waited and were refused. The reason is on the dashboard: query_pool asks for a larger memory.query, ingress for smaller batches, process_limit and cgroup for a larger container."
+
+      - alert: BrainwireWritesFallBehind
+        expr: brainwire_level0_files_max > 40
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The disk of {{ $labels.instance }} does not keep up with its writes"
+          description: "Over 40 files wait to be compacted in one graph: writes slow down, and stop at 64. Write less at once, or use a faster disk."
+
+      - alert: BrainwireDiskLow
+        expr: brainwire_disk_free_bytes / brainwire_disk_total_bytes < 0.15
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Less than 15% free on the data volume of {{ $labels.instance }}"
+          description: "A full disk stops writes. Free space, remove old checkpoints and backups, or grow the volume."
+
+      - alert: BrainwireGraphDamaged
+        expr: brainwire_graphs_damaged > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has a graph it could not open"
+          description: "Read the server log for the graph and the reason. Restore it from a backup if the files are damaged."
+
+      - alert: BrainwireServerFaults
+        expr: increase(brainwire_failures_total{class="database"}[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} failed a request through a fault of its own"
+          description: "A failure of class database is not the client's query. Read the server log around this time and the audit log for the statement."
+
+      - alert: BrainwireConnectionsNearLimit
+        # A limit of 0 would divide by zero, so only a real limit counts.
+        expr: brainwire_connections_open / (brainwire_connections_max > 0) > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} uses over 90% of its connections"
+          description: "Clients will be refused at the limit. Find the client that keeps connections open, or raise server.max_connections."
+
+      - alert: BrainwireCertificateExpires
+        # Only there when the server speaks TLS itself. For certificates that live less than two
+        # months use a shorter time.
+        expr: brainwire_tls_certificate_expiry_timestamp_seconds - time() < 14 * 86400
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "The TLS certificate of {{ $labels.instance }} expires in less than 14 days"
+          description: "Clients that check it cannot connect after that. Put the new certificate and key in place of the files; the server reads them again within seconds, without a restart. If they are renewed by a tool, find out why it did not."
+
+      - alert: BrainwireClientsCannotConnect
+        expr: sum by (job, instance, reason) (increase(brainwire_connections_closed_total{reason=~"handshake_failed|handshake_timeout|tls_failed|tls_timeout|login_timeout|proxy_header"}[10m])) > 20
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} closed more than 20 connections in 10 minutes before a login ({{ $labels.reason }})"
+          description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. proxy_header: a proxy in server.proxy_protocol_from sends no header. The server log has the address of the last one, once a minute."
+
+      - alert: BrainwireThreadsRefused
+        expr: increase(brainwire_threads_refused_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The system refused {{ $labels.instance }} a thread"
+          description: "Requests failed with an error that clients try again. Raise the limit of processes of the container (pids limit) or user (ulimit -u), or lower server.max_connections."
+
+      - alert: BrainwireAuditLinesLost
+        expr: increase(brainwire_audit_lines_lost_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "The audit log of {{ $labels.instance }} lost lines ({{ $labels.reason }})"
+          description: "The record has a gap. queue: lines came faster than the disk took them, move the log to a faster disk or lower audit.level. disk: the file cannot be written, check space and permissions."
+
+      - alert: BrainwireLoginGuessing
+        expr: increase(brainwire_logins_refused_total[5m]) > 20
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 20 refused logins in 5 minutes on {{ $labels.instance }}"
+          description: "Either a client with an old password or someone guessing. Look at the audit log for the login events and the client address, and block the address if it is not yours."
+
+      - alert: BrainwireSlowStatements
+        # No traffic gives no value (NaN), which never fires. Under 0.1 statements per second
+        # one slow statement would move p99 alone, so that is left to the audit log's slow lines.
+        expr: |
+          histogram_quantile(0.99, sum by (job, instance, le) (rate(brainwire_statement_seconds_bucket[5m]))) > 5
+          and on (job, instance)
+          sum by (job, instance) (rate(brainwire_statement_seconds_count[5m])) > 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 statement time of {{ $labels.instance }} is over 5 seconds"
+          description: "Find the slow statements in the audit log (audit.slow_ms), then check memory, the disk and queries waiting on the dashboard."

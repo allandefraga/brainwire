@@ -9,7 +9,9 @@ restart it. Values must be nonnegative integers; duplicate keys and invalid
 values fail with `Neo.ClientError.Request.Invalid` before a transaction starts.
 
 Omitting `tx_timeout`, or sending zero, preserves the existing server policy:
-`server.query_timeout_ms` applies separately to each RUN. It does not introduce
+`server.query_timeout_ms` applies separately to each RUN, without the time a RUN
+waits for memory or [steps aside for short queries](limits.md#short-and-long-queries).
+It does not introduce
 an idle transaction timeout for those clients. An explicit transaction sets its
 timeout in BEGIN; RUN inside it cannot override that setting.
 

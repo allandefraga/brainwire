@@ -10,6 +10,7 @@ use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, QueryResult};
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{Clause, Expr};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::databases::Databases;
@@ -18,13 +19,14 @@ use crate::databases::Databases;
 const PROCEDURES: [(&str, &[&str]); 0] = [];
 
 #[cfg(feature = "virtual-duckdb-engine")]
-const PROCEDURES: [(&str, &[&str]); 7] = [
+const PROCEDURES: [(&str, &[&str]); 8] = [
     ("dbms.vgraph.create", &["name", "status", "detail"]),
     ("dbms.vgraph.drop", &["name"]),
     (
         "dbms.vgraph.list",
         &["name", "kind", "status", "credentials", "mapping_digest"],
     ),
+    ("dbms.vgraph.show", &["name", "mapping"]),
     ("dbms.vgraph.setCredentials", &["name", "status", "detail"]),
     ("db.hybrid.attach", &["graph", "attached"]),
     ("db.hybrid.detach", &["graph", "attached"]),
@@ -40,35 +42,29 @@ fn argument(message: impl Into<String>) -> EngineError {
 }
 
 /// A literal, a parameter, or a map or list of them.
-fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineError> {
+/// Borrowed when it is one of the first two: a parameter can be a batch of rows.
+fn value<'a>(
+    e: &'a Expr,
+    params: &'a BTreeMap<String, Value>,
+) -> Result<Cow<'a, Value>, EngineError> {
     match e {
-        Expr::Literal(v) => Ok(v.clone()),
-        Expr::Param(p) => {
-            let value = params.get(p).ok_or_else(|| {
-                error(
-                    "Neo.ClientError.Statement.ParameterMissing",
-                    format!("parameter ${p} is missing"),
-                )
-            })?;
-            // `db.bulk.*` writes these maps as they are: the disk has no temporal types.
-            match value.temporal() {
-                Some(t) => Err(argument(format!(
-                    "a {} cannot be stored in a property: send its ISO text",
-                    t.type_name()
-                ))),
-                None => Ok(value.clone()),
-            }
-        }
+        Expr::Literal(v) => Ok(Cow::Borrowed(v)),
+        Expr::Param(p) => params.get(p).map(Cow::Borrowed).ok_or_else(|| {
+            error(
+                "Neo.ClientError.Statement.ParameterMissing",
+                format!("parameter ${p} is missing"),
+            )
+        }),
         Expr::Map(items) => items
             .iter()
-            .map(|(k, e)| Ok((k.clone(), value(e, params)?)))
+            .map(|(k, e)| Ok((k.clone(), value(e, params)?.into_owned())))
             .collect::<Result<_, _>>()
-            .map(Value::Map),
+            .map(|m| Cow::Owned(Value::Map(m))),
         Expr::List(items) => items
             .iter()
-            .map(|e| value(e, params))
+            .map(|e| value(e, params).map(Cow::into_owned))
             .collect::<Result<_, _>>()
-            .map(Value::List),
+            .map(|l| Cow::Owned(Value::List(l))),
         _ => Err(argument(
             "administrative procedures take literals and parameters only",
         )),
@@ -120,22 +116,63 @@ pub(super) fn is_admin(access: &AccessContext) -> bool {
     }
 }
 
-/// Does `query` call `db.bulk.publish`? Publishing takes the database exclusively, so the
-/// engine ends the caller's transaction (which keeps the database open) before running it.
-pub(super) fn ends_transaction(query: &str) -> bool {
-    query.contains("db.bulk.publish")
-        && brainwire_cypher::parse(query).is_ok_and(|parsed| {
-            parsed
-                .clauses
-                .iter()
-                .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
-        })
+/// Whether `query` may call one of these procedures. Only gates the parse; the syntax tree
+/// decides.
+pub(super) fn may_call(query: &str) -> bool {
+    [
+        "dbms.vgraph.",
+        "db.hybrid.",
+        "dbms.housekeeping.",
+        "db.bulk.",
+    ]
+    .iter()
+    .any(|prefix| query.contains(prefix))
 }
 
-/// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
+/// Does `parsed` call `db.bulk.publish`? Publishing takes the database exclusively, so the
+/// engine ends the caller's transaction (which keeps the database open) before running it.
+pub(super) fn ends_transaction(parsed: &brainwire_cypher::ast::Query) -> bool {
+    parsed
+        .clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
+}
+
+/// The procedure of these that `parsed` calls, and its columns.
+fn called(
+    parsed: &brainwire_cypher::ast::Query,
+) -> Option<(&'static str, &'static [&'static str])> {
+    let mut clauses = parsed
+        .clauses
+        .iter()
+        .chain(parsed.unions.iter().flat_map(|(_, part)| part));
+    clauses.find_map(|c| match c {
+        Clause::Call { name, .. } => PROCEDURES
+            .iter()
+            .chain(crate::housekeeping::PROCEDURES.iter())
+            .chain(crate::bulk_session::PROCEDURES.iter())
+            .find(|(p, _)| p == name)
+            .copied(),
+        _ => None,
+    })
+}
+
+fn observes(procedure: &str) -> bool {
+    [".list", ".show", ".status"]
+        .iter()
+        .any(|read| procedure.ends_with(read))
+}
+
+/// Does `parsed` call one of these procedures that changes something, at once and whatever
+/// becomes of its transaction?
+pub(super) fn changes(parsed: &brainwire_cypher::ast::Query) -> bool {
+    called(parsed).is_some_and(|(name, _)| !observes(name))
+}
+
+/// `None` when `parsed` calls none of these procedures; otherwise its result. `graph` is the
 /// session's database (`db.hybrid.*` act on it).
 pub(super) fn call(
-    query: &str,
+    parsed: &brainwire_cypher::ast::Query,
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
     // The transaction reads under visibility: it acts for a caller, never as an admin.
@@ -145,35 +182,12 @@ pub(super) fn call(
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
-    // Only gates the parse; the syntax tree decides.
-    if !query.contains("dbms.vgraph.")
-        && !query.contains("db.hybrid.")
-        && !query.contains("dbms.housekeeping.")
-        && !query.contains("db.bulk.")
-    {
-        return None;
-    }
-    let parsed = brainwire_cypher::parse(query).ok()?;
-    let clauses = || {
-        parsed
-            .clauses
-            .iter()
-            .chain(parsed.unions.iter().flat_map(|(_, part)| part))
-    };
-    let (name, columns) = clauses().find_map(|c| match c {
-        Clause::Call { name, .. } => PROCEDURES
-            .iter()
-            .chain(crate::housekeeping::PROCEDURES.iter())
-            .chain(crate::bulk_session::PROCEDURES.iter())
-            .find(|(p, _)| p == name)
-            .copied(),
-        _ => None,
-    })?;
+    let (name, columns) = called(parsed)?;
     if restricted {
         return Some(Err(forbidden()));
     }
     Some(run(
-        &parsed, name, columns, params, access, write, databases, graph,
+        parsed, name, columns, params, access, write, databases, graph,
     ))
 }
 
@@ -189,8 +203,7 @@ fn run(
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
     // An instance admin with a read grant is an observer: it lists and reads status only.
-    let observes = name.ends_with(".list") || name.ends_with(".status");
-    if !is_admin(access) || !(write || observes) {
+    if !is_admin(access) || !(write || observes(name)) {
         return Err(forbidden());
     }
     let [Clause::Call {
@@ -211,7 +224,7 @@ fn run(
             format!("{name} cannot be part of a UNION"),
         ));
     }
-    let args: Vec<Value> = args
+    let args: Vec<Cow<Value>> = args
         .iter()
         .map(|a| value(a, params))
         .collect::<Result<_, _>>()?;
@@ -251,7 +264,7 @@ fn run(
             let vgraph = text(&args[0], "name")?;
             let mapping = text(&args[1], "mapping (a JSON string)")?;
             let mut replace = false;
-            match args.get(2) {
+            match args.get(2).map(|v| &**v) {
                 None | Some(Value::Null) => {}
                 Some(Value::Map(options)) => {
                     for (k, v) in options {
@@ -296,6 +309,13 @@ fn run(
                     ]
                 })
                 .collect()
+        }
+        #[cfg(feature = "virtual-duckdb-engine")]
+        "dbms.vgraph.show" => {
+            arity(1..=1)?;
+            let vgraph = text(&args[0], "name")?;
+            let mapping = databases.vgraph_show(&vgraph).map_err(failed)?;
+            vec![vec![s(vgraph), s(mapping)]]
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.setCredentials" => {
@@ -366,5 +386,6 @@ fn run(
             .map(|row| picks.iter().map(|(i, _)| row[*i].clone()).collect())
             .collect(),
         memory: None,
+        summary: vec![],
     })
 }

@@ -57,6 +57,11 @@ pub struct TranslateOptions {
     pub visibility: Option<ReadVisibility>,
     /// `AT (VERSION => n)` on every table reference.
     pub snapshot: Option<u64>,
+    /// `snapshot` is an earlier one than the source's latest, `now`: a restricted reader sees a
+    /// node only when its row lets them in at both. `now` is absent in an `EXPLAIN` that hides
+    /// versions.
+    pub then_and_now: bool,
+    pub now: Option<u64>,
     /// A column missing here compares plainly (no type-compatibility folding).
     pub column_types: ColumnTypes,
     /// `table -> DATE / TIMESTAMP / TIMESTAMPTZ columns`. Each is read through `bw_iso` at the
@@ -185,6 +190,8 @@ pub enum TranslateError {
     Unsupported { construct: &'static str },
     #[error("{0}")]
     Semantic(String),
+    #[error("missing parameter ${0}")]
+    MissingParameter(String),
 }
 
 type Res<T> = Result<T, TranslateError>;
@@ -424,6 +431,7 @@ impl Tx {
             Value::Float(_) => ScalarKind::Float,
             Value::Str(_) => ScalarKind::String,
             Value::List(_) | Value::Map(_) => return unsup("list or map value"),
+            Value::Bytes(_) => return unsup("bytes value"),
             Value::Temporal(_) => return unsup("temporal value"),
         };
         Ok(Tx {
@@ -532,6 +540,16 @@ pub(crate) fn bx(e: SqlExpr) -> Box<SqlExpr> {
 
 fn bin(op: BinOp, l: SqlExpr, r: SqlExpr) -> SqlExpr {
     SqlExpr::Bin(op, bx(l), bx(r))
+}
+
+/// The characters the stored engine's `trim` removes: the whitespace of Java, without the
+/// no-break spaces and with the four ASCII separators.
+fn trim_whitespace() -> String {
+    unicode_whitespace()
+        .chars()
+        .filter(|c| !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
+        .chain('\u{1c}'..='\u{1f}')
+        .collect()
 }
 
 /// The characters Rust's `str::trim` removes (Unicode `White_Space`), as one string.
@@ -1070,6 +1088,8 @@ struct Cx<'a> {
     /// One CTE per `WITH` (and the one-row `dual`, and each union of table combinations),
     /// shared by every `UNION` branch.
     ctes: Vec<(String, Vec<Select>)>,
+    /// Per vertex table, the CTE of the keys the reader may read now (`then_and_now`).
+    now_keys: BTreeMap<&'a str, String>,
     /// CTEs read more than once whose rows must be the same each time (`late_fetch`).
     materialized: Vec<String>,
     dual: bool,
@@ -1191,6 +1211,7 @@ pub fn translate(
         wh: vec![],
         clause_rels: vec![],
         ctes: vec![],
+        now_keys: BTreeMap::new(),
         materialized: vec![],
         dual: false,
         outer: vec![],
@@ -1899,20 +1920,24 @@ impl<'a> Cx<'a> {
             .collect();
         let mut filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
         // H2: relationships from a table the reader may not read are none.
-        if let (true, Some(sources), Some(v)) =
-            (self.acl_on(), &e.sources, self.opts.visibility.as_ref())
-        {
-            if !v.reads_tables(sources) {
-                filter = Some(SqlExpr::Bool(false));
-            }
+        if self.edge_blocked(e) {
+            filter = Some(SqlExpr::Bool(false));
         }
         self.source_ref(&e.table, cached, alias, filter)
+    }
+
+    /// The reader may read none of the tables the relationship declares.
+    fn edge_blocked(&self, e: &EdgeTable) -> bool {
+        match (self.acl_on(), &e.sources, &self.opts.visibility) {
+            (true, Some(sources), Some(v)) => !v.reads_tables(sources),
+            _ => false,
+        }
     }
 
     /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
     /// `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge survives only
     /// when both endpoints are visible.
-    fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
+    fn vertex_ref(&mut self, v: &'a VertexTable, alias: &str) -> TableRef {
         match self.label_visible(v) {
             None => {}
             Some(true) => {
@@ -1920,9 +1945,75 @@ impl<'a> Cx<'a> {
             }
             Some(false) => return self.empty_ref(v, alias),
         }
-        let args = self.visible_args(v, &|n| SqlExpr::Column(None, n.to_string()));
+        let column = |n: &str| SqlExpr::Column(None, n.to_string());
+        let args = self.visible_args(v, &column);
+        let visible = self.visible(v, args, true, &column);
         let cached = cache_node_table(&v.table);
-        self.source_ref(&v.table, cached, alias, Some(call("bw_visible", args)))
+        self.source_ref(&v.table, cached, alias, Some(visible))
+    }
+
+    /// Whether the reader may read a row of `v`, its columns read through `column` and `args` its
+    /// [`Self::visible_args`]: at the
+    /// snapshot read, and now too when that is an earlier one. `raw`: `column` reads the table
+    /// itself, whose temporal columns are not text yet.
+    fn visible(
+        &mut self,
+        v: &'a VertexTable,
+        args: Vec<SqlExpr>,
+        raw: bool,
+        column: &dyn Fn(&str) -> SqlExpr,
+    ) -> SqlExpr {
+        let then = call("bw_visible", args);
+        if !self.opts.then_and_now {
+            return then;
+        }
+        let temporal = &self.opts.temporal;
+        let dates = temporal
+            .get(&v.table)
+            .or_else(|| temporal.get(&cache_node_table(&v.table)));
+        let key = |column: &dyn Fn(&str) -> SqlExpr, raw: bool| {
+            let mut parts: Vec<SqlExpr> = v
+                .key
+                .iter()
+                .map(|k| match raw && dates.is_some_and(|d| d.contains(k)) {
+                    true => call("bw_iso", vec![column(k)]),
+                    false => column(k),
+                })
+                .collect();
+            match parts.len() {
+                1 => parts.remove(0),
+                _ => call("row", parts),
+            }
+        };
+        let keys = match self.now_keys.get(v.table.as_str()) {
+            Some(cte) => cte.clone(),
+            None => {
+                let col = |n: &str| SqlExpr::Column(None, n.to_string());
+                // The source, never the cache: that holds the earlier snapshot.
+                let from = TableRef {
+                    name: v.table.clone(),
+                    alias: String::new(),
+                    at_version: self.opts.now,
+                };
+                let args = self.visible_args(v, &col);
+                let select = Select {
+                    where_: Some(call("bw_visible", args)),
+                    ..select_of(
+                        vec![SelectItem::Expr(key(&col, true), Some("key".into()))],
+                        Some(from),
+                    )
+                };
+                let cte = self.cte("n");
+                self.ctes.push((cte.clone(), vec![select]));
+                self.now_keys.insert(&v.table, cte.clone());
+                cte
+            }
+        };
+        bin(
+            BinOp::And,
+            then,
+            SqlExpr::InKeys(bx(key(column, raw)), keys),
+        )
     }
 
     /// The `bw_visible` arguments of a row of `v`, its columns read through `column`.
@@ -1979,7 +2070,23 @@ impl<'a> Cx<'a> {
             }
             if self.label_visible(v).is_none() {
                 let args = self.visible_args(v, &|n| vcol(&alias, carried.as_ref(), n));
-                parts.push(call("bw_visible", args));
+                // The absent node of an `OPTIONAL MATCH` hides nothing, and `n.x IS NULL` holds on
+                // it: a row whose key and ACL columns are all NULL.
+                let absent = carried.is_some().then(|| {
+                    let key = vcol(&alias, carried.as_ref(), &v.key[0]);
+                    let columns = args
+                        .iter()
+                        .filter(|a| matches!(a, SqlExpr::Column(..)))
+                        .cloned();
+                    let nulls = std::iter::once(key).chain(columns);
+                    let nulls = nulls.map(|c| SqlExpr::IsNull(bx(c), false)).collect();
+                    fold(BinOp::And, true, nulls)
+                });
+                let visible = self.visible(v, args, false, &|n| vcol(&alias, carried.as_ref(), n));
+                parts.push(match absent {
+                    Some(absent) => bin(BinOp::Or, visible, absent),
+                    None => visible,
+                });
             }
         }
         (!parts.is_empty()).then(|| fold(BinOp::And, true, parts))
@@ -2458,6 +2565,7 @@ impl<'a> Cx<'a> {
                     && near_norm.is_none()
                     // A label the reader cannot see is an empty stand-in of the node's columns.
                     && self.label_visible(nodes[i]) != Some(false)
+                    && !self.edge_blocked(e)
                     && (self.opts.cache.is_none() || self.opts.uncached.contains(&e.table))
                     // A warehouse reads the self-join as one grouped statement (`pushdown`);
                     // a single scan of the row would fetch every row to aggregate locally.
@@ -2836,7 +2944,7 @@ impl<'a> Cx<'a> {
         if plain {
             return Tx::boolean(bin(o, l, r));
         }
-        // NaN equals nothing, itself included, and orders against nothing: null, as in the
+        // NaN equals nothing, itself included, and orders against no number: false, as in the
         // stored engine (DuckDB takes it as equal to itself and above every number). A null
         // operand still gives null. The comparison stays a conjunct a source can still use.
         let isnan = |x: &SqlExpr| call("isnan", vec![x.clone()]);
@@ -2871,11 +2979,18 @@ impl<'a> Cx<'a> {
                 true,
                 std::iter::once(bin(o, l, r)).chain(not_nans).collect(),
             ),
-            _ => SqlExpr::Case {
-                operand: None,
-                whens: vec![(any_nan, SqlExpr::Null)],
-                else_: Some(bx(bin(o, l, r))),
-            },
+            _ => {
+                let known = [
+                    any_nan,
+                    SqlExpr::IsNull(bx(l.clone()), true),
+                    SqlExpr::IsNull(bx(r.clone()), true),
+                ];
+                SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(fold(BinOp::And, true, known.into()), SqlExpr::Bool(false))],
+                    else_: Some(bx(bin(o, l, r))),
+                }
+            }
         })
     }
 
@@ -2920,9 +3035,9 @@ impl<'a> Cx<'a> {
                 let a = self.arg(args, 0)?;
                 Self::want_string(name, &a)?;
                 let f = if matches!(name, "tolower" | "lower") {
-                    "lower"
+                    "bw_lower"
                 } else {
-                    "upper"
+                    "bw_upper"
                 };
                 let n = a.nullable;
                 let e = self.sx(a.e);
@@ -2935,7 +3050,7 @@ impl<'a> Cx<'a> {
                 Self::want_string(name, &a)?;
                 let n = a.nullable;
                 let e = self.sx(a.e);
-                let chars = self.bind(Value::Str(unicode_whitespace()));
+                let chars = self.bind(Value::Str(trim_whitespace()));
                 Ok(Tx::sql(call(name, vec![e, chars]), k(Str), n))
             }
             "replace" => {
@@ -3141,6 +3256,8 @@ impl<'a> Cx<'a> {
             }
             // Inclusive, as the stored engine, which refuses a null bound or step and a zero
             // step (DuckDB answers NULL and `[]`).
+            // What `CYPHER strict=true` puts around a bound of `range()`, which takes no float here.
+            "strict integer" => self.arg(args, 0),
             "range" => {
                 if !(2..=3).contains(&args.len()) {
                     return semantic("range() takes 2 to 3 arguments".into());
@@ -3238,57 +3355,20 @@ impl<'a> Cx<'a> {
                 Self::want_number(name, &a)?;
                 let mut n = a.nullable;
                 let x = SqlExpr::Cast(bx(self.sx(a.e)), "DOUBLE".into());
-                let floor = call("floor", vec![x.clone()]);
-                let half = self.bind(Value::Float(0.5));
-                let one = self.bind(Value::Float(1.0));
-                let up = SqlExpr::Case {
-                    operand: None,
-                    whens: vec![(
-                        bin(BinOp::Ge, bin(BinOp::Sub, x.clone(), floor.clone()), half),
-                        bin(BinOp::Add, floor.clone(), one),
-                    )],
-                    else_: Some(bx(floor)),
+                let p = match args.get(1) {
+                    Some(p) => {
+                        let p = self.expr(p)?;
+                        if matches!(p.ty, Ty::Known(k) if k != Integer) {
+                            return semantic(
+                                "round does not accept a non-integer precision".into(),
+                            );
+                        }
+                        n |= p.nullable;
+                        self.sx(p.e)
+                    }
+                    None => self.bind(Value::Int(0)),
                 };
-                let Some(p) = args.get(1) else {
-                    return Ok(Tx::sql(up, k(Float), n));
-                };
-                let p = self.expr(p)?;
-                if matches!(p.ty, Ty::Known(k) if k != Integer) {
-                    return semantic("round does not accept a non-integer precision".into());
-                }
-                n |= p.nullable;
-                let p = self.sx(p.e);
-                let zero = self.bind(Value::Int(0));
-                let max = self.bind(Value::Int(308));
-                let msg = self.bind(Value::Str(
-                    "round precision must be between 0 and 2147483647".into(),
-                ));
-                // ponytail: past 308 decimals x is returned as is; the stored engine still
-                // rounds subnormals up to 324.
-                let e = SqlExpr::Case {
-                    operand: None,
-                    whens: vec![
-                        (
-                            bin(
-                                BinOp::And,
-                                SqlExpr::IsNull(bx(x.clone()), true),
-                                bin(BinOp::Lt, p.clone(), zero.clone()),
-                            ),
-                            call("error", vec![msg]),
-                        ),
-                        (SqlExpr::IsNull(bx(p.clone()), false), SqlExpr::Null),
-                        (bin(BinOp::Eq, p.clone(), zero), up),
-                        (bin(BinOp::Gt, p.clone(), max.clone()), x.clone()),
-                    ],
-                    // Capped first: DuckDB may fold the cast of a constant before the CASE.
-                    else_: Some(bx(call(
-                        "round",
-                        vec![
-                            x,
-                            SqlExpr::Cast(bx(call("least", vec![p, max])), "INTEGER".into()),
-                        ],
-                    ))),
-                };
+                let e = call("bw_round", vec![x, SqlExpr::Cast(bx(p), "BIGINT".into())]);
                 Ok(Tx::sql(e, k(Float), n))
             }
             "coalesce" => {
@@ -4201,7 +4281,7 @@ impl<'a> Cx<'a> {
             Expr::Param(p) => match self.params.get(p) {
                 Some(Value::List(vs)) => vs.iter().map(Tx::val).collect(),
                 Some(_) => semantic(format!("parameter ${p} must be a list")),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             _ => unsup("IN over a non-literal list"),
         }
@@ -4212,7 +4292,7 @@ impl<'a> Cx<'a> {
             Expr::Literal(v) => self.value(v),
             Expr::Param(p) => match self.params.get(p) {
                 Some(v) => self.value(v),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             Expr::Var(v) if self.consts.iter().any(|(n, ..)| n == v) => {
                 let (_, e, ty) = self.consts.iter().rev().find(|(n, ..)| n == v).unwrap();
