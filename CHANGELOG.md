@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Benchmark kit fixes.** E2 no longer sends a constant `AND true` in the unrestricted queries, which
+  kept Brainwire from reading a stored total or the index in order, and the W1 delete phase counts only
+  the operations that delete. The published delete ratio is unaffected.
 - **Faster reads of a neighbourhood, and more short queries per second.** What a pattern goes on to
   from a node that many rows reach is worked out once; the relationships of a hop are read together
   when their properties are asked; and with `ORDER BY ... LIMIT`, what sorts after a full page is left

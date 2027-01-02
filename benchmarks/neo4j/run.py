@@ -602,7 +602,7 @@ def w1(conn, ops, threads, metrics, digests, errors):
     metrics["W1.counter.lost_updates"] = ops - final
     if final != ops:
         errors.append(f"W1 counter: {ops} acknowledged increments, final value {final}")
-    phase("delete", lambda i: conn.run("MATCH (n:Doc {entity_id:$id}) DETACH DELETE n", {"id": f"W{i:08d}"}, session=sess()) if i % 2 == 0 else None, ops)
+    phase("delete", lambda i: conn.run("MATCH (n:Doc {entity_id:$id}) DETACH DELETE n", {"id": f"W{2 * i:08d}"}, session=sess()), ops // 2)  # every second node
     digests["W1.final"] = digest(conn.run("MATCH (n:Doc) RETURN count(n), sum(n.score)"))
 
 

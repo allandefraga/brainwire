@@ -166,7 +166,9 @@ def do_e2(R, args) -> int:
                   "reduced_graphs": {v: {"label_counts": m["label_counts"], "rel_counts": m["rel_counts"]} for v, m in mans.items()}}}
     m, dg, errors = report["metrics"], report["digests"], report["errors"]
     cells = Cells(m, errors)
-    plain = R.p1_queries(lambda v: "true")
+    # An unrestricted query is sent as a person writes it: an always-true condition would hide the stored total and the ordered index read.
+    plain = {q: t.replace(" AND true", "").replace(" WHERE true", "") for q, t in R.p1_queries(lambda v: "true").items()}
+    assert not any(" true" in t for t in plain.values()), plain
     plain_all = {**plain, **BRAINWIRE_ONLY}
     conn = None
     try:

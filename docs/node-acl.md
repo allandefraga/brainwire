@@ -250,7 +250,9 @@ Not covered, for a reader who can run queries:
 - **Timing.** A lookup of a hidden `entity_id` takes a little longer than one of an id that does
   not exist (308 against 324 microseconds in a debug build on one machine), and a scan takes
   longer when more rows are hidden. Many repetitions can tell the two apart. Do not put a secret
-  in an `entity_id`.
+  in an `entity_id`. Response time is outside the guarantee: a restricted reader can learn from
+  response times roughly how many hidden rows a scan passed. Data that is worth a timing attack
+  belongs in a separate database.
 - **Activity.** Bookmarks and `db.commitState()` carry the commit number, so a reader can tell
   that something was written, not what. `SHOW INDEXES` tells whether an index is still being
   built, not how far it is.
@@ -338,6 +340,21 @@ brainwire acl verify tickets --as app --visibility alice.json --queries question
 ```
 
 What this does not test is whether the application sends the right visibility for that person.
+
+## What it costs
+
+Measured on a graph of 1 million nodes, 4 CPUs and 4 GiB, against the same engine on a graph
+without the hidden data:
+
+- Lookups and paths of up to 3 hops take at most 1.20 times as long for a reader with up to 50
+  groups, and about 1.9 times with 500. At a node with very many neighbours it is 1.4 to 1.7 times.
+- A count of a whole label takes 48 to 68 times, because the unrestricted reader reads a stored
+  total and the restricted one reads the label.
+- A sorted page by an index, grouping and the searches cost more the less is visible, up to 43
+  times at 0.1 percent, because part of the work follows the hidden rows.
+
+The table, the method and where Neo4j is ahead are in
+[BENCHMARKS.md](../BENCHMARKS.md#what-a-permission-costs).
 
 ## Hiding a property by the table that wrote it
 

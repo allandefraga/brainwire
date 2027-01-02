@@ -188,6 +188,7 @@ flowchart LR
   reader are on a scale of their own (see [full-text search](../../docs/fulltext.md)). The order is what must agree.
 - **Answers.** (a), (b) and (d) must give the same digests, per query, parameter, share and number of principals. Any difference ends the
   run as failed. Every repetition of every parameter is in `raw.E2` of the receipt (`ms`, `digest`).
+- **No constant in the query text.** E2 sends the unrestricted queries without an always-true condition (`AND true`): with it, Brainwire cannot read a stored total for a count or the index in order for a top-k, which hid the cost of the permission and inflated the top-k. The delete phase of W1 now counts only operations that delete. The published ratio is unaffected; the published absolute delete rates counted 5,000 operations, of which 2,500 deleted, on both systems.
 - **Rounds.** `MODE=e2 PYTHON=.venv/bin/python BRAINWIRE_IMAGE=brainwire:TAG ./matrix.sh S 5 results/e2` runs five alternating rounds, compares after every pair and writes the report.
 - **Report.** `results.md` and `e2.md` hold the tables (a/b, d/b, a/c, and principals); `charts/E2.svg` plots a/b against the visible
   share (log scale), one line per query.

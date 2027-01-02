@@ -363,6 +363,8 @@ row, `{"const": ...}` (a list of strings; a string for `source_table`).
 
 ### Draft it from the source
 
+> **Experimental.** Names and limits may still change.
+
 `vgraph draft` reads the tables and prints a first mapping, with the reasons on
 stderr. It creates nothing.
 

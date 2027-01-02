@@ -121,8 +121,15 @@ Read these with care:
   less than its stores. We did not test a larger one.
 - **We had seen the queries.** We made Brainwire faster where it was slow, and did nothing of the
   kind for Neo4j.
-- (1) Most of this gap is probably not the permission check, but a constant `AND true` in our query
-  text. (2) Of Neo4j's memory, 2 GiB are the heap its tool recommends.
+- (1) Most of this gap is a constant `AND true` in our query text, and not the permission check: in a
+  second experiment, removing it took this query from 70.3 ms to 1.54 ms. (2) Of Neo4j's memory,
+  2 GiB are the heap its tool recommends.
+
+What a permission costs, against the same engine on a graph without the hidden data, for a reader with
+up to 50 groups: lookups and short paths take at most 1.20 times as long, 1.4 to 1.7 at a node with very
+many neighbours. Groupings, searches and sorted reads take up to 43 times when little is visible, and a
+count of a whole label 48 to 68 times, because the unrestricted one reads a stored total.
+[The details](BENCHMARKS.md#what-a-permission-costs) also say where Neo4j is ahead.
 
 [More results, the method and how to repeat it](BENCHMARKS.md#brainwire-046-and-neo4j-community).
 

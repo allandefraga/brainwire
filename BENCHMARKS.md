@@ -132,7 +132,8 @@ the best of the forms we tried. A principal is a name that a reader holds, such 
 - **The sorted page with permissions.** Our query text carries a constant `AND true` where Neo4j's
   carries the predicate. In that form the query takes Brainwire about 4 ms even without
   permissions, against 0.80 ms without the constant. So most of this gap is probably not the
-  permission check. We infer this cause and did not measure it.
+  permission check. [What a permission costs](#what-a-permission-costs) measures it: without the
+  constant, the restricted top 10 at 10 percent visible takes 1.54 ms.
 - With permissions, Neo4j is ahead in 8 of 24 cells, and 10 show no clear difference. All 8 are in
   the table.
 - **Deletes:** Neo4j is ahead. Brainwire reaches 0.71 (0.60 to 0.93) of its rate. We give only the ratio, because the phase
@@ -141,6 +142,77 @@ the best of the forms we tried. A principal is a name that a reader holds, such 
 - **Disk:** 171 MiB is the store of the offline import. The reads use one loaded online, of 108 MiB.
 - (3) **The work to recover was not equal.** Neo4j had confirmed 48,166 writes before the kill and
   Brainwire 29,501. Neither lost one. This is a killed process, not a power cut.
+
+### What a permission costs
+
+The table above compares us with Neo4j's hand-written predicate. This part asks a different question:
+what does it cost to keep the hidden data in the store? It is experiment E2 of the
+[kit](benchmarks/neo4j/README.md#e2-what-a-permission-costs). The same queries run in three ways:
+
+- **(a)** a restricted reader on the full graph. The engine enforces the permission.
+- **(b)** an unrestricted reader on a graph that the generator physically reduced to what that reader
+  may see. This is a lower bound: it may read stored totals and skips the check.
+- **(d)** Neo4j Community on the full graph, with the best of three hand-written predicates.
+
+Same graph of 1 million nodes, 400,000 in the label that the queries read, 4 CPUs, 4 GiB. Five runs of
+each engine. All 910 answers were equal in every run. Each reader sees an exact share of every label,
+and the first nodes of a label (at most 20, the hubs) are visible to everyone. Ratios are (a) / (b), the
+median of five runs; below 1 means the restricted reader was faster. The ms column is (a) at 10 percent
+visible. The lowest and highest run of every cell are in the receipts, attached to the release.
+
+| Query | ms | 100% | 50% | 10% | 1% | 0.1% | 50 principals | 500 principals |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Point read | 1.21 | 0.88 | 1.18 | 0.95 | 1.05 | 1.12 | 0.95 | 1.90 |
+| One hop | 1.19 | 1.00 | 1.08 | 0.99 | 1.05 | 1.03 | 1.07 | 1.85 |
+| Two hops | 1.28 | 0.98 | 1.01 | 1.11 | 1.02 | 1.02 | 1.16 | 1.89 |
+| Three hops | 1.29 | 1.09 | 0.99 | 1.08 | 1.13 | 1.17 | 1.20 | 1.87 |
+| Neighbours of a hub | 1.98 | 1.39 | 1.44 | 1.51 | 1.67 | 1.56 | 1.62 | 2.43 |
+| Top 10 by an index | 1.54 | 0.93 | 0.98 | 1.11 | 1.50 | 42.5 | 1.15 | 1.94 |
+| Grouping | 64.9 | 2.11 | 3.24 | 3.70 | 18.3 | 38.0 | 3.78 | 4.12 |
+| Count of a label | 60.3 | 67.7 | 55.1 | 50.7 | 48.3 | 50.7 | 56.2 | 57.8 |
+| Full-text search | 40.6 | 5.83 | 9.57 | 19.2 | 29.0 | 29.4 | 20.3 | 21.0 |
+| Vector search (8 dimensions) | 12.8 | 1.18 | 1.98 | 5.62 | 14.1 | 31.3 | 6.13 | 6.23 |
+
+- **Lookups and paths** (point read, one to three hops) cost at most 1.20 times the reduced graph for a
+  reader with 1 or 50 principals, and about 1.9 times with 500, which adds about 1 ms per call. A hub's
+  neighbours cost 1.39 to 1.67. Where little is visible the hops say little: at 10 percent, 19 of the 20
+  two- and three-hop answers are empty, and most of the 1.2 ms is the cost of a call.
+- **A count of a whole label** costs 48 to 68 times, at every share. The reduced graph reads one stored
+  number, and the restricted reader reads the label. This is the worst case.
+- **The top 10 by an index** stays within 1.15 down to 10 percent visible. At 0.1 percent it costs 42.5
+  times, because the engine gives up on the index after 1,064 entries and reads the label instead.
+- **Grouping and the two searches** cost more the less is visible, because part of their work follows
+  the hidden rows: grouping 2.11 to 38.0, full-text search 5.83 to 29.4, vector search 1.18 to 31.3.
+  For full-text search we require the same order, not the same scores.
+
+Against Neo4j's best predicate, of 56 cells (query, share and principals), Neo4j is ahead in 11, by up
+to 11.9 times (top 10 at 0.1 percent visible), Brainwire is ahead in 21, down to a ratio of 0.14 (count
+and grouping with 50 principals), and 24 show no clear difference. Do not generalize the 0.14: Neo4j's
+count is slower with 50 principals than with 500, with the same predicate, and we do not know why.
+
+**We ran our side twice.** The first time, our queries carried a constant `true` where Neo4j's carries
+its predicate. That kept Brainwire from reading the stored total for a count and the index in order for
+a top 10: the restricted top 10 at 10 percent visible took 70.3 ms, and 1.54 ms without the constant.
+It also made the count look cheap, at 3.7 to 44 times. Against Neo4j, those first runs had it ahead in 18
+cells, Brainwire in 21 and 17 unclear, with our top 10 11 to 90 times slower. We saw these numbers,
+removed the constant and ran our side five times again with the same engine. Neo4j's runs, whose text
+was right, are the first ones, so here the two systems did not take turns. The receipts of
+both runs are attached to the [v0.46.0 release](https://github.com/allandefraga/brainwire/releases/tag/v0.46.0).
+
+**The hidden data and response time.** Time is outside the guarantee of the permission. A restricted
+reader can learn from response times roughly how many hidden rows a scan passed. See
+[Node visibility](docs/node-acl.md#what-it-costs).
+
+**A larger check and the algorithms.** These are not compared with Neo4j.
+
+- **The owner's check**, `brainwire acl verify`, on 1,000,000 nodes and 3,999,150 relationships, six
+  readers and 65 queries each: 61 to 90 seconds per reader, the whole command with its copies of the
+  graph, median of three rounds. It found no difference in any answer that could be compared.
+- **Graph algorithms for a restricted reader**, based on LDBC Graphalytics, not an official (audited)
+  LDBC result. On the graph kgs (832,247 vertices) every output was equal to the expected one. With half
+  of the nodes visible the restricted reader waited 1.37 to 2.04 times as long as the reader of the
+  reduced graph, and with a tenth 2.75 to 14.3 times: each call builds its graph again. Breadth-first
+  search took 3.84 s against 0.27 s at 10 percent visible.
 
 ### Analytical queries
 
@@ -205,8 +277,9 @@ Four of them also have a second way to write the query, with the same answers:
 - **BI15, BI19 and BI20** time the query for the weighted relationships. The client finds the
   shortest path.
 - **BI8:** our text leaves out the label of the message in its list patterns, because Brainwire refused label
-  alternatives there when we wrote it (0.46 takes them). That may cost Neo4j a better plan, so do not
-  take this ratio as typical.
+  alternatives there when we wrote it (0.46 takes them). In five more rounds with both texts, labels help
+  neither system: Neo4j takes 5.89 s without them and 6.32 s with them, Brainwire 0.035 and 0.039 s, with
+  equal answers. Still, one query with a large gap is not typical.
 - **BI8 and BI16** give an empty answer for some parameters: one of six for BI8, three of six for
   BI16.
 
