@@ -77,7 +77,7 @@ Each number links to how we got it, and to what it does not prove.
 
 ## Side by side with Neo4j
 
-Commit `14023cd1`, which becomes version 0.46, and Neo4j Community 5.26, on one laptop, each in a
+Commit `14023cd1`, one engine fix before release 0.46.0, and Neo4j Community 5.26, on one laptop, each in a
 container with 4 CPUs and 4 GiB. The answers were the same wherever both finished. Ratio is
 Brainwire / Neo4j: for a time or a size, lower is better for Brainwire; for a rate (↑), higher is.
 In brackets, the 95% interval.
@@ -132,6 +132,7 @@ count of a whole label 48 to 68 times, because the unrestricted one reads a stor
 [The details](BENCHMARKS.md#what-a-permission-costs) also say where Neo4j is ahead.
 
 [More results, the method and how to repeat it](BENCHMARKS.md#brainwire-046-and-neo4j-community).
+Features side by side, and how to choose: [Brainwire and Neo4j](docs/compared-with-neo4j.md).
 
 ## Quickstart
 
