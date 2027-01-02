@@ -194,7 +194,8 @@ flowchart LR
 
 The oldest goes first. While there is no room for it, younger ones that fit pass it: for the first
 seconds, and then by turns that double, so a very large text neither stops the others nor waits for
-ever. Together the trees take at most half of `memory.query`, so the statements have room to go on.
+ever. This holds between heavy statements and the rest too, except that a heavy one that lacks only a
+slot holds up nobody but the heavy ones behind it. Together the trees take at most half of `memory.query`, so the statements have room to go on.
 The transaction timeout and a client that leaves end this wait like any other.
 
 ## Remaining boundaries

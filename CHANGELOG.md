@@ -4,6 +4,9 @@
 
 ## 0.46.0
 
+- **A heavy statement with a long text no longer waits behind an endless flow of lighter long ones.** The
+  two kinds wait in separate lines, and the turns that empty the memory for the oldest counted only
+  inside its own line. On a server kept full it could wait until it was refused.
 - **Benchmark kit fixes.** E2 no longer sends a constant `AND true` in the unrestricted queries, which
   kept Brainwire from reading a stored total or the index in order, and the W1 delete phase counts only
   the operations that delete. The published delete ratio is unaffected.
