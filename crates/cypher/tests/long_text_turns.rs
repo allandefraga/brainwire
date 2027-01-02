@@ -169,7 +169,8 @@ fn a_huge_text_that_cannot_fit_yet_lets_small_ones_pass_and_is_not_starved() {
     let f = fixture(120);
     let huge = long("RETURN 1", 60_000);
     f.run(&huge).unwrap();
-    let small = long("RETURN 1", 3_000);
+    // Large enough that a few of them always leave it too little room, and no heavy statements.
+    let small = long("RETURN 1", 9_000);
     let holder = f.hold(POOL / 2);
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -185,7 +186,6 @@ fn a_huge_text_that_cannot_fit_yet_lets_small_ones_pass_and_is_not_starved() {
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(!waits.is_finished());
         // Now only the small ones are in its way, and there are always some.
-        drop(holder);
         let (f, small, stop) = (&f, &small, &stop);
         for _ in 0..24 {
             scope.spawn(move || {
@@ -194,6 +194,9 @@ fn a_huge_text_that_cannot_fit_yet_lets_small_ones_pass_and_is_not_starved() {
                 }
             });
         }
+        // They are all at it before the room is there, or it could slip in ahead of them.
+        std::thread::sleep(Duration::from_millis(500));
+        drop(holder);
         let started = Instant::now();
         while !waits.is_finished() && started.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(5));

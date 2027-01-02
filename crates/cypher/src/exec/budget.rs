@@ -779,7 +779,8 @@ impl Reservation {
     }
     /// Waits, holding nothing, for what `stand` says and, if `slot`, for a heavy slot. `enter`
     /// takes the room, or says `None` if another query was faster. The oldest transaction goes
-    /// first; while there is no room for it, those that fit pass it ([`Stand::lets_pass`]).
+    /// first; while there is no room for it, those that fit pass it ([`Stand::lets_pass`]),
+    /// whether they need a slot or not.
     fn stand<T>(
         &self,
         slot: bool,
@@ -803,7 +804,16 @@ impl Reservation {
             let (first, oldest) = places.first_key_value().expect("this one stands in it");
             let mine =
                 *first == place || !self.pool.fits(&heavy, slot, oldest) && oldest.lets_pass(grace);
-            if mine && self.pool.fits(&heavy, slot, &places[&place]) {
+            // The two lines share the room: an older one of the other line that lacks only that
+            // holds this one up by the same turns. One that lacks a slot does not.
+            let held = heavy.places[1 - line_of]
+                .first_key_value()
+                .is_some_and(|(other, stand)| {
+                    *other < place
+                        && (slot || heavy.running < self.pool.heavy_slots)
+                        && !stand.lets_pass(grace)
+                });
+            if mine && !held && self.pool.fits(&heavy, slot, &places[&place]) {
                 match enter() {
                     Ok(None) => {}
                     Ok(Some(entered)) => {
@@ -3467,6 +3477,39 @@ mod tests {
         wait().unwrap();
         assert!(!open.start_again(Instant::now() + Duration::from_secs(30)));
         drop(result);
+    }
+
+    #[test]
+    fn an_old_heavy_text_without_room_holds_up_light_ones_but_one_without_a_slot_does_not() {
+        for no_slot in [false, true] {
+            let pool = Arc::new(QueryMemoryPool::new(100));
+            let holder = patient(&pool, None);
+            holder.charge(60).unwrap();
+            pool.line.heavy.lock().unwrap().running = if no_slot { pool.heavy_slots } else { 0 };
+            let (old, young) = (
+                Reservation::new(pool.clone()),
+                Reservation::new(pool.clone()),
+            );
+            let stand = |need, waited| Stand {
+                since: Instant::now() - Duration::from_secs(waited),
+                need,
+                kept: 0,
+            };
+            let soon = || Instant::now() + Duration::from_secs(60);
+            let stop = AtomicBool::new(false);
+            let stopped = || stop.load(Ordering::Acquire);
+            std::thread::scope(|scope| {
+                // 20 s in line: past the turns in which it lets others pass.
+                let waits = scope
+                    .spawn(|| old.stand(true, stand(50, 20), soon(), &stopped, || Ok(Some(()))));
+                until(|| pool.usage().waiting == 1);
+                let end = Instant::now() + Duration::from_millis(300);
+                let light = young.stand(false, stand(10, 0), end, &|| false, || Ok(Some(())));
+                assert_eq!(light.is_ok(), no_slot);
+                stop.store(true, Ordering::Release);
+                assert!(waits.join().unwrap().is_err());
+            });
+        }
     }
 
     #[test]
