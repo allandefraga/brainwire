@@ -32,7 +32,7 @@ jobs:
     name: Tests, lint and Bolt acceptance
     runs-on: ubuntu-24.04
     # About 30 minutes with a warm cache; a first build of a branch adds 25.
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
