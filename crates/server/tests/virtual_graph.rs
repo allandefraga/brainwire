@@ -6,8 +6,8 @@ use brainwire_bolt::{
     packstream::{pack, unpack, PackValue},
 };
 use std::{
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
     path::Path,
     process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
@@ -89,27 +89,31 @@ fn create_graph(root: &Path, name: &str, with_slow: bool) -> std::path::PathBuf 
     db
 }
 
+/// The server picks its own port and says it once the graphs are open. A port reserved here and
+/// released for it can still be held for an instant by a process another test is starting, which
+/// then answers in the server's place.
 fn serve(root: &Path, extra: &[(&str, String)]) -> (Server, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    drop(listener);
     let mut cmd = command(root);
-    cmd.arg("serve").env("BRAINWIRE_SERVER_LISTEN", &address);
+    cmd.arg("serve")
+        .env("BRAINWIRE_SERVER_LISTEN", "127.0.0.1:0");
     for (k, v) in extra {
         cmd.env(k, v);
     }
     let mut server = Server(
-        cmd.stdout(Stdio::null())
-            .stderr(Stdio::null())
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect(&address).is_err() {
-        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
-        assert!(Instant::now() < deadline, "server did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let address = line
+        .strip_prefix("brainwire serve ")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("the server did not start: {line:?}"))
+        .to_string();
     (server, address)
 }
 
