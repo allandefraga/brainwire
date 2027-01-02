@@ -10,7 +10,9 @@ In short: Neo4j is ahead on several short reads, on small writes, on offline imp
 page with permissions. Brainwire is ahead on most of the analytical queries, on reads with many
 clients, on counts with permissions, and on memory and disk.
 
-Brainwire is commit `14023cd1`, which becomes v0.46.0. Neo4j is Community 5.26, the long-term
+Brainwire is commit `14023cd1`. Release 0.46.0 adds one engine fix after it, to the queue where queries
+wait for memory; the social network reads before and after gave the same answers, with throughput ratios
+of 0.99 to 1.05 ([the six runs](https://github.com/allandefraga/brainwire/releases/tag/v0.46.0)). Neo4j is Community 5.26, the long-term
 release (5.26.33); we did not test the current 2026.11. Measured up to 2027-01-01.
 
 ### What to know before the numbers
