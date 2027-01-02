@@ -21,7 +21,7 @@
       <h1>O banco de grafo que sabe quem está perguntando</h1>
       <p class="lede">O Brainwire guarda como os seus dados se conectam, responde em Cypher e mostra a cada pessoa só o que ela pode ver. Código aberto, um servidor, seu.</p>
       <p class="actions"><a class="button primary" href="#start">Rodar a primeira consulta</a> <a class="button" href="#guides">Ver os guias</a></p>
-      <p class="version">v0.45.0 <!-- brainwire-release-version --> · Apache 2.0</p>
+      <p class="version">v0.46.0 <!-- brainwire-release-version --> · Apache 2.0</p>
     </div>
     <div class="readers" role="group" aria-label="A mesma pergunta, duas pessoas">
       <p class="readers-title">A mesma pergunta, duas pessoas</p>
@@ -57,7 +57,7 @@ RETURN c.name, x.kind, x.detail</code></pre>
   <section id="start">
     <h2>Seu primeiro grafo, em um comando</h2>
     <p>Só precisa de Docker. O comando cria dois nós ligados, mostra a ligação e não deixa nada para trás.</p>
-    <div class="code-block"><button type="button" data-done="Copiado">Copiar</button><pre><code id="query">BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+    <div class="code-block"><button type="button" data-done="Copiado">Copiar</button><pre><code id="query">BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.46.0 # brainwire-release-version
 docker run --rm --network none &quot;$BRAINWIRE_IMAGE&quot; cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query &quot;CREATE (c:Customer {entity_id:&#x27;customer-1&#x27;, name:&#x27;Ada&#x27;})-[r:IN_SEGMENT]-&gt;(s:Segment {entity_id:&#x27;segment-1&#x27;, name:&#x27;beta&#x27;}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment&quot;</code></pre></div>
@@ -77,7 +77,7 @@ docker run --rm --network none &quot;$BRAINWIRE_IMAGE&quot; cypher \
     <p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/limits.md">A lista completa de limites</a></p>
   </section>
 </main>
-<footer><span>v0.45.0 <!-- brainwire-release-version --></span><a href="https://github.com/allandefraga/brainwire/releases">Novidades</a><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a></footer>
+<footer><span>v0.46.0 <!-- brainwire-release-version --></span><a href="https://github.com/allandefraga/brainwire/releases">Novidades</a><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a></footer>
 <script>
 document.querySelector('.code-block button').addEventListener('click', async (event) => {
   const button = event.currentTarget, label = button.textContent

@@ -135,14 +135,14 @@ count of a whole label 48 to 68 times, because the unrestricted one reads a stor
 
 ## Quickstart
 
-> **v0.45.0** <!-- brainwire-release-version --> · All you need is Docker.
+> **v0.46.0** <!-- brainwire-release-version --> · All you need is Docker.
 
 ### Try a connection with Docker
 
 This creates two connected nodes, prints the connection, and leaves nothing behind.
 
 ```sh
-BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.46.0 # brainwire-release-version
 docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]->(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"
@@ -158,9 +158,9 @@ On a Mac without Docker? `brew install allandefraga/brainwire/brainwire`, then f
 Run a server that keeps its data in a Docker volume:
 
 ```sh
-git clone --branch v0.45.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
+git clone --branch v0.46.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
 cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.46.0 # brainwire-release-version
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml up --no-build --pull always --wait --wait-timeout 900
 ```
 

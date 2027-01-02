@@ -4,7 +4,7 @@
 (`deploy/check_auth_profiles.py`); the same variables run in three containers in
 `crates/server/tests/quorum_containers.py`. Try it with data you can lose. What three voters do and
 do not do is in [the quorum guide](../../docs/quorum-replication.md#what-is-not-covered). It needs
-an image newer than v0.45.0.
+v0.46.0 or later.
 
 It inherits the image, the login Secret and the retained volumes of `kubernetes-public-release`, and
 adds:

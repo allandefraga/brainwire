@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.46.0
+
 - **Benchmark kit fixes.** E2 no longer sends a constant `AND true` in the unrestricted queries, which
   kept Brainwire from reading a stored total or the index in order, and the W1 delete phase counts only
   the operations that delete. The published delete ratio is unaffected.
